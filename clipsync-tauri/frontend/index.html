@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Clipsync</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app">
+    <div class="titlebar" data-tauri-drag-region></div>
+    <div class="body">
+      <div class="header" data-tauri-drag-region>
+        <div class="header-left" data-tauri-drag-region>
+          <div class="logo" data-tauri-drag-region>Clipsync</div>
+          <div class="sync-pill off" id="connStatus" title="同步状态">离线</div>
+        </div>
+        <div class="header-actions">
+          <div class="pill icon" id="pin" title="窗口置顶">📌</div>
+          <div class="pill" id="openConfig">打开配置</div>
+        </div>
+      </div>
+
+      <div class="seg">
+        <div class="seg-item active" data-tab="clip">剪贴板</div>
+        <div class="seg-item" data-tab="stash">收纳箱 (0)</div>
+      </div>
+
+      <div class="toolrow" id="toolrow"></div>
+
+      <div class="list" id="list"></div>
+    </div>
+
+    <div class="toast" id="toast"></div>
+
+    <!-- config sheet — sectioned: a nav of buttons switches one short section at a time
+         so it fits a small window instead of one long scroll -->
+    <div class="sheet" id="sheet">
+      <div class="sheet-inner">
+        <div class="sheet-card">
+          <div class="sheet-head" data-tauri-drag-region>
+            <div class="sheet-title" data-tauri-drag-region>配置</div>
+            <div class="sheet-close" id="closeConfig">✕</div>
+          </div>
+
+          <div id="cfgWarn" class="warn" style="display:none;"></div>
+
+          <div class="cfg-nav" id="cfgNav">
+            <div class="cfg-tab active" data-sec="sync">同步</div>
+            <div class="cfg-tab" data-sec="devices">设备</div>
+            <div class="cfg-tab" data-sec="storage">存储</div>
+            <div class="cfg-tab" data-sec="appearance">外观</div>
+            <div class="cfg-tab" data-sec="pair">配对</div>
+          </div>
+
+          <div class="cfg-body">
+            <div class="cfg-sec active" data-sec="sync">
+              <div class="group">
+                <div class="row">
+                  <div class="row-main"><div class="row-label">同步剪贴板</div><div class="row-sub">在所有设备间保持剪贴板一致</div></div>
+                  <button class="toggle" id="t-sync"><span class="knob"></span></button>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">同步图片与文件</div><div class="row-sub">关闭后只同步文本</div></div>
+                  <button class="toggle" id="t-image"><span class="knob"></span></button>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">端到端加密</div><div class="row-sub" id="e2eeSub">所有内容加密，中转服务器只见密文</div></div>
+                  <div class="e2ee" id="e2eeBadge">🔒</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="cfg-sec" data-sec="devices">
+              <div class="group" id="deviceList"></div>
+            </div>
+
+            <div class="cfg-sec" data-sec="storage">
+              <div class="group">
+                <div class="row">
+                  <div class="row-main"><div class="row-label">保留上限</div><div class="row-sub">超过后自动删除最旧条目</div></div>
+                  <div class="slider-wrap">
+                    <input type="range" min="20" max="500" step="10" class="slider" id="retention" />
+                    <div class="slider-val" id="retentionVal">200</div>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">自动清理 7 天前条目</div></div>
+                  <button class="toggle" id="t-autoclean"><span class="knob"></span></button>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">登录时启动</div></div>
+                  <button class="toggle" id="t-launch"><span class="knob"></span></button>
+                </div>
+              </div>
+            </div>
+
+            <div class="cfg-sec" data-sec="appearance">
+              <div class="group">
+                <div class="row">
+                  <div class="row-main"><div class="row-label">主题</div></div>
+                  <div class="theme-seg" id="themeSeg">
+                    <div class="theme-opt" data-theme="light">浅色</div>
+                    <div class="theme-opt" data-theme="dark">深色</div>
+                    <div class="theme-opt" data-theme="system">跟随系统</div>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">悬浮模式</div><div class="row-sub">大窗口 / 菜单栏点开的小面板（点别处自动收起）</div></div>
+                  <div class="theme-seg" id="modeSeg">
+                    <div class="theme-opt" data-mode="window">大窗口</div>
+                    <div class="theme-opt" data-mode="popover">菜单栏弹窗</div>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">唤起面板</div><div class="row-sub">点击右侧按键后按下新组合（需含 ⌘/Ctrl/⌥/⇧）</div></div>
+                  <div class="keycaps" id="hotkeyCap" title="点击录制快捷键"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="cfg-sec" data-sec="pair">
+              <div class="group">
+                <div class="row">
+                  <div class="row-main">
+                    <div class="row-label">本机配对码</div>
+                    <div class="row-sub">点击选中复制，到新设备粘贴导入（含密钥，勿外传）</div>
+                    <div class="paircode" id="pairCode" title="点击选中后 ⌘C 复制">…</div>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main">
+                    <div class="row-label">导入配对码</div>
+                    <div class="row-sub">在新设备粘贴上面的码，写入配置并重启生效；设备名需与其它设备不同</div>
+                    <input id="pairInput" class="pair-input" placeholder="clipsync1:…" />
+                    <input id="pairDevice" class="pair-input" placeholder="本机名称（留空用主机名）" />
+                    <div class="mini" id="pairImport" style="margin-top:8px;">导入并重启</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

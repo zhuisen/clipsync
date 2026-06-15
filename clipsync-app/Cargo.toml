@@ -1,0 +1,22 @@
+[package]
+name = "clipsync-app"
+version = "0.1.0"
+edition = "2021"
+description = "clipsync desktop app: egui window (clipboard history, text + image) + sync engine"
+
+[[bin]]
+name = "clipsync-app"
+path = "src/main.rs"
+
+[dependencies]
+clipsync-daemon = { path = "../clipsync-daemon" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+eframe = "0.29"
+tray-icon = "0.19"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2"
+cocoa = "0.26"

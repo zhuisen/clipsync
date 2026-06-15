@@ -1,0 +1,925 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! clipsync Tauri backend: runs the sync engine on a bg thread, exposes commands
+//! to the Liquid-Glass web front-end, applies window vibrancy + a tray icon.
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use clipsync_daemon::platform::Clipboard;
+use clipsync_daemon::sync::{self, CmdTx, Devices, EngineCmd, EngineFlags, Flags, History, Stash};
+use clipsync_daemon::{config, crypto, model};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, State, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+/// Default global hotkey. `CommandOrControl` maps to ⌘ on macOS and Ctrl on Windows,
+/// so one accelerator covers both platforms.
+const DEFAULT_HOTKEY: &str = "CommandOrControl+Shift+V";
+
+struct AppState {
+    history: History,
+    stash: Stash,
+    flags: Flags,
+    cmd_tx: CmdTx,
+    clipboard: Arc<dyn Clipboard>,
+    cfg_path: PathBuf,
+    device: String,
+    configured: bool,
+    popover_mode: Arc<AtomicBool>,
+    devices: Devices,
+    own_device: String,
+}
+
+/// Apply window chrome/size for the two floating modes.
+fn apply_panel_mode(win: &tauri::WebviewWindow, popover: bool, saved: Option<(f64, f64)>) {
+    use tauri::LogicalSize;
+    if popover {
+        // Do not toggle set_decorations dynamically on macOS as it can freeze the window.
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_skip_taskbar(true);
+    } else {
+        let _ = win.set_always_on_top(false);
+        let _ = win.set_skip_taskbar(false);
+    }
+    // honor a user-resized size if one was saved; otherwise the per-mode default
+    let (w, h) = saved.unwrap_or(if popover { (330.0, 440.0) } else { (370.0, 540.0) });
+    let _ = win.set_size(LogicalSize::new(w, h));
+}
+
+/// Show/focus the panel when hidden or behind; hide it when it's already frontmost.
+fn toggle_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let visible = w.is_visible().unwrap_or(false);
+        let focused = w.is_focused().unwrap_or(false);
+        if visible && focused {
+            let _ = w.hide();
+        } else {
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }
+}
+
+/// (Re)register the global hotkey: clear any previous binding, parse the accelerator,
+/// and attach the toggle handler. Returns Err on parse failure or OS-level conflict
+/// (another app already owns the combo); the caller logs rather than crashing.
+fn apply_hotkey(app: &tauri::AppHandle, accel: &str) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::Shortcut;
+    let shortcut: Shortcut = accel
+        .parse()
+        .map_err(|e| format!("无法解析快捷键 '{accel}': {e}"))?;
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    gs.on_shortcut(shortcut, |app, _sc, event| {
+        if event.state() == ShortcutState::Pressed {
+            toggle_main_window(app);
+        }
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct ItemDto {
+    key: u64,
+    kind: String,
+    from_self: bool,
+    ts: u64,
+    title: String,
+    image: Option<String>,
+    pinned: bool,
+}
+
+#[derive(Serialize)]
+struct StashDto {
+    id: String,
+    name: String,
+    mime: String,
+    size: usize,
+    ts: u64,
+    image: Option<String>,
+}
+
+#[derive(Serialize)]
+struct StateDto {
+    configured: bool,
+    device: String,
+    history: Vec<ItemDto>,
+    stash: Vec<StashDto>,
+    /// 0=offline, 1=connecting, 2=online (engine connection state).
+    sync_status: u32,
+}
+
+fn data_url(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{};base64,{}", mime, STANDARD.encode(bytes))
+}
+
+fn classify(text: &str) -> &'static str {
+    let t = text.trim();
+    if t.starts_with("http://") || t.starts_with("https://") {
+        "url"
+    } else {
+        "txt"
+    }
+}
+
+fn guess_mime(name: &str) -> String {
+    let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        "txt" | "md" => "text/plain",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+fn save_to_downloads(name: &str, bytes: &[u8]) -> Result<String, String> {
+    // basename only — never let a remote name traverse out of Downloads
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("file");
+    let base = match base.trim() {
+        "" | "." | ".." => "file",
+        b => b,
+    };
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map_err(|_| "no home".to_string())?;
+    let dir = PathBuf::from(&home).join("Downloads");
+    std::fs::create_dir_all(&dir).ok();
+    let now = model::now_ms();
+    let mut target = dir.join(base);
+    if target.exists() {
+        target = dir.join(format!("clipsync-{now}-{base}"));
+    }
+    std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
+    Ok(target.display().to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn set_login_item(enable: bool) -> std::io::Result<()> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = format!("{home}/Library/LaunchAgents");
+    let plist = format!("{dir}/com.clipsync.app.plist");
+    if enable {
+        let exe = std::env::current_exe()?.display().to_string();
+        std::fs::create_dir_all(&dir).ok();
+        let content = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.clipsync.app</string>
+  <key>ProgramArguments</key><array><string>{exe}</string></array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>"#
+        );
+        std::fs::write(&plist, content)?;
+        let _ = std::process::Command::new("launchctl").args(["load", &plist]).status();
+    } else {
+        let _ = std::process::Command::new("launchctl").args(["unload", &plist]).status();
+        let _ = std::fs::remove_file(&plist);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_login_item(_enable: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+// ---------- commands ----------
+
+#[tauri::command]
+fn get_state(state: State<AppState>) -> StateDto {
+    let history = state.history.lock().map(|v| v.clone()).unwrap_or_default();
+    let stash = state.stash.lock().map(|v| v.clone()).unwrap_or_default();
+    let items = history
+        .iter()
+        .map(|h| {
+            if let Some(img) = &h.image {
+                ItemDto {
+                    key: h.ts_ms,
+                    kind: "img".into(),
+                    from_self: h.from_self,
+                    ts: h.ts_ms,
+                    title: format!("图片 · {} KB", img.len() / 1024),
+                    image: Some(data_url("image/png", img)),
+                    pinned: h.pinned,
+                }
+            } else {
+                let t = h.text.clone().unwrap_or_default();
+                ItemDto {
+                    key: h.ts_ms,
+                    kind: classify(&t).into(),
+                    from_self: h.from_self,
+                    ts: h.ts_ms,
+                    title: t,
+                    image: None,
+                    pinned: h.pinned,
+                }
+            }
+        })
+        .collect();
+    let stash_items = stash
+        .iter()
+        .map(|s| StashDto {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            mime: s.mime.clone(),
+            size: s.bytes.len(),
+            ts: s.ts_ms,
+            image: if s.mime.starts_with("image/") {
+                Some(data_url(&s.mime, &s.bytes))
+            } else {
+                None
+            },
+        })
+        .collect();
+    StateDto {
+        configured: state.configured,
+        device: state.device.clone(),
+        history: items,
+        stash: stash_items,
+        sync_status: if state.configured {
+            state.flags.conn_status.load(Ordering::SeqCst)
+        } else {
+            0
+        },
+    }
+}
+
+/// Cheap revision string (no image encoding) so the UI only re-renders on change.
+#[tauri::command]
+fn get_revision(state: State<AppState>) -> String {
+    let h = state
+        .history
+        .lock()
+        .map(|v| (v.len(), v.last().map(|x| x.ts_ms).unwrap_or(0)))
+        .unwrap_or((0, 0));
+    let s = state
+        .stash
+        .lock()
+        .map(|v| (v.len(), v.last().map(|x| x.ts_ms).unwrap_or(0)))
+        .unwrap_or((0, 0));
+    format!("{}-{}-{}-{}-{}", h.0, h.1, s.0, s.1, state.flags.conn_status.load(Ordering::SeqCst))
+}
+
+#[tauri::command]
+fn copy_item(state: State<AppState>, key: u64) {
+    let item = state
+        .history
+        .lock()
+        .ok()
+        .and_then(|v| v.iter().find(|h| h.ts_ms == key).cloned());
+    if let Some(item) = item {
+        let token = crypto::random_bytes::<16>();
+        if let Some(t) = &item.text {
+            state.clipboard.write_rich(t, item.rtf.as_deref(), token);
+        } else if let Some(img) = &item.image {
+            state.clipboard.write_image(img, token);
+        }
+    }
+}
+
+/// Copy a history item as PLAIN text only (strip any RTF/formatting).
+#[tauri::command]
+fn copy_item_plain(state: State<AppState>, key: u64) {
+    let item = state
+        .history
+        .lock()
+        .ok()
+        .and_then(|v| v.iter().find(|h| h.ts_ms == key).cloned());
+    if let Some(item) = item {
+        let token = crypto::random_bytes::<16>();
+        if let Some(t) = &item.text {
+            state.clipboard.write_text(t, token);
+        } else if let Some(img) = &item.image {
+            state.clipboard.write_image(img, token);
+        }
+    }
+}
+
+#[tauri::command]
+fn clear_history(state: State<AppState>) {
+    if let Ok(mut v) = state.history.lock() {
+        v.clear();
+    }
+}
+
+/// Toggle the pinned flag on a history item (keyed by its ts_ms). Pinned items stay
+/// on top and survive the retention cap + autoclean.
+#[tauri::command]
+fn toggle_pin(state: State<AppState>, key: u64) {
+    if let Ok(mut v) = state.history.lock() {
+        if let Some(h) = v.iter_mut().find(|h| h.ts_ms == key) {
+            h.pinned = !h.pinned;
+        }
+    }
+}
+
+#[tauri::command]
+async fn add_stash(state: State<'_, AppState>) -> Result<usize, String> {
+    let files = rfd::AsyncFileDialog::new().pick_files().await;
+    let Some(files) = files else { return Ok(0) };
+    let mut n = 0usize;
+    for f in files {
+        let name = f.file_name();
+        let bytes = f.read().await;
+        if bytes.len() > sync::MAX_STASH_BYTES {
+            continue;
+        }
+        let mime = guess_mime(&name);
+        state
+            .cmd_tx
+            .send(EngineCmd::AddStash { name, mime, bytes })
+            .map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+#[tauri::command]
+fn add_stash_path(state: State<AppState>, path: String) -> Result<(), String> {
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    if bytes.len() > sync::MAX_STASH_BYTES {
+        return Err(format!("文件过大(>{}MB)", sync::MAX_STASH_BYTES / (1024 * 1024)));
+    }
+    let name = PathBuf::from(&path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let mime = guess_mime(&name);
+    state
+        .cmd_tx
+        .send(EngineCmd::AddStash { name, mime, bytes })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn download_stash(state: State<AppState>, id: String) -> Result<String, String> {
+    let entry = state
+        .stash
+        .lock()
+        .ok()
+        .and_then(|v| v.iter().find(|s| s.id == id).cloned())
+        .ok_or("not found")?;
+    save_to_downloads(&entry.name, &entry.bytes)
+}
+
+#[tauri::command]
+fn delete_stash(state: State<AppState>, id: String) {
+    let _ = state.cmd_tx.send(EngineCmd::DelStash { id: id.clone() });
+    if let Ok(mut v) = state.stash.lock() {
+        v.retain(|s| s.id != id);
+    }
+}
+
+#[tauri::command]
+fn get_config(state: State<AppState>) -> Value {
+    let f = config::load(&state.cfg_path);
+    let has_token = f.token.as_deref().map(|t| !t.is_empty() && !t.starts_with('<')).unwrap_or(false);
+    let has_gk = f.group_key.as_deref().map(|t| !t.is_empty() && !t.starts_with('<')).unwrap_or(false);
+    let devices: Vec<Value> = state
+        .devices
+        .lock()
+        .map(|v| {
+            let mut list: Vec<Value> = v
+                .iter()
+                .map(|d| {
+                    json!({
+                        "label": if d.label.is_empty() { "设备".to_string() } else { d.label.clone() },
+                        "online": d.online,
+                        "last_seen": d.last_seen,
+                        "is_self": d.device_id == state.own_device,
+                    })
+                })
+                .collect();
+            // self first, then online, then most-recent
+            list.sort_by(|a, b| {
+                let key = |x: &Value| {
+                    (
+                        !x["is_self"].as_bool().unwrap_or(false),
+                        !x["online"].as_bool().unwrap_or(false),
+                        -x["last_seen"].as_i64().unwrap_or(0),
+                    )
+                };
+                key(a).cmp(&key(b))
+            });
+            list
+        })
+        .unwrap_or_default();
+    json!({
+        "devices": devices,
+        "relay": f.relay,
+        "account": f.account,
+        "device": f.device.unwrap_or_else(|| state.device.clone()),
+        "has_token": has_token,
+        "has_group_key": has_gk,
+        "sync_enabled": f.sync_enabled.unwrap_or(true),
+        "image_sync": f.image_sync.unwrap_or(true),
+        "retention": f.retention.unwrap_or(200),
+        "autoclean_7d": f.autoclean_7d.unwrap_or(false),
+        "launch_at_login": f.launch_at_login.unwrap_or(false),
+        "theme": f.theme.unwrap_or_else(|| "dark".into()),
+        "hotkey": f.hotkey.unwrap_or_else(|| DEFAULT_HOTKEY.into()),
+        "panel_mode": f.panel_mode.unwrap_or_else(|| config::default_panel_mode().into()),
+        "cfg_path": state.cfg_path.display().to_string(),
+    })
+}
+
+#[tauri::command]
+fn set_config(state: State<AppState>, patch: Value) -> Result<(), String> {
+    config::merge_save(&state.cfg_path, &patch).map_err(|e| e.to_string())?;
+    if let Some(v) = patch.get("sync_enabled").and_then(|v| v.as_bool()) {
+        state.flags.paused.store(!v, Ordering::Relaxed);
+    }
+    if let Some(v) = patch.get("image_sync").and_then(|v| v.as_bool()) {
+        state.flags.image_sync.store(v, Ordering::Relaxed);
+    }
+    if let Some(v) = patch.get("retention").and_then(|v| v.as_u64()) {
+        state.flags.history_cap.store((v as usize).max(1), Ordering::Relaxed);
+    }
+    if let Some(v) = patch.get("autoclean_7d").and_then(|v| v.as_bool()) {
+        state.flags.autoclean_7d.store(v, Ordering::Relaxed);
+    }
+    if let Some(v) = patch.get("launch_at_login").and_then(|v| v.as_bool()) {
+        let _ = set_login_item(v);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_always_on_top(app: tauri::AppHandle, on: bool) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_always_on_top(on);
+    }
+}
+
+#[tauri::command]
+fn set_panel_mode(app: tauri::AppHandle, mode: String) {
+    let popover = mode == "popover";
+    let st = app.state::<AppState>();
+    
+    // Store mode BEFORE apply_panel_mode to avoid Focused(false) hiding the window synchronously during resize
+    st.popover_mode.store(popover, Ordering::Relaxed);
+    
+    if let Some(win) = app.get_webview_window("main") {
+        let f = config::load(&st.cfg_path);
+        apply_panel_mode(&win, popover, f.win_w.zip(f.win_h));
+        // Force a window un-hide to clear any rendering glitches
+        let _ = win.hide();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    let _ = config::merge_save(
+        &st.cfg_path,
+        &json!({ "panel_mode": if popover { "popover" } else { "window" } }),
+    );
+}
+
+/// Register a new global hotkey from the config UI and persist it.
+#[tauri::command]
+fn set_hotkey(app: tauri::AppHandle, accel: String) -> Result<(), String> {
+    apply_hotkey(&app, &accel)?;
+    let st = app.state::<AppState>();
+    config::merge_save(&st.cfg_path, &json!({ "hotkey": accel })).map_err(|e| e.to_string())
+}
+
+/// Temporarily clear the global hotkey so the webview can receive raw keystrokes
+/// while the user is recording a new combo (otherwise the OS swallows the currently
+/// registered accelerator before it reaches the page). The UI calls set_hotkey to
+/// commit, or re-applies the current hotkey to cancel.
+#[tauri::command]
+fn suspend_hotkey(app: tauri::AppHandle) {
+    let _ = app.global_shortcut().unregister_all();
+}
+
+// ---- device pairing (copy-paste short code) ----
+
+/// Build a copy-paste pairing code carrying everything a new device needs to join:
+/// relay + account + token + group_key + epoch, base64(JSON) with a versioned prefix.
+/// NOTE: this contains the E2EE secret — it's a transfer mechanism, not a public id.
+#[tauri::command]
+fn generate_pair_code(state: State<AppState>) -> Result<String, String> {
+    let f = config::load(&state.cfg_path);
+    let token = f
+        .token
+        .filter(|t| !t.is_empty() && !t.starts_with('<'))
+        .ok_or("本机尚未配置 token")?;
+    let group_key = f
+        .group_key
+        .filter(|t| !t.is_empty() && !t.starts_with('<'))
+        .ok_or("本机尚未配置 group_key")?;
+    let relay = f.relay.ok_or("缺少 relay")?;
+    let account = f.account.unwrap_or_else(|| "me".into());
+    let epoch = f.epoch.unwrap_or(1);
+    let payload = json!({
+        "relay": relay, "account": account, "token": token,
+        "group_key": group_key, "epoch": epoch,
+    });
+    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    Ok(format!("clipsync1:{}", STANDARD.encode(bytes)))
+}
+
+/// Import a pairing code: decode, validate, write the secrets into config.json. The
+/// device name is auto-set DIFFERENT from the source (device_id = blake3(name); a
+/// shared name would make the two devices ignore each other). Caller restarts to apply.
+#[tauri::command]
+fn import_pair_code(state: State<AppState>, code: String, device: Option<String>) -> Result<(), String> {
+    let b64 = code
+        .trim()
+        .strip_prefix("clipsync1:")
+        .ok_or("无效配对码（缺少 clipsync1: 前缀）")?;
+    let bytes = STANDARD.decode(b64.trim()).map_err(|_| "配对码解码失败".to_string())?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| "配对码格式错误".to_string())?;
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|s| s.to_string());
+    let relay = get("relay").ok_or("配对码缺少 relay")?;
+    let account = get("account").unwrap_or_else(|| "me".into());
+    let token = get("token").ok_or("配对码缺少 token")?;
+    let group_key = get("group_key").ok_or("配对码缺少 group_key")?;
+    if group_key.len() != 64 || !group_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("group_key 非法（应为 64 位十六进制）".into());
+    }
+    let epoch = v.get("epoch").and_then(|x| x.as_u64()).unwrap_or(1);
+    let dev = device
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(config::hostname);
+    let patch = json!({
+        "relay": relay, "account": account, "token": token,
+        "group_key": group_key, "epoch": epoch, "device": dev,
+    });
+    config::merge_save(&state.cfg_path, &patch).map_err(|e| e.to_string())
+}
+
+/// Relaunch the app so a freshly-imported config takes effect (the engine reads
+/// config only at startup).
+#[tauri::command]
+fn restart_app(app: tauri::AppHandle) {
+    app.restart();
+}
+
+fn backend() -> Arc<dyn Clipboard> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(clipsync_daemon::platform::macos::MacosClipboard::new())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(clipsync_daemon::platform::windows::WindowsClipboard::new())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Arc::new(clipsync_daemon::platform::mock::MockClipboard::new())
+    }
+}
+
+fn main() {
+    // portable mode: prefer a config.json next to the executable (Windows zip),
+    // otherwise fall back to ~/.config/clipsync/config.json
+    let cfg_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("config.json")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(config::default_path);
+    let file = config::load(&cfg_path);
+    let history_path = cfg_path.with_file_name("history.json");
+    let configured =
+        file.relay.is_some() && file.account.is_some() && file.group_key.is_some();
+    if !configured && !cfg_path.exists() {
+        let _ = config::write_template(&cfg_path);
+    }
+    let device = file.device.clone().unwrap_or_else(config::hostname);
+
+    let history: History = Arc::new(Mutex::new(Vec::new()));
+    // restore persisted history (incl. pins) so a restart doesn't lose it
+    if let Ok(mut v) = history.lock() {
+        *v = sync::load_history(&history_path);
+    }
+    let stash: Stash = Arc::new(Mutex::new(Vec::new()));
+    let flags: Flags = Arc::new(EngineFlags::new(
+        !file.sync_enabled.unwrap_or(true),
+        file.image_sync.unwrap_or(true),
+        file.retention.unwrap_or(200),
+        file.autoclean_7d.unwrap_or(false),
+    ));
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let devices: Devices = Arc::new(Mutex::new(Vec::new()));
+    let own_device = model::device_id_hex(&device);
+
+    if configured {
+        if let (Some(account), Some(relay), Some(gk_hex)) =
+            (file.account.clone(), file.relay.clone(), file.group_key.clone())
+        {
+            if let Ok(gk_v) = model::from_hex(&gk_hex) {
+                if let Ok(group_key) = <[u8; 32]>::try_from(gk_v) {
+                    let eng = sync::EngineConfig {
+                        account,
+                        device_label: device.clone(),
+                        relay_url: relay,
+                        token: file.token.clone().unwrap_or_else(|| "testtoken".into()),
+                        group_key,
+                        epoch: file.epoch.unwrap_or(1),
+                    };
+                    let (h, s, fl, dv) =
+                        (history.clone(), stash.clone(), flags.clone(), devices.clone());
+                    let cb = backend();
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_multi_thread()
+                            .enable_all()
+                            .build()
+                            .expect("rt");
+                        rt.block_on(async move {
+                            if let Err(e) =
+                                sync::run(eng, cb, Some(h), Some(s), Some(cmd_rx), Some(fl), Some(dv)).await
+                            {
+                                eprintln!("clipsync engine stopped: {e}");
+                            }
+                        });
+                    });
+                }
+            }
+        }
+    }
+
+    let popover_init = file.panel_mode.as_deref().unwrap_or(config::default_panel_mode()) == "popover";
+    let popover_mode = Arc::new(AtomicBool::new(popover_init));
+    let initial_hotkey = file.hotkey.clone().unwrap_or_else(|| DEFAULT_HOTKEY.to_string());
+    let saved_size = file.win_w.zip(file.win_h);
+    let cfg_path_save = cfg_path.clone();
+    let cfg_path_exit = cfg_path.clone();
+
+    let history_save = history.clone();
+    let history_exit = history.clone();
+    let state = AppState {
+        history,
+        stash,
+        flags,
+        cmd_tx,
+        clipboard: backend(),
+        cfg_path,
+        device,
+        configured,
+        popover_mode: popover_mode.clone(),
+        devices,
+        own_device,
+    };
+
+    let exiting = Arc::new(AtomicBool::new(false));
+    let exiting_setup = exiting.clone();
+    let popover_setup = popover_mode.clone();
+
+    // periodic background saver: persist history (incl. pins) every few seconds so a
+    // restart/crash doesn't lose it. A cheap signature check skips no-op writes.
+    {
+        let h = history_save;
+        let path = history_path.clone();
+        let ex = exiting.clone();
+        std::thread::spawn(move || {
+            let mut last_sig = (usize::MAX, 0u64, 0usize);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                if ex.load(Ordering::SeqCst) {
+                    break;
+                }
+                // Cheap path when idle: compute the signature under a brief lock and
+                // ONLY clone the (possibly image-heavy) history when it actually changed.
+                let snap = match h.lock() {
+                    Ok(v) => {
+                        let sig = sync::history_sig(&v);
+                        if sig == last_sig {
+                            continue;
+                        }
+                        last_sig = sig;
+                        v.clone()
+                    }
+                    Err(_) => continue,
+                };
+                sync::save_history(&path, &snap);
+            }
+        });
+    }
+
+    let app = tauri::Builder::default()
+        .manage(state)
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_positioner::init())
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            copy_item,
+            copy_item_plain,
+            clear_history,
+            toggle_pin,
+            add_stash,
+            add_stash_path,
+            download_stash,
+            delete_stash,
+            get_config,
+            set_config,
+            set_always_on_top,
+            get_revision,
+            set_panel_mode,
+            set_hotkey,
+            suspend_hotkey,
+            generate_pair_code,
+            import_pair_code,
+            restart_app,
+        ])
+        .setup(move |app| {
+            let win = app.get_webview_window("main").expect("main window");
+
+            #[cfg(target_os = "macos")]
+            {
+                use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
+                let _ = apply_vibrancy(
+                    &win,
+                    NSVisualEffectMaterial::HudWindow,
+                    Some(NSVisualEffectState::Active),
+                    Some(16.0),
+                );
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use window_vibrancy::apply_acrylic;
+                let _ = apply_acrylic(&win, Some((18, 20, 27, 200)));
+            }
+
+            // Run as a menu-bar/tray background agent on macOS: no Dock icon, don't
+            // steal focus from the frontmost app (HIG: a resident menu-bar utility).
+            #[cfg(target_os = "macos")]
+            let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            // apply the saved floating mode (window vs menu-bar popover) + saved size
+            apply_panel_mode(&win, popover_setup.load(Ordering::Relaxed), saved_size);
+            let pm_tray = popover_setup.clone();
+
+            // global hotkey to summon/dismiss the panel (configurable in the UI). A
+            // conflict (another app owns the combo) just logs — the app still runs.
+            if let Err(e) = apply_hotkey(&app.handle(), &initial_hotkey) {
+                eprintln!("clipsync: global hotkey '{initial_hotkey}' not registered: {e}");
+            }
+
+            // tray icon
+            let show = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出 Clipsync", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &quit])?;
+            // tray icon: monochrome TEMPLATE on macOS (auto-adapts to light/dark menu
+            // bar + selected state), colored app icon on Windows (a black template would
+            // be invisible on the taskbar). Left-click toggles the panel; right-click menu.
+            let tray_builder = TrayIconBuilder::with_id("tray")
+                .menu(&menu)
+                .show_menu_on_left_click(false);
+            #[cfg(target_os = "macos")]
+            let tray_builder = tray_builder
+                .icon(tauri::include_image!("icons/tray-template.png"))
+                .icon_as_template(true);
+            #[cfg(not(target_os = "macos"))]
+            let tray_builder = tray_builder.icon(app.default_window_icon().unwrap().clone());
+            let _tray = tray_builder
+                .on_menu_event(|app, ev| match ev.id.as_ref() {
+                    "show" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(move |tray, ev| {
+                    // cache the tray icon location for the Positioner plugin
+                    tauri_plugin_positioner::on_tray_event(tray.app_handle(), &ev);
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = ev
+                    {
+                        if let Some(w) = tray.app_handle().get_webview_window("main") {
+                            if pm_tray.load(Ordering::Relaxed) {
+                                // menu-bar popover: toggle, anchored under the tray icon
+                                // via the Positioner plugin (handles screen edges/scaling)
+                                if w.is_visible().unwrap_or(false) {
+                                    let _ = w.hide();
+                                } else {
+                                    use tauri_plugin_positioner::{Position, WindowExt};
+                                    let _ = w.move_window(Position::TrayBottomCenter);
+                                    let _ = w.show();
+                                    let _ = w.set_focus();
+                                }
+                            } else {
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    }
+                })
+                .build(app)?;
+
+            // close button hides to tray instead of quitting (but allow real quit);
+            // in popover mode, losing focus also hides the panel.
+            let win2 = win.clone();
+            let ex = exiting_setup.clone();
+            let pm_blur = popover_setup.clone();
+            win.on_window_event(move |ev| match ev {
+                WindowEvent::CloseRequested { api, .. } => {
+                    if !ex.load(Ordering::SeqCst) {
+                        api.prevent_close();
+                        let _ = win2.hide();
+                    }
+                }
+                WindowEvent::Focused(false) => {
+                    // persist the (possibly user-resized) window size, deduped, so it
+                    // survives quit/reopen
+                    if let Ok(sz) = win2.inner_size() {
+                        let scale = win2.scale_factor().unwrap_or(1.0);
+                        let w = (sz.width as f64 / scale).round();
+                        let h = (sz.height as f64 / scale).round();
+                        if w > 0.0 && h > 0.0 {
+                            let f = config::load(&cfg_path_save);
+                            if f.win_w != Some(w) || f.win_h != Some(h) {
+                                let _ = config::merge_save(&cfg_path_save, &json!({ "win_w": w, "win_h": h }));
+                            }
+                        }
+                    }
+                    if pm_blur.load(Ordering::Relaxed) {
+                        let _ = win2.hide();
+                    }
+                }
+                _ => {}
+            });
+
+            // unread badge (macOS menu bar): while the panel is hidden, swap the
+            // template icon to a red-dot version when new clips arrive; restore the
+            // plain template once the panel is shown again. Red dot is a separate
+            // (non-template) image so the color survives, per the runbook.
+            #[cfg(target_os = "macos")]
+            {
+                let h_app = app.handle().clone();
+                let hist = app.state::<AppState>().history.clone();
+                std::thread::spawn(move || {
+                    let mut last_seen = hist.lock().map(|v| v.len()).unwrap_or(0);
+                    let mut unread = false;
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        // "seen" == the panel is focused (foreground); a hidden OR
+                        // background-but-visible window both count as not-seen so new
+                        // clips raise the badge in window mode too.
+                        let focused = h_app
+                            .get_webview_window("main")
+                            .and_then(|w| w.is_focused().ok())
+                            .unwrap_or(false);
+                        let len = hist.lock().map(|v| v.len()).unwrap_or(last_seen);
+                        if focused {
+                            last_seen = len;
+                            if unread {
+                                unread = false;
+                                if let Some(tray) = h_app.tray_by_id("tray") {
+                                    let _ = tray.set_icon(Some(tauri::include_image!("icons/tray-template.png")));
+                                    let _ = tray.set_icon_as_template(true);
+                                }
+                            }
+                        } else if len > last_seen && !unread {
+                            unread = true;
+                            if let Some(tray) = h_app.tray_by_id("tray") {
+                                let _ = tray.set_icon(Some(tauri::include_image!("icons/tray-unread.png")));
+                                let _ = tray.set_icon_as_template(false);
+                            }
+                        }
+                    }
+                });
+            }
+
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building clipsync");
+
+    app.run(move |app_h, event| {
+        // Save on BOTH events: tray "quit" calls app.exit() which emits Exit (not
+        // ExitRequested); window-close emits ExitRequested. Cover both so a clean quit
+        // always flushes the latest history (the 4s periodic saver only covers crashes).
+        if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+            exiting.store(true, Ordering::SeqCst);
+            if let Ok(v) = history_exit.lock() {
+                sync::save_history(&history_path, &v);
+            }
+            // persist the final window size on quit
+            if let Some(w) = app_h.get_webview_window("main") {
+                if let Ok(sz) = w.inner_size() {
+                    let scale = w.scale_factor().unwrap_or(1.0);
+                    let ww = (sz.width as f64 / scale).round();
+                    let hh = (sz.height as f64 / scale).round();
+                    if ww > 0.0 && hh > 0.0 {
+                        let _ = config::merge_save(&cfg_path_exit, &json!({ "win_w": ww, "win_h": hh }));
+                    }
+                }
+            }
+        }
+    });
+}

@@ -1,0 +1,405 @@
+//! Wire model: ids, hex, HLC, canonical bundle, fixed-width binary AAD, frames.
+//!
+//! Per spec v1.1: AAD for clip-event is a STRICT fixed-width big-endian binary
+//! struct (never canonical_json), bound into the AEAD so the relay cannot tamper
+//! with any header field without breaking decryption.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// ---------- hex (no extra crate) ----------
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(char::from_digit((b >> 4) as u32, 16).unwrap());
+        s.push(char::from_digit((b & 0xf) as u32, 16).unwrap());
+    }
+    s
+}
+
+pub fn from_hex16(s: &str) -> Result<[u8; 16], String> {
+    let v = from_hex(s)?;
+    v.try_into().map_err(|_| "expected 16 bytes".to_string())
+}
+
+pub fn from_hex(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 {
+        return Err("odd hex length".into());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let hi = (b[i] as char).to_digit(16).ok_or("bad hex")?;
+        let lo = (b[i + 1] as char).to_digit(16).ok_or("bad hex")?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Ok(out)
+}
+
+// ---------- time ----------
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// ---------- HLC ----------
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hlc {
+    pub wall_ms: u64,
+    pub logical: u32,
+}
+
+impl Hlc {
+    /// Total order key for LWW (tie-break with origin id at call site).
+    pub fn order_key(&self) -> (u64, u32) {
+        (self.wall_ms, self.logical)
+    }
+}
+
+/// HLC generator that survives clock rollback (NTP jump / sleep) by never
+/// letting `wall` decrease below the max ever seen.
+#[derive(Debug, Clone)]
+pub struct HlcState {
+    last: Hlc,
+    pub max_known_wall_ms: u64,
+}
+
+impl HlcState {
+    pub fn new(max_known_wall_ms: u64) -> Self {
+        Self {
+            last: Hlc { wall_ms: 0, logical: 0 },
+            max_known_wall_ms,
+        }
+    }
+
+    /// Generate a new local event timestamp.
+    pub fn tick(&mut self) -> Hlc {
+        let phys = now_ms().max(self.max_known_wall_ms);
+        let next = if phys > self.last.wall_ms {
+            Hlc { wall_ms: phys, logical: 0 }
+        } else {
+            Hlc { wall_ms: self.last.wall_ms, logical: self.last.logical + 1 }
+        };
+        self.last = next;
+        self.max_known_wall_ms = self.max_known_wall_ms.max(next.wall_ms);
+        next
+    }
+
+    /// Merge a received remote HLC into local state (monotonic).
+    pub fn merge(&mut self, remote: Hlc) {
+        let phys = now_ms();
+        let wall = self
+            .last
+            .wall_ms
+            .max(remote.wall_ms)
+            .max(phys)
+            .max(self.max_known_wall_ms);
+        let logical = if wall == self.last.wall_ms && wall == remote.wall_ms {
+            self.last.logical.max(remote.logical) + 1
+        } else if wall == self.last.wall_ms {
+            self.last.logical + 1
+        } else if wall == remote.wall_ms {
+            remote.logical + 1
+        } else {
+            0
+        };
+        self.last = Hlc { wall_ms: wall, logical };
+        self.max_known_wall_ms = self.max_known_wall_ms.max(wall);
+    }
+}
+
+// ---------- text canonicalization ----------
+
+/// Normalize CRLF/CR -> LF; reject embedded NUL. NO unicode normalization
+/// (would alter passwords). Used before hashing/encrypting and before
+/// computing the loop-guard hash.
+pub fn canonicalize_text(s: &str) -> Result<String, String> {
+    if s.contains('\u{0}') {
+        return Err("text contains embedded NUL".into());
+    }
+    Ok(s.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+pub fn bundle_hash(text_lf: &str) -> String {
+    bundle_hash_bytes(text_lf.as_bytes())
+}
+
+/// The 16-byte device id (hex) derived from a device label — matches the engine.
+pub fn device_id_hex(label: &str) -> String {
+    to_hex(&blake3::hash(label.as_bytes()).as_bytes()[..16])
+}
+
+/// Content hash over raw bytes (text bytes or image bytes) — used for the
+/// loop-guard / dedup regardless of content type.
+pub fn bundle_hash_bytes(b: &[u8]) -> String {
+    to_hex(blake3::hash(b).as_bytes())
+}
+
+// ---------- canonical bundle (plaintext, encrypted) ----------
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Bundle {
+    pub formats: BTreeMap<String, String>,
+    pub bundle_hash: String,
+    pub created_ms: u64,
+}
+
+impl Bundle {
+    pub fn text(text_lf: &str, created_ms: u64) -> Self {
+        let mut formats = BTreeMap::new();
+        formats.insert("text/plain".to_string(), text_lf.to_string());
+        Self {
+            formats,
+            bundle_hash: bundle_hash(text_lf),
+            created_ms,
+        }
+    }
+
+    /// Image clip (PNG bytes, stored base64 in the encrypted bundle).
+    pub fn image_png(png: &[u8], created_ms: u64) -> Self {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        let mut formats = BTreeMap::new();
+        formats.insert("image/png".to_string(), STANDARD.encode(png));
+        Self {
+            formats,
+            bundle_hash: bundle_hash_bytes(png),
+            created_ms,
+        }
+    }
+
+    pub fn text_plain(&self) -> Option<&str> {
+        self.formats.get("text/plain").map(|s| s.as_str())
+    }
+
+    /// RTF representation, if the bundle carries one (added on top of text/plain).
+    pub fn rtf(&self) -> Option<&str> {
+        self.formats.get("text/rtf").map(|s| s.as_str())
+    }
+
+    pub fn is_image(&self) -> bool {
+        self.formats.contains_key("image/png")
+    }
+
+    pub fn image_png_bytes(&self) -> Option<Vec<u8>> {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        self.formats
+            .get("image/png")
+            .and_then(|b| STANDARD.decode(b).ok())
+    }
+
+    pub fn to_plaintext_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("bundle serializes")
+    }
+
+    pub fn from_plaintext_bytes(b: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(b).map_err(|e| e.to_string())
+    }
+}
+
+// ---------- fixed-width binary AAD ----------
+
+pub const MSG_TYPE_CLIP: u8 = 0x01;
+
+/// Strict fixed-width big-endian AAD (58 bytes). Bound into the clip AEAD.
+/// Layout: ver(1) type(1) epoch(4) origin(16) seq(8) hlc_wall(8) hlc_logical(4) event_id(16)
+pub fn aad_bytes(
+    v: u8,
+    msg_type: u8,
+    epoch: u32,
+    origin: &[u8; 16],
+    seq: u64,
+    hlc: &Hlc,
+    event_id: &[u8; 16],
+) -> Vec<u8> {
+    let mut b = Vec::with_capacity(58);
+    b.push(v);
+    b.push(msg_type);
+    b.extend_from_slice(&epoch.to_be_bytes());
+    b.extend_from_slice(origin);
+    b.extend_from_slice(&seq.to_be_bytes());
+    b.extend_from_slice(&hlc.wall_ms.to_be_bytes());
+    b.extend_from_slice(&hlc.logical.to_be_bytes());
+    b.extend_from_slice(event_id);
+    b
+}
+
+// ---------- stash (deliberate temporary shared inbox) ----------
+
+pub const MSG_TYPE_STASH: u8 = 0x02;
+
+/// AAD for a stash item: ver(1) type(1) origin(16) id(16) = 34 bytes.
+pub fn stash_aad(v: u8, origin: &[u8; 16], id: &[u8; 16]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(34);
+    b.push(v);
+    b.push(MSG_TYPE_STASH);
+    b.extend_from_slice(origin);
+    b.extend_from_slice(id);
+    b
+}
+
+/// Encrypted stash item on the wire (relay stores & rebroadcasts this verbatim).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct StashEnvelope {
+    pub v: u8,
+    pub id: String,     // hex16
+    pub origin: String, // hex16
+    pub ts: u64,
+    pub nonce: String, // b64 (24B)
+    pub ct: String,    // b64 AEAD(K_clip, stash_aad, StashPlain json)
+}
+
+/// Decrypted stash payload.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct StashPlain {
+    pub name: String,
+    pub mime: String,
+    pub data: String, // base64 file bytes
+}
+
+// ---------- clip-event (wire) ----------
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ClipEvent {
+    pub v: u8,
+    pub epoch: u32,
+    pub origin: String,   // hex16
+    pub seq: u64,
+    pub hlc: Hlc,
+    pub event_id: String, // hex16
+    pub nonce: String,    // base64 (24B)
+    pub ct: String,       // base64 AEAD ciphertext
+}
+
+// ---------- frames (client <-> relay) ----------
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(tag = "type")]
+pub enum ClientMsg {
+    /// First frame after connect. (P0: token in-band; spec calls for Authorization header — see README.)
+    #[serde(rename = "hello")]
+    Hello {
+        account: String,
+        device_id: String,
+        label: String,
+        token: String,
+        epoch: u32,
+        last_cursor: u64,
+    },
+    #[serde(rename = "event")]
+    Event { event: ClipEvent },
+    #[serde(rename = "stash_add")]
+    StashAdd { item: StashEnvelope },
+    #[serde(rename = "stash_del")]
+    StashDel { id: String },
+    #[serde(rename = "ping")]
+    Ping { t: u64 },
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(tag = "type")]
+pub enum ServerMsg {
+    #[serde(rename = "sync_begin")]
+    SyncBegin { base_cursor: u64 },
+    #[serde(rename = "event")]
+    Event { cursor: u64, event: ClipEvent },
+    #[serde(rename = "sync_complete")]
+    SyncComplete { cursor: u64 },
+    #[serde(rename = "ack")]
+    Ack { event_id: String, cursor: u64 },
+    #[serde(rename = "pong")]
+    Pong { t: u64 },
+    #[serde(rename = "error")]
+    Error { message: String },
+    #[serde(rename = "stash_item")]
+    StashItem { item: StashEnvelope },
+    #[serde(rename = "stash_removed")]
+    StashRemoved { id: String },
+    #[serde(rename = "stash_snapshot")]
+    StashSnapshot { items: Vec<StashEnvelope> },
+    #[serde(rename = "devices")]
+    Devices { devices: Vec<DeviceInfo> },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    pub label: String,
+    pub online: bool,
+    pub last_seen: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_roundtrip() {
+        let b = [0u8, 1, 255, 16, 200, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+        let h = to_hex(&b);
+        assert_eq!(h.len(), 32);
+        assert_eq!(from_hex16(&h).unwrap(), b);
+    }
+
+    #[test]
+    fn canonicalize_crlf() {
+        assert_eq!(canonicalize_text("a\r\nb\rc").unwrap(), "a\nb\nc");
+        assert!(canonicalize_text("a\u{0}b").is_err());
+        // CJK preserved
+        assert_eq!(canonicalize_text("你好\r\n世界").unwrap(), "你好\n世界");
+    }
+
+    #[test]
+    fn aad_is_fixed_width() {
+        let id = [9u8; 16];
+        let origin = [1u8; 16];
+        let a = aad_bytes(1, MSG_TYPE_CLIP, 1, &origin, 42, &Hlc { wall_ms: 5, logical: 0 }, &id);
+        assert_eq!(a.len(), 58);
+        // deterministic
+        let b = aad_bytes(1, MSG_TYPE_CLIP, 1, &origin, 42, &Hlc { wall_ms: 5, logical: 0 }, &id);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn bundle_roundtrip_and_hash_stable() {
+        let b = Bundle::text("hello 你好", 123);
+        assert_eq!(b.text_plain(), Some("hello 你好"));
+        let bytes = b.to_plaintext_bytes();
+        let b2 = Bundle::from_plaintext_bytes(&bytes).unwrap();
+        assert_eq!(b, b2);
+        assert_eq!(b.bundle_hash, bundle_hash("hello 你好"));
+    }
+
+    #[test]
+    fn image_bundle_roundtrip() {
+        let png = b"\x89PNG\r\n\x1a\n fake-png-bytes \xff\x00\x10";
+        let b = Bundle::image_png(png, 99);
+        assert!(b.is_image());
+        assert_eq!(b.text_plain(), None);
+        let bytes = b.to_plaintext_bytes();
+        let b2 = Bundle::from_plaintext_bytes(&bytes).unwrap();
+        assert_eq!(b2.image_png_bytes().unwrap(), png);
+        assert_eq!(b.bundle_hash, bundle_hash_bytes(png));
+    }
+
+    #[test]
+    fn hlc_monotonic_under_rollback() {
+        let mut h = HlcState::new(1_000_000);
+        let a = h.tick();
+        assert!(a.wall_ms >= 1_000_000);
+        // merge a remote that is far in the future
+        h.merge(Hlc { wall_ms: 9_999_999_999, logical: 3 });
+        let c = h.tick();
+        assert!(c.order_key() > a.order_key());
+        assert!(c.wall_ms >= 9_999_999_999);
+    }
+}

@@ -1,0 +1,787 @@
+//! Sync engine (spec v1.1 §4-§6): WS control plane, encrypted clip-events,
+//! loop guard, event_id dedup, HLC last-writer-wins. Now carries text OR image
+//! (PNG) clips, and exposes a shared history buffer for the UI.
+
+use crate::crypto::{self, SubKeys};
+use crate::model::*;
+use crate::platform::Clipboard;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{debug, info, warn};
+
+const RECENT_WRITES_CAP: usize = 8;
+const SEEN_CAP: usize = 1000;
+const MARKER_STRIP_SUPPRESS_MS: u64 = 500;
+const MAX_TEXT_BYTES: usize = 256 * 1024;
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const HISTORY_CAP: usize = 200;
+
+/// One item shown in the UI history panel.
+#[derive(Clone)]
+pub struct HistoryItem {
+    pub ts_ms: u64,
+    pub origin: String,
+    pub from_self: bool,
+    pub text: Option<String>,
+    pub image: Option<Vec<u8>>,
+    /// Pinned items stay on top and are exempt from the retention cap + autoclean.
+    pub pinned: bool,
+    /// RTF representation for text clips (preserves formatting), if any.
+    pub rtf: Option<String>,
+}
+
+pub type History = Arc<Mutex<Vec<HistoryItem>>>;
+
+/// A deliberately-stashed file/image (the shared temporary inbox).
+#[derive(Clone)]
+pub struct StashEntry {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub origin: String,
+    pub ts_ms: u64,
+}
+
+pub type Stash = Arc<Mutex<Vec<StashEntry>>>;
+
+/// Device presence list (from the relay), shown in the config panel.
+pub type Devices = Arc<Mutex<Vec<crate::model::DeviceInfo>>>;
+
+/// Commands from the UI thread to the engine (sent over WS).
+pub enum EngineCmd {
+    AddStash { name: String, mime: String, bytes: Vec<u8> },
+    DelStash { id: String },
+}
+
+pub type CmdRx = tokio::sync::mpsc::UnboundedReceiver<EngineCmd>;
+pub type CmdTx = tokio::sync::mpsc::UnboundedSender<EngineCmd>;
+
+/// Live, UI-tunable engine flags (set from the config panel).
+pub struct EngineFlags {
+    pub paused: std::sync::atomic::AtomicBool,
+    pub image_sync: std::sync::atomic::AtomicBool,
+    pub history_cap: std::sync::atomic::AtomicUsize,
+    pub autoclean_7d: std::sync::atomic::AtomicBool,
+    /// Engine connection state for the UI: 0=offline, 1=connecting, 2=online.
+    /// Written by the engine thread, read by the Tauri command thread (SeqCst).
+    pub conn_status: std::sync::atomic::AtomicU32,
+}
+
+impl EngineFlags {
+    pub fn new(paused: bool, image_sync: bool, cap: usize, autoclean_7d: bool) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
+        Self {
+            paused: AtomicBool::new(paused),
+            image_sync: AtomicBool::new(image_sync),
+            history_cap: AtomicUsize::new(cap.max(1)),
+            autoclean_7d: AtomicBool::new(autoclean_7d),
+            conn_status: AtomicU32::new(0),
+        }
+    }
+}
+
+const SEVEN_DAYS_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+pub type Flags = Arc<EngineFlags>;
+
+fn flag(flags: &Option<Flags>, f: impl Fn(&EngineFlags) -> bool, default: bool) -> bool {
+    flags.as_ref().map(|x| f(x)).unwrap_or(default)
+}
+
+/// Surface the engine connection state to the UI: 0=offline, 1=connecting, 2=online.
+fn set_conn(flags: &Option<Flags>, v: u32) {
+    if let Some(f) = flags {
+        f.conn_status.store(v, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Max size of a single stash (收纳箱) item. Single source of truth — the Tauri
+/// UI references this same constant so the pre-send check can't drift.
+pub const MAX_STASH_BYTES: usize = 50 * 1024 * 1024;
+/// WebSocket message/frame cap. tungstenite defaults (64 MiB message, 16 MiB
+/// frame) reject a large stash item: a MAX_STASH_BYTES file inflates to ~1.8x on
+/// the wire (StashPlain.data base64 -> encrypt -> ct base64 again). 128 MiB
+/// comfortably carries a 50 MiB file (~89 MiB wire) with headroom.
+const MAX_WS_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
+
+fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    let mut c = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    c.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
+    c.max_frame_size = Some(MAX_WS_MESSAGE_BYTES);
+    c
+}
+
+fn put_stash(stash: &Option<Stash>, entry: StashEntry) {
+    if let Some(s) = stash {
+        if let Ok(mut v) = s.lock() {
+            if v.iter().any(|e| e.id == entry.id) {
+                return;
+            }
+            v.push(entry);
+        }
+    }
+}
+
+fn remove_stash(stash: &Option<Stash>, id: &str) {
+    if let Some(s) = stash {
+        if let Ok(mut v) = s.lock() {
+            v.retain(|e| e.id != id);
+        }
+    }
+}
+
+fn push_history(hist: &Option<History>, mut item: HistoryItem, cap: usize, autoclean_7d: bool) {
+    if let Some(h) = hist {
+        if let Ok(mut v) = h.lock() {
+            // move-to-top dedup: drop any existing entry with identical content, then
+            // append the fresh one. Re-copying the same text/image moves it to the top
+            // instead of duplicating (Maccy/Paste behaviour). Carry a pin across the
+            // dedup so re-copying a pinned clip stays pinned.
+            let same = |e: &HistoryItem| {
+                let same_text = matches!((&e.text, &item.text), (Some(a), Some(b)) if a == b);
+                let same_image = matches!((&e.image, &item.image), (Some(a), Some(b)) if a == b);
+                same_text || same_image
+            };
+            if v.iter().any(|e| same(e) && e.pinned) {
+                item.pinned = true;
+            }
+            v.retain(|e| !same(e));
+            v.push(item);
+            // auto-clean entries older than 7 days (config panel toggle) — never evict
+            // pinned items.
+            if autoclean_7d {
+                let cutoff = now_ms().saturating_sub(SEVEN_DAYS_MS);
+                v.retain(|e| e.pinned || e.ts_ms >= cutoff);
+            }
+            // enforce the retention cap by dropping only the OLDEST UNPINNED entries.
+            let cap = cap.max(1);
+            while v.len() > cap {
+                match v.iter().position(|e| !e.pinned) {
+                    Some(i) => {
+                        v.remove(i);
+                    }
+                    None => break, // everything is pinned; keep them all
+                }
+            }
+        }
+    }
+}
+
+fn current_cap(flags: &Option<Flags>) -> usize {
+    use std::sync::atomic::Ordering;
+    flags
+        .as_ref()
+        .map(|f| f.history_cap.load(Ordering::Relaxed))
+        .unwrap_or(HISTORY_CAP)
+}
+
+fn current_autoclean(flags: &Option<Flags>) -> bool {
+    use std::sync::atomic::Ordering;
+    flags
+        .as_ref()
+        .map(|f| f.autoclean_7d.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedItem {
+    ts_ms: u64,
+    origin: String,
+    from_self: bool,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    image_b64: Option<String>,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    rtf: Option<String>,
+}
+
+/// Load clipboard history from disk (empty Vec on any error — best-effort).
+pub fn load_history(path: &std::path::Path) -> Vec<HistoryItem> {
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(_) => return Vec::new(),
+    };
+    let items: Vec<PersistedItem> = match serde_json::from_slice(&data) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    items
+        .into_iter()
+        .map(|p| HistoryItem {
+            ts_ms: p.ts_ms,
+            origin: p.origin,
+            from_self: p.from_self,
+            text: p.text,
+            image: p.image_b64.and_then(|b| STANDARD.decode(b).ok()),
+            pinned: p.pinned,
+            rtf: p.rtf,
+        })
+        .collect()
+}
+
+/// Persist clipboard history (images base64-encoded) via atomic temp-write + rename.
+pub fn save_history(path: &std::path::Path, items: &[HistoryItem]) {
+    let persisted: Vec<PersistedItem> = items
+        .iter()
+        .map(|h| PersistedItem {
+            ts_ms: h.ts_ms,
+            origin: h.origin.clone(),
+            from_self: h.from_self,
+            text: h.text.clone(),
+            image_b64: h.image.as_ref().map(|b| STANDARD.encode(b)),
+            pinned: h.pinned,
+            rtf: h.rtf.clone(),
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_vec(&persisted) {
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Cheap change signature so the periodic saver skips no-op writes.
+pub fn history_sig(items: &[HistoryItem]) -> (usize, u64, usize) {
+    let last = items.last().map(|h| h.ts_ms).unwrap_or(0);
+    let pinned = items.iter().filter(|h| h.pinned).count();
+    (items.len(), last, pinned)
+}
+
+pub struct EngineConfig {
+    pub account: String,
+    pub device_label: String,
+    pub relay_url: String,
+    pub token: String,
+    pub group_key: [u8; 32],
+    pub epoch: u32,
+}
+
+struct State {
+    device_id: [u8; 16],
+    device_hex: String,
+    keys: SubKeys,
+    epoch: u32,
+    hlc: HlcState,
+    seq: u64,
+    recent_writes: VecDeque<([u8; 16], String, u64)>,
+    seen: VecDeque<[u8; 16]>,
+    seen_set: HashSet<[u8; 16]>,
+    last_applied: Option<((u64, u32), [u8; 16])>,
+    last_cursor: u64,
+    last_change: i64,
+    /// Timestamp (ms) of the last clip the user copied locally and we broadcast.
+    /// Used to protect the clipboard from being overwritten by remote events
+    /// while the user is actively copying on this device.
+    last_local_copy_at: u64,
+}
+
+impl State {
+    fn record_write(&mut self, token: [u8; 16], hash: String) {
+        if self.recent_writes.len() >= RECENT_WRITES_CAP {
+            self.recent_writes.pop_front();
+        }
+        self.recent_writes.push_back((token, hash, now_ms()));
+    }
+
+    fn mark_seen(&mut self, id: [u8; 16]) {
+        if self.seen_set.insert(id) {
+            self.seen.push_back(id);
+            if self.seen.len() > SEEN_CAP {
+                if let Some(old) = self.seen.pop_front() {
+                    self.seen_set.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn is_own_write(&self, snap_marker: Option<[u8; 16]>, bundle_hash: &str) -> bool {
+        if let Some(m) = snap_marker {
+            if self.recent_writes.iter().any(|(t, _, _)| *t == m) {
+                return true;
+            }
+        }
+        let now = now_ms();
+        self.recent_writes
+            .iter()
+            .any(|(_, h, ts)| h == bundle_hash && now.saturating_sub(*ts) <= MARKER_STRIP_SUPPRESS_MS)
+    }
+}
+
+pub async fn run(
+    config: EngineConfig,
+    clipboard: Arc<dyn Clipboard>,
+    history: Option<History>,
+    stash: Option<Stash>,
+    cmd_rx: Option<CmdRx>,
+    flags: Option<Flags>,
+    devices: Option<Devices>,
+) -> anyhow::Result<()> {
+    let device_id = {
+        let h = blake3::hash(config.device_label.as_bytes());
+        let mut d = [0u8; 16];
+        d.copy_from_slice(&h.as_bytes()[..16]);
+        d
+    };
+    let mut st = State {
+        device_id,
+        device_hex: to_hex(&device_id),
+        keys: crypto::derive_subkeys(&config.group_key),
+        epoch: config.epoch,
+        hlc: HlcState::new(now_ms()),
+        seq: 0,
+        recent_writes: VecDeque::new(),
+        seen: VecDeque::new(),
+        seen_set: HashSet::new(),
+        last_applied: None,
+        last_cursor: 0,
+        last_change: clipboard.change_count(),
+        last_local_copy_at: 0,
+    };
+
+    let mut cmd_rx = cmd_rx;
+    // Outer reconnect loop. A clipboard daemon MUST survive transient WS drops
+    // (Clash TUN flaps, relay restarts, laptop sleep/wake, Wi-Fi blips). Before,
+    // `run()` connected once and returned on the first disconnect — the engine
+    // thread then died for good, so the device silently fell off the relay and
+    // never came back (root cause of "devices don't see each other"). Now we
+    // re-establish the session with exponential backoff. `st` (HLC / seen set /
+    // recent_writes / last_change / last_cursor) persists ACROSS reconnects so we
+    // neither replay old events nor rebroadcast the current clipboard on resume.
+    let mut backoff_ms: u64 = 800;
+    loop {
+        set_conn(&flags, 1);
+        info!(relay = %config.relay_url, device = %config.device_label, "connecting to relay");
+        let ws = match connect_retry(&config.relay_url, 6).await {
+            Ok(ws) => ws,
+            Err(e) => {
+                warn!("relay unreachable: {e}; retry in {backoff_ms}ms");
+                set_devices_offline(&devices);
+                set_conn(&flags, 0);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = backoff_ms.saturating_mul(2).min(20_000);
+                continue;
+            }
+        };
+        let (mut write, mut read) = ws.split();
+
+        let hello = ClientMsg::Hello {
+            account: config.account.clone(),
+            device_id: st.device_hex.clone(),
+            label: config.device_label.clone(),
+            token: config.token.clone(),
+            epoch: st.epoch,
+            last_cursor: st.last_cursor,
+        };
+        if let Err(e) = write.send(Message::Text(serde_json::to_string(&hello)?)).await {
+            warn!("hello send failed: {e}; reconnecting");
+            set_devices_offline(&devices);
+            set_conn(&flags, 0);
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = backoff_ms.saturating_mul(2).min(20_000);
+            continue;
+        }
+        info!(device = %config.device_label, "connected + hello sent");
+        set_conn(&flags, 2);
+
+        let mut poll = tokio::time::interval(Duration::from_millis(250));
+        let mut ping = tokio::time::interval(Duration::from_secs(15));
+        let session_start = now_ms();
+
+        // Inner session loop: breaks (does NOT return) when the link drops, so the
+        // outer loop reconnects. Every send error also breaks to reconnect.
+        loop {
+            tokio::select! {
+                msg = read.next() => {
+                    match msg {
+                        Some(Ok(Message::Text(t))) => {
+                            if let Err(e) = handle_server(&t, &mut st, clipboard.as_ref(), &history, &stash, &flags, &devices) {
+                                warn!("server msg error: {e}");
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None => { warn!("relay closed connection"); break; }
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => { warn!("ws error: {e}"); break; }
+                    }
+                }
+                _ = poll.tick() => {
+                    if let Some(frame) = poll_clipboard(&mut st, clipboard.as_ref(), &history, &flags) {
+                        if let Err(e) = write.send(Message::Text(frame)).await { warn!("send failed: {e}"); break; }
+                    }
+                }
+                _ = ping.tick() => {
+                    let p = ClientMsg::Ping { t: now_ms() };
+                    if let Ok(s) = serde_json::to_string(&p) {
+                        if let Err(e) = write.send(Message::Text(s)).await { warn!("ping send failed: {e}"); break; }
+                    }
+                }
+                cmd = async { match cmd_rx.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
+                    match cmd {
+                        Some(EngineCmd::AddStash { name, mime, bytes }) => {
+                            if bytes.len() > MAX_STASH_BYTES {
+                                warn!("stash item too large ({} bytes), skipped", bytes.len());
+                            } else if let Some(frame) = build_stash_add(&st, &name, &mime, &bytes) {
+                                if let Err(e) = write.send(Message::Text(frame)).await { warn!("stash send failed: {e}"); break; }
+                            }
+                        }
+                        Some(EngineCmd::DelStash { id }) => {
+                            remove_stash(&stash, &id);
+                            if let Ok(f) = serde_json::to_string(&ClientMsg::StashDel { id }) {
+                                if let Err(e) = write.send(Message::Text(f)).await { warn!("stash del send failed: {e}"); break; }
+                            }
+                        }
+                        None => { cmd_rx = None; } // channel closed; stop polling it
+                    }
+                }
+            }
+        }
+
+        // link dropped — show devices offline, back off, then reconnect. Reset the
+        // backoff only if the session was healthy (>5s), so a connection that dies
+        // instantly escalates instead of hot-looping.
+        set_devices_offline(&devices);
+        set_conn(&flags, 0);
+        let lived = now_ms().saturating_sub(session_start);
+        backoff_ms = if lived > 5_000 { 800 } else { backoff_ms.saturating_mul(2).min(20_000) };
+        warn!("disconnected after {lived}ms; reconnecting in {backoff_ms}ms");
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+    }
+}
+
+/// Mark every known device offline in the UI list (called on disconnect so the
+/// config panel stops showing a stale "online" dot during an outage).
+fn set_devices_offline(devices: &Option<Devices>) {
+    if let Some(d) = devices {
+        if let Ok(mut v) = d.lock() {
+            for dev in v.iter_mut() {
+                dev.online = false;
+            }
+        }
+    }
+}
+
+async fn connect_retry(
+    url: &str,
+    attempts: u32,
+) -> anyhow::Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+    let mut last: Option<String> = None;
+    for i in 0..attempts {
+        match tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio_tungstenite::connect_async_with_config(url, Some(ws_config()), false),
+        )
+        .await
+        {
+            Ok(Ok((ws, _))) => return Ok(ws),
+            Ok(Err(e)) => {
+                warn!("connect attempt {i} failed: {e}");
+                last = Some(e.to_string());
+            }
+            Err(_) => {
+                warn!("connect attempt {i} timed out after 8s — relay unreachable (proxy/firewall? e.g. Clash TUN intercepting {url})");
+                last = Some("timeout".to_string());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+    Err(anyhow::anyhow!("could not connect to {url}: {}", last.unwrap_or_default()))
+}
+
+/// Build a clip-event from a Bundle and update engine state. Returns the wire frame.
+fn make_event(st: &mut State, bundle: &Bundle) -> Option<String> {
+    st.seq += 1;
+    let hlc = st.hlc.tick();
+    let eid = crypto::event_id(&st.keys.k_event_id, st.epoch, &st.device_id, st.seq);
+    let aad = aad_bytes(1, MSG_TYPE_CLIP, st.epoch, &st.device_id, st.seq, &hlc, &eid);
+    let nonce = crypto::random_bytes::<24>();
+    let ct = crypto::encrypt(&st.keys.k_clip, &nonce, &aad, &bundle.to_plaintext_bytes()).ok()?;
+    let ev = ClipEvent {
+        v: 1,
+        epoch: st.epoch,
+        origin: st.device_hex.clone(),
+        seq: st.seq,
+        hlc,
+        event_id: to_hex(&eid),
+        nonce: STANDARD.encode(nonce),
+        ct: STANDARD.encode(ct),
+    };
+    st.last_applied = Some((hlc.order_key(), st.device_id));
+    st.mark_seen(eid);
+    serde_json::to_string(&ClientMsg::Event { event: ev }).ok()
+}
+
+fn poll_clipboard(
+    st: &mut State,
+    clip: &dyn Clipboard,
+    history: &Option<History>,
+    flags: &Option<Flags>,
+) -> Option<String> {
+    use std::sync::atomic::Ordering;
+    // Cheap gate first: change_count() is a bare GetClipboardSequenceNumber /
+    // NSPasteboard.changeCount — no OpenClipboard. Only take the full snapshot (which
+    // on Windows opens the global clipboard and can back off for ~200ms under
+    // contention) when something actually changed. Previously the full snapshot ran
+    // every 250ms tick, opening the Windows clipboard 4x/sec; under contention its
+    // backoff sleeps stalled this select loop and delayed incoming stash/clip frames.
+    if clip.change_count() == st.last_change {
+        return None;
+    }
+    let snap = clip.snapshot();
+    if snap.change_count == st.last_change {
+        return None;
+    }
+    st.last_change = snap.change_count;
+    if flag(flags, |f| f.paused.load(Ordering::Relaxed), false) {
+        return None; // sync paused
+    }
+    if snap.concealed || snap.transient {
+        debug!("skip sensitive clipboard content");
+        return None;
+    }
+
+    let allow_image = flag(flags, |f| f.image_sync.load(Ordering::Relaxed), true);
+    // image takes precedence (a copied image often also carries a tiny text rep)
+    let (bundle, hash, hist) = if let (true, Some(png)) = (allow_image, snap.image) {
+        if png.len() > MAX_IMAGE_BYTES {
+            warn!("skip oversized image ({} bytes)", png.len());
+            return None;
+        }
+        let h = bundle_hash_bytes(&png);
+        (
+            Bundle::image_png(&png, now_ms()),
+            h,
+            HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: None, image: Some(png), pinned: false, rtf: None },
+        )
+    } else if let Some(text) = snap.text {
+        let lf = match canonicalize_text(&text) {
+            Ok(s) => s,
+            Err(e) => { warn!("skip non-canonical text: {e}"); return None; }
+        };
+        if lf.is_empty() || lf.len() > MAX_TEXT_BYTES {
+            return None;
+        }
+        let h = bundle_hash(&lf);
+        let mut bundle = Bundle::text(&lf, now_ms());
+        if let Some(r) = &snap.rtf {
+            bundle.formats.insert("text/rtf".to_string(), r.clone());
+        }
+        let item = HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: Some(lf.clone()), image: None, pinned: false, rtf: snap.rtf };
+        (bundle, h, item)
+    } else {
+        return None;
+    };
+
+    if st.is_own_write(snap.our_marker, &hash) {
+        debug!("loop-guard: own write, not broadcasting");
+        return None;
+    }
+
+    let frame = make_event(st, &bundle)?;
+    st.last_local_copy_at = now_ms(); // protect clipboard from remote overwrites for a grace window
+    push_history(history, hist, current_cap(flags), current_autoclean(flags));
+    info!("broadcast local clip (seq={})", st.seq);
+    Some(frame)
+}
+
+fn handle_server(
+    text: &str,
+    st: &mut State,
+    clip: &dyn Clipboard,
+    history: &Option<History>,
+    stash: &Option<Stash>,
+    flags: &Option<Flags>,
+    devices: &Option<Devices>,
+) -> Result<(), String> {
+    let msg: ServerMsg = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    match msg {
+        ServerMsg::Devices { devices: list } => {
+            if let Some(d) = devices {
+                if let Ok(mut v) = d.lock() {
+                    *v = list;
+                }
+            }
+        }
+        ServerMsg::SyncBegin { .. } => {}
+        ServerMsg::SyncComplete { cursor } => st.last_cursor = st.last_cursor.max(cursor),
+        ServerMsg::Ack { cursor, .. } => st.last_cursor = st.last_cursor.max(cursor),
+        ServerMsg::Pong { .. } => {}
+        ServerMsg::Error { message } => warn!("relay error: {message}"),
+        ServerMsg::Event { cursor, event } => {
+            st.last_cursor = st.last_cursor.max(cursor);
+            apply_event(st, clip, history, flags, event)?;
+        }
+        ServerMsg::StashItem { item } => {
+            if let Some(entry) = decrypt_stash(st, &item) {
+                put_stash(stash, entry);
+            }
+        }
+        ServerMsg::StashSnapshot { items } => {
+            for item in items {
+                if let Some(entry) = decrypt_stash(st, &item) {
+                    put_stash(stash, entry);
+                }
+            }
+        }
+        ServerMsg::StashRemoved { id } => remove_stash(stash, &id),
+    }
+    Ok(())
+}
+
+fn build_stash_add(st: &State, name: &str, mime: &str, bytes: &[u8]) -> Option<String> {
+    let id = crypto::random_bytes::<16>();
+    let aad = stash_aad(1, &st.device_id, &id);
+    let plain = StashPlain {
+        name: name.to_string(),
+        mime: mime.to_string(),
+        data: STANDARD.encode(bytes),
+    };
+    let pt = serde_json::to_vec(&plain).ok()?;
+    let nonce = crypto::random_bytes::<24>();
+    let ct = crypto::encrypt(&st.keys.k_clip, &nonce, &aad, &pt).ok()?;
+    let env = StashEnvelope {
+        v: 1,
+        id: to_hex(&id),
+        origin: st.device_hex.clone(),
+        ts: now_ms(),
+        nonce: STANDARD.encode(nonce),
+        ct: STANDARD.encode(ct),
+    };
+    info!("stash add: {} ({} bytes)", name, bytes.len());
+    serde_json::to_string(&ClientMsg::StashAdd { item: env }).ok()
+}
+
+/// Restrict a remote-supplied MIME to a safe charset (defends downstream
+/// `data:<mime>;base64,...` from attribute-injection / XSS).
+fn safe_mime(m: &str) -> String {
+    if !m.is_empty()
+        && m.len() <= 64
+        && m.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'.' | b'+' | b'-'))
+    {
+        m.to_string()
+    } else {
+        "application/octet-stream".to_string()
+    }
+}
+
+/// Strip any path components from a remote-supplied file name (defends the
+/// download path from traversal / absolute-path escape).
+fn safe_name(n: &str) -> String {
+    let base = n.rsplit(['/', '\\']).next().unwrap_or("file").trim();
+    if base.is_empty() || base == "." || base == ".." {
+        "file".to_string()
+    } else {
+        base.chars().take(180).collect()
+    }
+}
+
+fn decrypt_stash(st: &State, env: &StashEnvelope) -> Option<StashEntry> {
+    let origin = from_hex16(&env.origin).ok()?;
+    let id = from_hex16(&env.id).ok()?;
+    let aad = stash_aad(env.v, &origin, &id);
+    let nonce_v = STANDARD.decode(&env.nonce).ok()?;
+    let nonce: [u8; 24] = nonce_v.try_into().ok()?;
+    if env.ct.len() > (MAX_STASH_BYTES + 4096) * 2 {
+        return None; // base64 of an oversized payload — reject before decode
+    }
+    let ct = STANDARD.decode(&env.ct).ok()?;
+    let pt = crypto::decrypt(&st.keys.k_clip, &nonce, &aad, &ct).ok()?;
+    let plain: StashPlain = serde_json::from_slice(&pt).ok()?;
+    let bytes = STANDARD.decode(&plain.data).ok()?;
+    if bytes.len() > MAX_STASH_BYTES {
+        return None; // oversized inbound stash — drop (DoS guard)
+    }
+    Some(StashEntry {
+        id: env.id.clone(),
+        name: safe_name(&plain.name),
+        mime: safe_mime(&plain.mime),
+        bytes,
+        origin: env.origin.clone(),
+        ts_ms: env.ts,
+    })
+}
+
+fn apply_event(
+    st: &mut State,
+    clip: &dyn Clipboard,
+    history: &Option<History>,
+    flags: &Option<Flags>,
+    ev: ClipEvent,
+) -> Result<(), String> {
+    if flag(flags, |f| f.paused.load(std::sync::atomic::Ordering::Relaxed), false) {
+        return Ok(()); // sync paused: don't apply remote clips
+    }
+    let origin = from_hex16(&ev.origin)?;
+    if origin == st.device_id {
+        return Ok(());
+    }
+    if ev.epoch != st.epoch {
+        return Err(format!("epoch mismatch {} != {}", ev.epoch, st.epoch));
+    }
+    let eid = from_hex16(&ev.event_id)?;
+    if st.seen_set.contains(&eid) {
+        return Ok(());
+    }
+    st.mark_seen(eid);
+
+    let nonce_v = STANDARD.decode(&ev.nonce).map_err(|e| e.to_string())?;
+    let nonce: [u8; 24] = nonce_v.try_into().map_err(|_| "bad nonce len".to_string())?;
+    let ct = STANDARD.decode(&ev.ct).map_err(|e| e.to_string())?;
+    let aad = aad_bytes(ev.v, MSG_TYPE_CLIP, ev.epoch, &origin, ev.seq, &ev.hlc, &eid);
+    let pt = crypto::decrypt(&st.keys.k_clip, &nonce, &aad, &ct)?;
+    let bundle = Bundle::from_plaintext_bytes(&pt)?;
+
+    let incoming = (ev.hlc.order_key(), origin);
+    if let Some(last) = st.last_applied {
+        if incoming <= last {
+            debug!("LWW: dropping stale/concurrent-loser event");
+            return Ok(());
+        }
+    }
+    st.hlc.merge(ev.hlc);
+    st.last_applied = Some(incoming);
+
+    // Grace-window: if the user copied something locally within the last
+    // LOCAL_COPY_PROTECT_MS milliseconds, don't overwrite their clipboard with
+    // remote content. The event is still recorded in history so they can paste
+    // it via the history panel. This prevents "clipboard theft" where a remote
+    // device's HLC-newer event silently replaces what the user just copied.
+    const LOCAL_COPY_PROTECT_MS: u64 = 3_000;
+    let in_grace = st.last_local_copy_at > 0
+        && now_ms().saturating_sub(st.last_local_copy_at) < LOCAL_COPY_PROTECT_MS;
+
+    if bundle.is_image() {
+        if let Some(png) = bundle.image_png_bytes() {
+            push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: None, image: Some(png.clone()), pinned: false, rtf: None }, current_cap(flags), current_autoclean(flags));
+            if in_grace {
+                debug!(from = %ev.origin, "remote image in history only (local copy grace window)");
+            } else {
+                let token = crypto::random_bytes::<16>();
+                st.record_write(token, bundle_hash_bytes(&png));
+                clip.write_image(&png, token);
+                info!(from = %ev.origin, "applied remote image clip");
+            }
+        }
+    } else if let Some(text) = bundle.text_plain() {
+        let rtf = bundle.rtf();
+        push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: Some(text.to_string()), image: None, pinned: false, rtf: rtf.map(|s| s.to_string()) }, current_cap(flags), current_autoclean(flags));
+        if in_grace {
+            debug!(from = %ev.origin, bytes = text.len(), "remote text in history only (local copy grace window)");
+        } else {
+            let token = crypto::random_bytes::<16>();
+            st.record_write(token, bundle_hash(text));
+            clip.write_rich(text, rtf, token);
+            info!(from = %ev.origin, bytes = text.len(), "applied remote text clip");
+        }
+    }
+    Ok(())
+}

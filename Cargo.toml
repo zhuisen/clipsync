@@ -1,0 +1,4 @@
+[workspace]
+resolver = "2"
+members = ["clipsync-daemon", "clipsync-tauri"]
+exclude = ["spike-0/macos-clipboard-watch", "clipsync-app"]

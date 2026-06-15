@@ -1,0 +1,33 @@
+# Rust / build artifacts
+target/
+**/target/
+/dist/
+
+# Node deps + Tauri generated
+node_modules/
+**/node_modules/
+clipsync-tauri/gen/
+
+# Throwaway spike
+/spike-0/
+
+# Go
+clipsync-relay/clipsync-relay
+*.test
+
+# logs / scratch / runtime
+*.log
+output/
+scratch/
+*.sqlite
+*.db
+
+# secrets / keys — never commit (real token & group_key live in scratch/ + ~/.config)
+*.pem
+.secrets/
+.env
+**/config.json
+
+# OS
+.DS_Store
+.omc/

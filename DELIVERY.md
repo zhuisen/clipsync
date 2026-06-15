@@ -1,0 +1,178 @@
+# clipsync P0 — 交付报告 (2026-06-14)
+
+**目标**：P0 MVP（纯文本剪贴板 E2EE 同步）执行完成 + 测试落地 + 交付。
+**状态**：✅ **可运行、全部测试通过、本机真机验证**。这是 P0 垂直切片；P1–P5（图片/大文件/OpenMLS 硬化/打包/虚拟文件）已在 spec 中规划，未在本轮实现。
+
+---
+
+## 1. 实现了什么
+
+| 组件 | 语言 | 说明 |
+|---|---|---|
+| `clipsync-daemon` | Rust (2.9M release, **常驻 16.7MB RSS**) | 剪贴板监听 + E2EE + 同步状态机。`ClipboardAdapter` trait：真 macOS(NSPasteboard/objc) + mock(内存) 两后端 |
+| `clipsync-relay` | Go (8.3M) | content-confidential WS hub：路由/广播/cursor/last-clip 快照/ACK；**只见密文+ct_len，从不解密/记明文** |
+
+**已落地的 spec v1.1 关键点**：
+- 🔐 GK→HKDF→`K_clip`/`K_event_id` 子密钥；XChaCha20-Poly1305 内容加密
+- 🔐 **`event_id = HMAC(K_event_id, epoch‖origin‖seq)`，不含明文哈希**（修复 CRIT-1：relay 无猜测 oracle）
+- 🔐 **定长二进制 AAD**（58B BE）绑进 AEAD（非 canonical_json）
+- 🔐 配对握手（ephemeral X25519 + pair_secret 进 HKDF key schedule + 全零 DH 拒绝 + 双向 key confirmation）— 已单测，未接入 relay 线（P0 用预共享 GK 模式跑 E2E）
+- 🔁 防回环：write-token marker(app-private 格式) + 最近写入 LRU(8) + ≤500ms hash 抑制；**不永久去重**
+- 🔁 文本规范化 CRLF→LF + 拒 NUL（不做 Unicode normalization）
+- 🕐 HLC + 抗时钟回拨（max_known_wall_ms）；LWW 全序 `(wall,logical,origin)`
+- 🚦 敏感跳过：Concealed/Transient（macOS）
+- 🔌 WS：hello/event(带 cursor)/ack/sync_begin/sync_complete/ping-pong
+
+---
+
+## 2. 测试结果（全部通过）
+
+### 单元测试（Rust，10/10）
+```
+cargo test -p clipsync-daemon
+```
+- `event_id_independent_of_plaintext`（CRIT-1 回归）
+- `aead_roundtrip_and_aad_tamper_fails`（AAD 防篡改）
+- `subkeys_distinct_and_deterministic`
+- `pairing_both_sides_agree_and_transfer_gk` / `pairing_wrong_pair_secret_fails`
+- `hlc_monotonic_under_rollback`
+- AAD 定长 / bundle 往返 / hex / CRLF 规范化
+
+### E2E 集成（mock 双设备，5/5）— `tests/e2e_local.sh`
+- A→B 文本同步（CJK 无损）✓
+- 双向 B→A ✓
+- 再复制同一文本仍同步（不被永久去重）✓
+- 敏感(密码)内容拦截 ✓
+- **relay 日志零明文**（只 routing+ct_len）✓
+
+### 真 macOS 剪贴板冒烟（3/3）— `tests/macos_smoke.sh`
+- pbcopy → daemon → relay → 远端（macOS 读路径）✓
+- 远端 → daemon → 真实剪贴板（pbpaste 验证，macOS 写路径）✓
+- 防回环：恰好 2 个 relay 事件，无回环风暴 ✓
+
+### Spike-0（macOS 26.5 真机）— `spike-0/`
+- 裸 CLI 轮询 NSPasteboard changeCount + 读 text(CJK 无损) + types 数组，未被隐私阻断 ✓
+
+---
+
+## 3. 怎么跑
+
+```bash
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+
+# 构建
+cargo build --release -p clipsync-daemon          # -> target/release/clipsync-daemon
+go -C clipsync-relay build -o clipsync-relay .     # -> clipsync-relay/clipsync-relay
+
+# 全部测试
+cargo test -p clipsync-daemon
+bash tests/e2e_local.sh        # mock 双设备 E2E
+bash tests/macos_smoke.sh      # 真实 macOS 剪贴板（会临时占用并还原系统剪贴板）
+
+# 手动跑两设备（mock）
+./clipsync-relay/clipsync-relay -addr 127.0.0.1:9099 -token testtoken &
+GK=2b7e151628aed2a6abf7158809cf4f3c2b7e151628aed2a6abf7158809cf4f3c
+./target/release/clipsync-daemon --account me --device A --relay ws://127.0.0.1:9099/ws \
+  --token testtoken --group-key $GK --clipboard mock --control 127.0.0.1:7001 &
+./target/release/clipsync-daemon --account me --device B --relay ws://127.0.0.1:9099/ws \
+  --token testtoken --group-key $GK --clipboard mock --control 127.0.0.1:7002 &
+printf 'COPY hello 你好\n' | nc -w1 127.0.0.1 7001   # 在 A "复制"
+printf 'READ\n'           | nc -w1 127.0.0.1 7002   # 在 B 读取 -> hello 你好
+
+# 真实 macOS 剪贴板模式：--clipboard macos（去掉 --control）
+```
+
+---
+
+## 4. 本轮范围外（已在 spec v1.1 规划，未实现）
+
+诚实清单——下列为 P1+，**未编码**：
+- **Windows 客户端**（本机无 Windows，无法编译/测试；实现路径见 `spike-0/README.md`）
+- 配对握手接入 relay 线（P0 用预共享 GK 跑 E2E；握手密码学已单测）
+- durable outbox 持久化 / per-origin replay bitmap / 完整 sync-barrier 重连恢复（当前为 happy-path）
+- 图片(P1)、大文件 tus 分块+blob(P2)、OpenMLS(P3)、TLS/Caddy+VPS 部署、打包签名(P4)、虚拟文件(P5)
+- OS keyring 存密钥（当前 P0 用 --group-key 传入；keyring 接入待 P3）
+- token 仍为 in-band hello（spec 要求 Authorization header）
+
+> 这些不是遗漏，是 P0 的明确边界。核心同步+加密+防回环管线已完整跑通并测试。
+
+---
+
+## 5b. 跨平台构建产物（`dist/`，`bash build_release.sh`）
+
+| 文件 | 体积 | 验证 |
+|---|---|---|
+| `clipsync-daemon-macos-arm64` | 2.9M | ✅ 本机运行 + 全测试 |
+| `clipsync-daemon-windows-x64.exe` | 6.0M | ✅ 交叉编译，`file` 确认 PE32+ x86-64；⚠️ 未在真 Windows 运行（本机无 Windows）|
+| `clipsync-relay-linux-amd64` | 8.7M | 给 VPS（203.0.113.20）|
+| `clipsync-relay-macos-arm64` | 8.3M | 本地 relay |
+
+**Windows 客户端验证状态**：代码 `cargo check --target x86_64-pc-windows-gnu` 全绿（类型对齐真 Win32 绑定）+ 链接成 PE32+。共享的 crypto/sync 核心与已测的 macOS 路径完全相同；剩下的是 Windows 真机 runtime 测试（需一台 Windows）。
+
+### Mac ↔ Windows 互通用法（需要可达的 relay）
+```bash
+# relay（任一台可达机器，或 VPS）
+./clipsync-relay-...   -addr 0.0.0.0:9099 -token <共享密钥>
+# macOS
+./clipsync-daemon-macos-arm64 --clipboard macos --relay ws://<relay>:9099/ws \
+  --account you --token <共享密钥> --group-key <同一32字节hex>
+# Windows（cmd/powershell）
+clipsync-daemon-windows-x64.exe --clipboard windows --relay ws://<relay>:9099/ws ^
+  --account you --token <共享密钥> --group-key <同一32字节hex>
+```
+在任一端复制文本 → 另一端自动出现。
+
+## 5c. 距离「可下载、双击即用的 app」还差什么（诚实）
+当前是**命令行 daemon**，互通逻辑已通。要变成你说的下载即用的应用，还需（多为需要你提供凭证/决策的工程）：
+- **托盘/菜单栏 UI + 配对界面**（扫码配对、填 relay/account）——我可做，可在 macOS 测
+- **安装包**：macOS `.dmg`、Windows `.msi/.exe installer` —— macOS 端我可做；Windows 安装包最好在 Windows 上打
+- **代码签名 + 公证**：macOS 需你的 Apple Developer ID（$99/年）、Windows 需代码签名证书 —— 无证书我做不了，否则用户下载会被 Gatekeeper/SmartScreen 拦
+- **托管 relay**：把 `clipsync-relay-linux-amd64` 部署到你的 VPS + Caddy TLS(wss) —— 这是「真·跨网络互通」的前提；需你授权我连你的服务器
+- **Windows 真机 runtime 测试**：需一台 Windows
+
+## 6. VPS relay 已上线（203.0.113.20）
+
+- `clipsync-relay-linux-amd64` 已部署为 **systemd 服务** `clipsync-relay`，监听 `0.0.0.0:9099`，自启+常驻。**未触碰 tomskill(5055)**。
+- token 在 `/tmp/clipsync_relay_token.txt`（也写进了 systemd 单元）。
+- 端点：`ws://203.0.113.20:9099/ws`（9099 公网安全组已放行）。
+- 健康验证：VPS loopback `curl /ws` → `400`（WS 端点正常）；经 SSH 隧道双设备同步 ✅。
+- ⚠️ **未上 TLS(wss)**：内容已 E2EE，relay 只见密文，明文传输仅暴露元数据（relay 本就可见）。生产建议套 Caddy + 域名出 `wss://`。
+
+### ✅ 端到端已验证（打包 .app + 你的 VPS relay + 真剪贴板）
+通过 SSH 隧道（绕开本机 Clash，见 §7）跑通：`dist/clipsync.app` 读 config.json → 连 VPS relay → 真 macOS 剪贴板复制 → 另一设备收到。
+
+## 7. ⚠️ 本机网络坑：Clash TUN 拦截直连 VPS（不是 clipsync 的 bug）
+
+你 Mac 上 **Clash Verge + MihomoGuard(mihomo TUN)** 在跑，会劫持到 `203.0.113.20:9099` 的直连：
+- 症状：`curl http://203.0.113.20:9099/ws` → `connect=0.003s, http_code=000`；daemon 日志 `connect attempt 0 failed: Handshake not finished`（TCP 假连上但 WS 握手过不去）。
+- SSH 隧道（走 22 端口）不受影响，所以隧道测试全通。
+- **修复（需你决定，我不擅自改你的 Clash）**：把 `203.0.113.20` 加进 Clash 的 DIRECT 规则（prepend-rules，参考你记忆里的 Clash/Tailscale 处理）；或给 relay 套域名+TLS 走 `wss://`（443 通常不被这样拦）；或临时用 `ssh -L 19099:localhost:9099 ubuntu@203.0.113.20` 隧道，relay 填 `ws://127.0.0.1:19099/ws`。
+- **其它设备**（不开 Clash TUN 的，或正确放行的）直连 `ws://203.0.113.20:9099/ws` 没问题。
+
+## 5d. 建议下一步
+1. **代码 diff 三方评审**（cross-review workflow）后再进 P1。
+2. 配对握手接 relay 线 → 去掉预共享 GK，实现真·扫码配对。
+3. Windows 适配器（在 Windows 机器按 spike-0/README 落地）。
+4. VPS 部署：relay 套 Caddy TLS 上 203.0.113.20。
+
+---
+
+## v0.2 — 液态玻璃前端重构 (2026-06-15, 方案 B)
+
+**重构**：前端 egui → **Tauri 2 webview**（egui 无法做 `backdrop-filter` 玻璃）。对照 `~/Downloads/Clipsync B 方案报告.dc.html` + `runbook.md` 落地。引擎(clipsync-daemon)不变作后端。
+
+| 组件 | 说明 |
+|---|---|
+| `clipsync-tauri/` | Tauri 2 app：Rust 后端(命令+引擎线程+vibrancy+托盘) + 静态前端(index/style/app.js，液态玻璃) |
+| 玻璃 | macOS NSVisualEffectView(HudWindow) / Windows acrylic + 透明窗口 + 玻璃 token(runbook §3) |
+| 标签 | 📋 剪贴板(历史 URL/TXT/IMG 卡片+搜索+清空+复制) / 📥 收纳箱(添加/拖拽/下载/删除) |
+| 配置面板 | 同步开关·图片同步·保留上限滑块·自动清理·登录启动·主题·快捷键 + 设备 |
+| 置顶 | 📌 always-on-top；关窗=收托盘，Cmd+Q/托盘退出 |
+
+**dist/**：`clipsync-macos-arm64.dmg`(Tauri) · `clipsync-windows-x64.exe`/`.zip`(Tauri GUI，从 macOS 交叉编译，21M PE32+) · relay linux/macos · daemon。
+
+**测试**：11 单测 ✓ · `tests/config_flags.sh` 4/4（暂停同步/关图片同步真生效）✓ · Tauri app 引擎连 relay account=me ✓ · Windows `cargo check`+`build`(windows-gnu) 通过 ✓（未真机 runtime 测）。
+
+**omc 三方评审(codex+gemini)找 12 bug，已修高危**：远端 mime 注入 XSS(safe_mime 白名单+前端 esc) · 下载路径穿越(safe_name) · 入站 stash 无大小限制(DoS) · 800ms 全量 base64 轮询+搜索丢焦点(get_revision 门控) · prevent_close 致 Cmd+Q 退不出(ExitRequested 标记) · 托盘 click 双触发(只 Left+Up)。
+
+**仍缺**：Windows 真机 runtime 测(WebView2+acrylic 未验)·大文件分块·stash TTL·代码签名·扫码配对(仍预共享 GK)·autoclean_7d/hotkey 仅持久未执行。
