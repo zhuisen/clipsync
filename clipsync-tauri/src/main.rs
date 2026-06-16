@@ -31,6 +31,7 @@ struct AppState {
     device: String,
     configured: bool,
     popover_mode: Arc<AtomicBool>,
+    pinned: Arc<AtomicBool>,
     devices: Devices,
     own_device: String,
 }
@@ -456,8 +457,16 @@ fn set_config(state: State<AppState>, patch: Value) -> Result<(), String> {
 
 #[tauri::command]
 fn set_always_on_top(app: tauri::AppHandle, on: bool) {
+    let st = app.state::<AppState>();
+    // Remember the pin so the popover's lose-focus auto-hide can be suppressed while
+    // pinned — otherwise "置顶" has no effect in popover mode (the panel hides the
+    // moment focus leaves, so it never actually stays on top).
+    st.pinned.store(on, Ordering::Relaxed);
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_always_on_top(on);
+        // In popover mode the panel always floats above other windows; pinning there
+        // means "keep it open", so always_on_top stays true regardless of `on`.
+        let popover = st.popover_mode.load(Ordering::Relaxed);
+        let _ = win.set_always_on_top(on || popover);
     }
 }
 
@@ -649,6 +658,7 @@ fn main() {
 
     let popover_init = file.panel_mode.as_deref().unwrap_or(config::default_panel_mode()) == "popover";
     let popover_mode = Arc::new(AtomicBool::new(popover_init));
+    let pinned = Arc::new(AtomicBool::new(false));
     let initial_hotkey = file.hotkey.clone().unwrap_or_else(|| DEFAULT_HOTKEY.to_string());
     let saved_size = file.win_w.zip(file.win_h);
     let cfg_path_save = cfg_path.clone();
@@ -666,6 +676,7 @@ fn main() {
         device,
         configured,
         popover_mode: popover_mode.clone(),
+        pinned: pinned.clone(),
         devices,
         own_device,
     };
@@ -673,6 +684,7 @@ fn main() {
     let exiting = Arc::new(AtomicBool::new(false));
     let exiting_setup = exiting.clone();
     let popover_setup = popover_mode.clone();
+    let pinned_setup = pinned.clone();
 
     // periodic background saver: persist history (incl. pins) every few seconds so a
     // restart/crash doesn't lose it. A cheap signature check skips no-op writes.
@@ -826,6 +838,7 @@ fn main() {
             let win2 = win.clone();
             let ex = exiting_setup.clone();
             let pm_blur = popover_setup.clone();
+            let pinned_blur = pinned_setup.clone();
             win.on_window_event(move |ev| match ev {
                 WindowEvent::CloseRequested { api, .. } => {
                     if !ex.load(Ordering::SeqCst) {
@@ -847,7 +860,9 @@ fn main() {
                             }
                         }
                     }
-                    if pm_blur.load(Ordering::Relaxed) {
+                    // popover auto-collapses on blur — UNLESS pinned (置顶), in which
+                    // case the user asked it to stay open and on top.
+                    if pm_blur.load(Ordering::Relaxed) && !pinned_blur.load(Ordering::Relaxed) {
                         let _ = win2.hide();
                     }
                 }
