@@ -214,14 +214,24 @@ body {
      modal readable without a blur. The whole window already has native vibrancy. */
 }
 [data-theme="light"] .sheet { background: rgba(232,234,240,0.90); }
-.sheet.show { display:block; }
-.sheet-inner { position:absolute; inset:0; overflow:hidden; padding: 50px 20px 28px; }
+/* Shown sheet is a flex COLUMN bound to #app's real element box (= the visible
+   window via inset:0), NOT the 100vh viewport. The clipboard .list fills the
+   window the same way and never had a sizing bug; the config card now reuses it. */
+.sheet.show { display:flex; flex-direction:column; }
+.sheet-inner { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; align-items:center;
+  overflow:hidden; padding: 50px 20px 28px; }
 .sheet-inner::-webkit-scrollbar { width: 8px; }
 .sheet-inner::-webkit-scrollbar-track { background: transparent; }
 .sheet-inner::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.16); border-radius: 4px; }
 .sheet-card {
-  max-width: 440px; margin: 0 auto; border-radius: 20px; overflow:hidden; position:relative;
-  display:flex; flex-direction:column; max-height: calc(100vh - 78px);
+  width:100%; max-width: 440px; border-radius: 20px; overflow:hidden; position:relative;
+  /* Flex to fill .sheet-inner's content box — which is bounded to #app = the
+     visible window (via .sheet inset:0), the same element-box mechanism the
+     clipboard .list uses. This replaces height: calc(100vh - 78px): in the macOS
+     WebView 100vh can be TALLER than the real window, so the calc card overflowed
+     and its bottom clipped off-screen. Element-box flex has no gap and no cut-off
+     at any window size; short sections show card-panel space, long ones scroll. */
+  flex:1 1 auto; min-height:0; display:flex; flex-direction:column;
   background: rgba(38,40,52,0.92); border:1px solid var(--rim);
   box-shadow: 0 30px 80px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.26);
   padding: 20px 22px 24px;
