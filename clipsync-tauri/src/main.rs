@@ -863,7 +863,12 @@ fn main() {
                 let h_app = app.handle().clone();
                 let hist = app.state::<AppState>().history.clone();
                 std::thread::spawn(move || {
-                    let mut last_seen = hist.lock().map(|v| v.len()).unwrap_or(0);
+                    // only REMOTE clips (from another device) raise the badge — track the
+                    // newest remote item's ts; the user's own local copies don't count.
+                    let mut last_seen = hist
+                        .lock()
+                        .map(|v| v.iter().filter(|h| !h.from_self).map(|h| h.ts_ms).max().unwrap_or(0))
+                        .unwrap_or(0);
                     let mut unread = false;
                     loop {
                         std::thread::sleep(std::time::Duration::from_millis(700));
@@ -874,9 +879,12 @@ fn main() {
                             .get_webview_window("main")
                             .and_then(|w| w.is_focused().ok())
                             .unwrap_or(false);
-                        let len = hist.lock().map(|v| v.len()).unwrap_or(last_seen);
+                        let newest = hist
+                            .lock()
+                            .map(|v| v.iter().filter(|h| !h.from_self).map(|h| h.ts_ms).max().unwrap_or(0))
+                            .unwrap_or(last_seen);
                         if focused {
-                            last_seen = len;
+                            last_seen = newest;
                             if unread {
                                 unread = false;
                                 if let Some(tray) = h_app.tray_by_id("tray") {
@@ -884,7 +892,7 @@ fn main() {
                                     let _ = tray.set_icon_as_template(true);
                                 }
                             }
-                        } else if len > last_seen && !unread {
+                        } else if newest > last_seen && !unread {
                             unread = true;
                             if let Some(tray) = h_app.tray_by_id("tray") {
                                 let _ = tray.set_icon(Some(tauri::include_image!("icons/tray-unread.png")));

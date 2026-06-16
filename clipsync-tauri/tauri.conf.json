@@ -16,7 +16,7 @@
         "width": 340,
         "height": 460,
         "minWidth": 300,
-        "minHeight": 340,
+        "minHeight": 180,
         "transparent": true,
         "decorations": true,
         "titleBarStyle": "Overlay",
