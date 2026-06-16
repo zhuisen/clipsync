@@ -203,59 +203,44 @@ body {
 }
 .toast.show { opacity:1; }
 
-/* config sheet */
-.sheet {
-  position:absolute; inset:0; z-index:40; display:none;
-  background: rgba(10,12,18,0.86);
-  /* No backdrop-filter on this full-viewport layer: a window-sized blur re-samples
-     the desktop every frame while the window is being dragged, so the top edge —
-     visible through the transparent titlebar that now sits above the sheet (z-41) —
-     flickered. The near-opaque scrim + the card's own opaque background keep the
-     modal readable without a blur. The whole window already has native vibrancy. */
-}
-[data-theme="light"] .sheet { background: rgba(232,234,240,0.90); }
-/* Shown sheet is a flex COLUMN bound to #app's real element box (= the visible
-   window via inset:0), NOT the 100vh viewport. The clipboard .list fills the
-   window the same way and never had a sizing bug; the config card now reuses it. */
-.sheet.show { display:flex; flex-direction:column; }
-.sheet-inner { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; align-items:center;
-  overflow:hidden; padding: 50px 20px 28px; }
-.sheet-inner::-webkit-scrollbar { width: 8px; }
-.sheet-inner::-webkit-scrollbar-track { background: transparent; }
-.sheet-inner::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.16); border-radius: 4px; }
-.sheet-card {
-  width:100%; max-width: 440px; border-radius: 20px; overflow:hidden; position:relative;
-  /* Flex to fill .sheet-inner's content box — which is bounded to #app = the
-     visible window (via .sheet inset:0), the same element-box mechanism the
-     clipboard .list uses. This replaces height: calc(100vh - 78px): in the macOS
-     WebView 100vh can be TALLER than the real window, so the calc card overflowed
-     and its bottom clipped off-screen. Element-box flex has no gap and no cut-off
-     at any window size; short sections show card-panel space, long ones scroll. */
-  flex:1 1 auto; min-height:0; display:flex; flex-direction:column;
-  background: rgba(38,40,52,0.92); border:1px solid var(--rim);
-  box-shadow: 0 30px 80px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.26);
-  padding: 20px 22px 24px;
-}
-[data-theme="light"] .sheet-card { background: rgba(248,249,252,0.95); }
-.sheet-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:22px; flex:none; }
-.sheet-title { font-size:18px; font-weight:600; color:#fff; }
-.sheet-close { width:28px; height:28px; border-radius:50%; display:flex; align-items:center; justify-content:center;
-  background: rgba(255,255,255,0.12); border:1px solid rgba(255,255,255,0.16); color: var(--text-2); cursor:pointer; }
+/* config: IN-PLACE full-bleed view (direction A). The config replaces the
+   clipboard view inside .body — no modal card, no scrim, no 100vh. It reuses
+   .body's flex chain (which fills the real window box and never had a sizing bug),
+   so the whole class of overlay/100vh problems is gone. */
+.cfgview { display:none; }
+#sheet.show { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; }
+/* while config is open, hide the clipboard view so config gets the whole body */
+.body:has(#sheet.show) > .header,
+.body:has(#sheet.show) > .seg,
+.body:has(#sheet.show) > .toolrow,
+.body:has(#sheet.show) > .list { display:none; }
+
+/* thin top bar: back-to-clipboard + section switcher (no big title, no close X) */
+.cfg-bar { display:flex; align-items:center; gap:7px; flex:none; margin-bottom:12px; }
+.cfg-back { flex:none; width:28px; height:28px; border-radius:9px; display:flex; align-items:center; justify-content:center;
+  font-size:22px; line-height:1; color: var(--text); cursor:pointer; background: rgba(255,255,255,0.08);
+  border:1px solid var(--glass-border); box-shadow: inset 0 1px 0 rgba(255,255,255,0.14); }
+.cfg-back:hover { background: rgba(255,255,255,0.16); }
 .group-title { font-size:11.5px; font-weight:600; letter-spacing:.06em; text-transform:uppercase; color: var(--text-3); margin-bottom:9px; padding-left:4px; }
-.group { border-radius: var(--r-card); background: rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1); box-shadow: inset 0 1px 0 rgba(255,255,255,0.1); margin-bottom:20px; }
-.row { display:flex; align-items:center; gap:10px; padding:10px 13px; border-bottom:1px solid rgba(255,255,255,0.07); }
+.group { border-radius: var(--r-card); background: rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1); box-shadow: inset 0 1px 0 rgba(255,255,255,0.1); margin-bottom:12px; }
+.row { display:flex; align-items:center; gap:10px; padding:9px 12px; border-bottom:1px solid rgba(255,255,255,0.07); }
 .row:last-child { border-bottom:none; }
 .row-main { flex:1; min-width:0; }
 .row-label { font-size:12.5px; color:#fff; white-space:nowrap; }
 [data-theme="light"] .row-label { color:#111; }
 .row-sub { font-size:10.5px; line-height:1.4; color: var(--text-2); margin-top:2px; }
 
-/* rows with a wide control (slider / segmented) stack vertically in the narrow
-   config window so the label + description never get squeezed into ugly wraps */
-.row:has(.slider-wrap), .row:has(.theme-seg) { flex-direction:column; align-items:stretch; gap:9px; }
-.row:has(.slider-wrap) .slider-wrap, .row:has(.theme-seg) .theme-seg { width:auto; }
-.row:has(.theme-seg) .theme-opt { flex:1; text-align:center; }
-.row:has(.slider-wrap) .row-sub, .row:has(.theme-seg) .row-sub { white-space:normal; }
+/* Direction A density: drop the gray descriptions in the toggle/slider/appearance
+   sections (labels are self-explanatory). Kept in Devices (online status) and Pair
+   (instructions). With no descriptions there's room for label + wide control on ONE
+   line, so the slider / segmented rows no longer stack — they sit inline, control
+   right-aligned. */
+.cfg-sec[data-sec="sync"] .row-sub,
+.cfg-sec[data-sec="storage"] .row-sub,
+.cfg-sec[data-sec="appearance"] .row-sub { display:none; }
+.row:has(.slider-wrap), .row:has(.theme-seg) { gap:8px; }
+.row:has(.slider-wrap) .slider-wrap { flex:none; }
+.row:has(.theme-seg) .theme-opt { text-align:center; }
 
 .toggle { width:42px; height:25px; border-radius:13px; border:1px solid rgba(255,255,255,0.1); background: rgba(255,255,255,0.18);
   position:relative; cursor:pointer; padding:0; flex:none; transition: background .2s; box-shadow: inset 0 1px 2px rgba(0,0,0,0.2); }
@@ -302,17 +287,16 @@ body {
 .e2ee { font-size:16px; flex:none; align-self:center; opacity:.9; }
 .e2ee.off { filter: grayscale(0.2); }
 
-/* sectioned config: nav of buttons + one visible section (fits a small window) */
-.cfg-nav { display:flex; gap:6px; margin-bottom:16px; flex:none; }
-.cfg-tab { flex:1; text-align:center; font-size:12px; padding:7px 4px; border-radius:11px; cursor:pointer; white-space:nowrap;
+/* section switcher — lives in .cfg-bar, fills the width next to the back button */
+.cfg-nav { display:flex; gap:5px; flex:1 1 auto; min-width:0; }
+.cfg-tab { flex:1; text-align:center; font-size:11.5px; padding:6px 3px; border-radius:9px; cursor:pointer; white-space:nowrap;
   color: var(--text-2); background: var(--glass-fill); border:1px solid var(--glass-border);
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.14); transition: background .14s, color .14s, border-color .14s; }
 .cfg-tab:hover { color: var(--text); }
 .cfg-tab.active { color:#cfe2ff; background: var(--accent-fill); border-color: var(--accent-border);
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.25), 0 4px 12px rgba(10,132,255,0.25); }
 [data-theme="light"] .cfg-tab.active { color:#0a66d6; }
-/* scroll happens INSIDE the card (bounded), not on the full-window sheet-inner —
-   keeps the scrollbar off the window edge so no dark gutter / width jump appears. */
+/* the settings list scrolls within the in-place config view (.cfgview fills .body) */
 .cfg-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding-right: 2px; }
 .cfg-body::-webkit-scrollbar { width: 7px; }
 .cfg-body::-webkit-scrollbar-track { background: transparent; }
