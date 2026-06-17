@@ -193,7 +193,12 @@ function applyConfigUI() {
 function renderDevices() {
   const el = document.getElementById("deviceList");
   if (!el) return;
-  const list = cfg.devices || [];
+  const all = cfg.devices || [];
+  let hidden = cfg.hidden_devices || [];
+  // a removed device that came back ONLINE is a live device — un-remove it for good
+  const revive = all.filter((d) => d.online && hidden.includes(d.device_id)).map((d) => d.device_id);
+  if (revive.length) { hidden = hidden.filter((x) => !revive.includes(x)); cfg.hidden_devices = hidden; patchCfg({ hidden_devices: hidden }); }
+  const list = all.filter((d) => d.online || !hidden.includes(d.device_id));
   if (!list.length) {
     el.innerHTML = `<div class="row"><div class="row-main"><div class="row-sub">同账号 + 同 group_key 的设备会自动出现在这里。</div></div></div>`;
     return;
@@ -202,8 +207,21 @@ function renderDevices() {
     const dot = d.online ? `<div class="dot on"></div>` : `<div class="dot off"></div>`;
     const name = esc(d.label || "设备") + (d.is_self ? " · 这台" : "");
     const status = d.online ? "在线" : (d.last_seen ? rel(d.last_seen) : "离线");
-    return `<div class="row">${dot}<div class="row-main"><div class="row-label">${name}</div></div><div class="row-sub">${status}</div></div>`;
+    // remove (forget) only offline, non-self devices — a live device can't be removed
+    const del = (!d.online && !d.is_self && d.device_id)
+      ? `<div class="dev-del" data-del-dev="${esc(d.device_id)}" title="从列表移除（该设备再次上线会重新出现）">✕</div>` : "";
+    return `<div class="row">${dot}<div class="row-main"><div class="row-label">${name}</div></div><div class="row-sub">${status}</div>${del}</div>`;
   }).join("");
+  el.querySelectorAll("[data-del-dev]").forEach((b) => b.onclick = async (e) => {
+    e.stopPropagation();
+    const id = b.dataset.delDev;
+    const hid = (cfg.hidden_devices || []).filter((x) => x !== id);
+    hid.push(id);
+    cfg.hidden_devices = hid;
+    await patchCfg({ hidden_devices: hid });
+    renderDevices();
+    toast("已从列表移除");
+  });
 }
 async function patchCfg(p) { Object.assign(cfg, p); try { await invoke("set_config", { patch: p }); } catch (e) { toast("保存失败：" + e); } }
 function bindToggle(id, key) {

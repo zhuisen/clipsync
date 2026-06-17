@@ -398,6 +398,7 @@ fn get_config(state: State<AppState>) -> Value {
                         "online": d.online,
                         "last_seen": d.last_seen,
                         "is_self": d.device_id == state.own_device,
+                        "device_id": d.device_id.clone(),
                     })
                 })
                 .collect();
@@ -431,6 +432,7 @@ fn get_config(state: State<AppState>) -> Value {
         "hotkey": f.hotkey.unwrap_or_else(|| DEFAULT_HOTKEY.into()),
         "panel_mode": f.panel_mode.unwrap_or_else(|| config::default_panel_mode().into()),
         "auto_update_check": f.auto_update_check.unwrap_or(false),
+        "hidden_devices": f.hidden_devices.clone().unwrap_or_default(),
         "cfg_path": state.cfg_path.display().to_string(),
     })
 }

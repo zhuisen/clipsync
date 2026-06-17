@@ -28,6 +28,9 @@ pub struct FileConfig {
     pub win_h: Option<f64>,
     // About / update-check preference (the check itself uses the local `gh` login).
     pub auto_update_check: Option<bool>,
+    // device_ids the user removed from the device list (local-only; a removed device
+    // that comes back online is auto-restored).
+    pub hidden_devices: Option<Vec<String>>,
 }
 
 /// Load the raw config as a JSON object (for shallow-merge updates).
@@ -92,6 +95,7 @@ pub fn write_template(path: &Path) -> std::io::Result<()> {
         win_w: None,
         win_h: None,
         auto_update_check: Some(false),
+        hidden_devices: None,
     };
     std::fs::write(path, serde_json::to_string_pretty(&tmpl).unwrap())
 }
