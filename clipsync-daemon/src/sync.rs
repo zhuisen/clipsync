@@ -417,6 +417,21 @@ pub async fn run(
         info!(device = %config.device_label, "connected + hello sent");
         set_conn(&flags, 2);
 
+        // Dedicated writer task owns the SplitSink; clip/ping/stash enqueue frames on a
+        // BOUNDED channel (never unbounded -> no OOM under a burst of large uploads). A
+        // large stash frame now only blocks this writer task's own send, not the select
+        // loop's read.next() — so remote clips keep arriving during a big upload (as long
+        // as the small queue doesn't fill, which chunking keeps true by sending small
+        // frames). The task is scoped to this session: dropped + aborted on disconnect.
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Message>(16);
+        let writer = tokio::spawn(async move {
+            while let Some(m) = out_rx.recv().await {
+                if write.send(m).await.is_err() {
+                    break;
+                }
+            }
+        });
+
         let mut poll = tokio::time::interval(Duration::from_millis(250));
         let mut ping = tokio::time::interval(Duration::from_secs(15));
         let session_start = now_ms();
@@ -439,13 +454,13 @@ pub async fn run(
                 }
                 _ = poll.tick() => {
                     if let Some(frame) = poll_clipboard(&mut st, clipboard.as_ref(), &history, &flags) {
-                        if let Err(e) = write.send(Message::Text(frame)).await { warn!("send failed: {e}"); break; }
+                        if out_tx.send(Message::Text(frame)).await.is_err() { warn!("send failed (writer gone); reconnecting"); break; }
                     }
                 }
                 _ = ping.tick() => {
                     let p = ClientMsg::Ping { t: now_ms() };
                     if let Ok(s) = serde_json::to_string(&p) {
-                        if let Err(e) = write.send(Message::Text(s)).await { warn!("ping send failed: {e}"); break; }
+                        if out_tx.send(Message::Text(s)).await.is_err() { warn!("ping send failed (writer gone); reconnecting"); break; }
                     }
                 }
                 cmd = async { match cmd_rx.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
@@ -463,8 +478,8 @@ pub async fn run(
                                 put_stash(&stash, StashEntry { id: id_hex.clone(), name, mime, bytes, origin: st.device_hex.clone(), ts_ms: now_ms(), status: StashStatus::Uploading });
                                 match frame {
                                     Some(f) => {
-                                        if let Err(e) = write.send(Message::Text(f)).await {
-                                            warn!("stash send failed: {e}");
+                                        if out_tx.send(Message::Text(f)).await.is_err() {
+                                            warn!("stash send failed (writer gone); reconnecting");
                                             set_stash_status(&stash, &id_hex, StashStatus::Failed);
                                             break;
                                         }
@@ -476,7 +491,7 @@ pub async fn run(
                         Some(EngineCmd::DelStash { id }) => {
                             remove_stash(&stash, &id);
                             if let Ok(f) = serde_json::to_string(&ClientMsg::StashDel { id }) {
-                                if let Err(e) = write.send(Message::Text(f)).await { warn!("stash del send failed: {e}"); break; }
+                                if out_tx.send(Message::Text(f)).await.is_err() { warn!("stash del send failed (writer gone); reconnecting"); break; }
                             }
                         }
                         None => { cmd_rx = None; } // channel closed; stop polling it
@@ -484,6 +499,10 @@ pub async fn run(
                 }
             }
         }
+        // tear down the writer task with the session (it owns this session's SplitSink);
+        // dropping out_tx ends its recv loop, abort covers a send stuck on a dead socket.
+        drop(out_tx);
+        writer.abort();
 
         // link dropped — show devices offline, back off, then reconnect. Reset the
         // backoff only if the session was healthy (>5s), so a connection that dies

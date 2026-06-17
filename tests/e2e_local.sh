@@ -35,6 +35,10 @@ sleep 1.2
 assert_eq "A->B text sync (CJK preserved)" "hello 你好世界" "$(ctl 7002 READ)"
 
 echo "== T2: bidirectional B -> A =="
+# Wait out A's 3s local-copy grace window from T1's copy — otherwise B's clip
+# correctly lands in A's history (not its live clipboard) by the clipboard-theft
+# guard, and a clipboard READ would still show A's own T1 text.
+sleep 3.2
 ctl 7002 COPY "from B 反向同步" >/dev/null
 sleep 1.2
 assert_eq "B->A text sync" "from B 反向同步" "$(ctl 7001 READ)"
