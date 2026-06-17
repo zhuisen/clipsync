@@ -37,6 +37,15 @@ pub struct HistoryItem {
 
 pub type History = Arc<Mutex<Vec<HistoryItem>>>;
 
+/// Upload state of a stash item, surfaced to the UI. A stash send is async +
+/// bandwidth-bound; without this the user can't tell whether the upload worked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StashStatus {
+    Synced,
+    Uploading,
+    Failed,
+}
+
 /// A deliberately-stashed file/image (the shared temporary inbox).
 #[derive(Clone)]
 pub struct StashEntry {
@@ -46,6 +55,7 @@ pub struct StashEntry {
     pub bytes: Vec<u8>,
     pub origin: String,
     pub ts_ms: u64,
+    pub status: StashStatus,
 }
 
 pub type Stash = Arc<Mutex<Vec<StashEntry>>>;
@@ -120,10 +130,24 @@ fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
 fn put_stash(stash: &Option<Stash>, entry: StashEntry) {
     if let Some(s) = stash {
         if let Ok(mut v) = s.lock() {
-            if v.iter().any(|e| e.id == entry.id) {
+            if let Some(e) = v.iter_mut().find(|e| e.id == entry.id) {
+                // Already present — typically our own optimistic item echoed back by
+                // the relay. Mark it confirmed so the UI flips "上传中" -> "已同步".
+                e.status = StashStatus::Synced;
                 return;
             }
             v.push(entry);
+        }
+    }
+}
+
+/// Update the upload status of a local stash item by id (no-op if absent).
+fn set_stash_status(stash: &Option<Stash>, id: &str, status: StashStatus) {
+    if let Some(s) = stash {
+        if let Ok(mut v) = s.lock() {
+            if let Some(e) = v.iter_mut().find(|e| e.id == id) {
+                e.status = status;
+            }
         }
     }
 }
@@ -429,8 +453,24 @@ pub async fn run(
                         Some(EngineCmd::AddStash { name, mime, bytes }) => {
                             if bytes.len() > MAX_STASH_BYTES {
                                 warn!("stash item too large ({} bytes), skipped", bytes.len());
-                            } else if let Some(frame) = build_stash_add(&st, &name, &mime, &bytes) {
-                                if let Err(e) = write.send(Message::Text(frame)).await { warn!("stash send failed: {e}"); break; }
+                            } else {
+                                let id = crypto::random_bytes::<16>();
+                                let id_hex = to_hex(&id);
+                                let frame = build_stash_add(&st, &id, &name, &mime, &bytes);
+                                // Optimistic local insert so the item shows immediately
+                                // (status=Uploading); the relay echo flips it to Synced,
+                                // a send error flips it to Failed — the UI reflects both.
+                                put_stash(&stash, StashEntry { id: id_hex.clone(), name, mime, bytes, origin: st.device_hex.clone(), ts_ms: now_ms(), status: StashStatus::Uploading });
+                                match frame {
+                                    Some(f) => {
+                                        if let Err(e) = write.send(Message::Text(f)).await {
+                                            warn!("stash send failed: {e}");
+                                            set_stash_status(&stash, &id_hex, StashStatus::Failed);
+                                            break;
+                                        }
+                                    }
+                                    None => set_stash_status(&stash, &id_hex, StashStatus::Failed),
+                                }
                             }
                         }
                         Some(EngineCmd::DelStash { id }) => {
@@ -636,9 +676,8 @@ fn handle_server(
     Ok(())
 }
 
-fn build_stash_add(st: &State, name: &str, mime: &str, bytes: &[u8]) -> Option<String> {
-    let id = crypto::random_bytes::<16>();
-    let aad = stash_aad(1, &st.device_id, &id);
+fn build_stash_add(st: &State, id: &[u8; 16], name: &str, mime: &str, bytes: &[u8]) -> Option<String> {
+    let aad = stash_aad(1, &st.device_id, id);
     let plain = StashPlain {
         name: name.to_string(),
         mime: mime.to_string(),
@@ -649,7 +688,7 @@ fn build_stash_add(st: &State, name: &str, mime: &str, bytes: &[u8]) -> Option<S
     let ct = crypto::encrypt(&st.keys.k_clip, &nonce, &aad, &pt).ok()?;
     let env = StashEnvelope {
         v: 1,
-        id: to_hex(&id),
+        id: to_hex(id),
         origin: st.device_hex.clone(),
         ts: now_ms(),
         nonce: STANDARD.encode(nonce),
@@ -707,6 +746,7 @@ fn decrypt_stash(st: &State, env: &StashEnvelope) -> Option<StashEntry> {
         bytes,
         origin: env.origin.clone(),
         ts_ms: env.ts,
+        status: StashStatus::Synced, // received from the relay => confirmed
     })
 }
 
@@ -784,4 +824,37 @@ fn apply_event(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, status: StashStatus) -> StashEntry {
+        StashEntry { id: id.into(), name: "f".into(), mime: "text/plain".into(), bytes: vec![1], origin: "dev".into(), ts_ms: 0, status }
+    }
+
+    #[test]
+    fn optimistic_insert_then_relay_echo_marks_synced() {
+        let s: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        // optimistic local insert at add time
+        put_stash(&s, entry("abc", StashStatus::Uploading));
+        assert_eq!(s.as_ref().unwrap().lock().unwrap()[0].status, StashStatus::Uploading);
+        // the relay echoes our own item back (same id) -> confirmed, not duplicated
+        put_stash(&s, entry("abc", StashStatus::Synced));
+        let v = s.as_ref().unwrap().lock().unwrap();
+        assert_eq!(v.len(), 1, "echo of own id must not duplicate");
+        assert_eq!(v[0].status, StashStatus::Synced, "echo must confirm upload");
+    }
+
+    #[test]
+    fn send_failure_marks_failed() {
+        let s: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        put_stash(&s, entry("z", StashStatus::Uploading));
+        set_stash_status(&s, "z", StashStatus::Failed);
+        assert_eq!(s.as_ref().unwrap().lock().unwrap()[0].status, StashStatus::Failed);
+        // updating a missing id is a no-op (doesn't panic / insert)
+        set_stash_status(&s, "missing", StashStatus::Synced);
+        assert_eq!(s.as_ref().unwrap().lock().unwrap().len(), 1);
+    }
 }

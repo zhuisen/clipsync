@@ -115,7 +115,9 @@ function renderList(st) {
     list.innerHTML = items.map((s) => {
       const isImg = s.mime.startsWith("image/");
       const badge = isImg ? `<div class="badge img">${s.image ? `<img src="${esc(s.image)}"/>` : ""}</div>` : `<div class="badge file">📄</div>`;
-      return `<div class="card">${badge}<div class="card-main"><div class="card-title">${esc(s.name)}</div><div class="card-meta">${human(s.size)} · ${rel(s.ts)}</div></div><div class="card-act"><div class="card-btn primary" data-dl="${esc(s.id)}">下载</div><div class="card-btn" data-del="${esc(s.id)}">删除</div></div></div>`;
+      const st = s.status === "uploading" ? ` · <span class="stash-st up">⏳ 上传中</span>`
+        : s.status === "failed" ? ` · <span class="stash-st fail">⚠️ 上传失败</span>` : "";
+      return `<div class="card">${badge}<div class="card-main"><div class="card-title">${esc(s.name)}</div><div class="card-meta">${human(s.size)} · ${rel(s.ts)}${st}</div></div><div class="card-act"><div class="card-btn primary" data-dl="${esc(s.id)}">下载</div><div class="card-btn" data-del="${esc(s.id)}">删除</div></div></div>`;
     }).join("");
     list.querySelectorAll("[data-dl]").forEach((el) => el.onclick = async () => {
       try { const p = await invoke("download_stash", { id: el.dataset.dl }); toast("已保存到 " + p); } catch (e) { toast("下载失败：" + e); }

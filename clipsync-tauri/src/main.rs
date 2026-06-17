@@ -5,7 +5,7 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clipsync_daemon::platform::Clipboard;
-use clipsync_daemon::sync::{self, CmdTx, Devices, EngineCmd, EngineFlags, Flags, History, Stash};
+use clipsync_daemon::sync::{self, CmdTx, Devices, EngineCmd, EngineFlags, Flags, History, Stash, StashStatus};
 use clipsync_daemon::{config, crypto, model};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -103,6 +103,7 @@ struct StashDto {
     size: usize,
     ts: u64,
     image: Option<String>,
+    status: String, // "synced" | "uploading" | "failed"
 }
 
 #[derive(Serialize)]
@@ -239,6 +240,12 @@ fn get_state(state: State<AppState>) -> StateDto {
             } else {
                 None
             },
+            status: match s.status {
+                StashStatus::Synced => "synced",
+                StashStatus::Uploading => "uploading",
+                StashStatus::Failed => "failed",
+            }
+            .to_string(),
         })
         .collect();
     StateDto {
@@ -262,12 +269,17 @@ fn get_revision(state: State<AppState>) -> String {
         .lock()
         .map(|v| (v.len(), v.last().map(|x| x.ts_ms).unwrap_or(0)))
         .unwrap_or((0, 0));
+    // include a count of not-yet-synced stash items so an in-place status flip
+    // (uploading -> synced/failed) bumps the revision and the UI re-renders.
     let s = state
         .stash
         .lock()
-        .map(|v| (v.len(), v.last().map(|x| x.ts_ms).unwrap_or(0)))
-        .unwrap_or((0, 0));
-    format!("{}-{}-{}-{}-{}", h.0, h.1, s.0, s.1, state.flags.conn_status.load(Ordering::SeqCst))
+        .map(|v| {
+            let pending = v.iter().filter(|e| e.status != StashStatus::Synced).count();
+            (v.len(), v.last().map(|x| x.ts_ms).unwrap_or(0), pending)
+        })
+        .unwrap_or((0, 0, 0));
+    format!("{}-{}-{}-{}-{}-{}", h.0, h.1, s.0, s.1, s.2, state.flags.conn_status.load(Ordering::SeqCst))
 }
 
 #[tauri::command]
