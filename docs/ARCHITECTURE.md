@@ -1,0 +1,108 @@
+# Clipsync 架构
+
+> 当前状态文档（v0.1.2）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
+> 设计/研究的历史记录见 `docs/` 下其它时点性文件（`architecture_decision_3way_*` 等）。
+
+## 总体形态
+
+一个 **Rust workspace（2 crate）+ 1 个 Go relay**。GUI app **内嵌**同步引擎（同进程后台线程，不是独立 daemon 进程），引擎逻辑抽成共享 lib，relay 无状态中转、只见密文。
+
+```
+┌─ 设备 A (Clipsync.app) ──────────┐     ┌─ VPS ──────────┐     ┌─ 设备 B ──────┐
+│ WebView 前端 (index/app.js/css)  │     │ clipsync-relay │     │  同结构        │
+│   ↕ Tauri commands (invoke)      │     │ (Go WS hub)    │     │               │
+│ Rust 后端 (clipsync-tauri)       │     │ 按 account 分房 │     │               │
+│   └ 内嵌引擎线程 sync::run() ◀───┼─ws─▶│ 广播(含发送者)  │◀─ws▶│  引擎线程      │
+│       ↕ Clipboard trait          │     │ 只见密文+ct_len │     │   ↕ 系统剪贴板 │
+│   macOS NSPasteboard / Win32     │     └────────────────┘     └───────────────┘
+└──────────────────────────────────┘
+```
+
+## 组件
+
+| 组件 | 语言/形态 | 职责 |
+|---|---|---|
+| `clipsync-daemon` | Rust **lib**（+ CLI bin，`src/main.rs`，mock/测试用） | 同步引擎内核，被 `clipsync-tauri` 复用 |
+| `clipsync-tauri` | Rust + Tauri 2 | GUI app：内嵌引擎线程 + Tauri 命令 + 托盘 + vibrancy + 静态前端 |
+| `clipsync-relay` | Go 单二进制 | content-confidential WS hub |
+
+workspace 成员：`["clipsync-daemon", "clipsync-tauri"]`（`clipsync-app`、`spike-0` 已 exclude）。
+
+## clipsync-daemon（引擎内核）
+
+`lib.rs` 导出：`config` · `control` · `crypto` · `model` · `platform` · `sync`。
+
+| 模块 | 作用 |
+|---|---|
+| `sync.rs` | 状态机：连 relay、`hello`、收发 event、HLC LWW 全序、防回环（write-token + 3s 本地复制保护）、断线重连、`Devices` 名册（relay 广播驱动）、`EngineFlags.conn_status`（0 离线 / 1 连接中 / 2 在线）|
+| `crypto.rs` | GroupKey→HKDF 子密钥（`K_clip` / `K_event_id`）；XChaCha20-Poly1305 内容加密；`event_id = HMAC(K_event_id, …)`（不含明文哈希）；定长二进制 AAD 绑进 AEAD；X25519 配对握手 |
+| `model.rs` | `Bundle`（多格式：text/plain · image/png · text/rtf）、`DeviceInfo`、WS 消息类型、HLC |
+| `platform/` | `Clipboard` trait + 3 后端：`macos`(NSPasteboard/objc)、`windows`(Win32，`CF_DIB`↔PNG)、`mock`(内存，测试) |
+| `config.rs` | `~/.config/clipsync/config.json` 的读写/模板 |
+| `control.rs` | 本地控制 socket（mock/E2E 测试驱动）|
+
+引擎入口（被 GUI 调用）：
+
+```rust
+sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
+          history, stash, cmd_rx, flags, devices).await
+```
+
+## 同步模型
+
+- **传输**：`tokio-tungstenite`，`MaybeTlsStream`（即 `ws://` 或 `wss://` 皆可，TLS 走 native-tls）。带退避重连。
+- **消息**（节选）：上行 `hello` / `event`（带 cursor）/ stash 增删 / `ping`；下行 `Devices` / `Event` / `Ack` / `SyncBegin` / `SyncComplete` / `StashItem` / `StashSnapshot` / `StashRemoved` / `Pong` / `Error`。
+- **冲突解决**：HLC（混合逻辑时钟，抗时钟回拨）+ LWW 全序 `(wall, logical, origin)`。
+- **防回环**：写本地剪贴板时打 app-private write-token marker + 最近写入 LRU 抑制；远端事件落地前有 **3s 本地复制保护**（grace window），避免覆盖用户刚复制的内容。
+- **设备名册**：relay **权威**。relay 在 `Devices` 消息里广播某 account 的设备在线状态，客户端**整体替换**本地名册；离线设备保留（带 `last_seen`）直到 relay 进程重启。
+
+## 加密（E2EE）
+
+- 预共享 **GroupKey**（32B hex，配对码携带）→ HKDF 派生 `K_clip` / `K_event_id`。
+- 内容用 **XChaCha20-Poly1305** 加密；`event_id` 用 HMAC 派生，**不含明文哈希**（relay 无猜测 oracle）。
+- relay 是 **content-confidential**：只见密文 + `ct_len` + 路由元数据，从不解密。
+- 配对：ephemeral X25519 + `pair_secret` 进 HKDF key schedule + 双向 key confirmation（密码学已单测；当前 GUI 用预共享 GroupKey 模式，扫码/握手接线为后续）。
+
+## Tauri app 层（`clipsync-tauri`）
+
+- **内嵌引擎**：`std::thread::spawn` 内跑 `sync::run()`；与 Tauri 命令通过 `Arc<Mutex<History/Stash/Flags/Devices>>` + `mpsc` 命令通道（`EngineCmd`）共享状态。
+- **命令**（节选）：`get_state` · `copy_item` / `copy_item_plain` · `toggle_pin` · `clear_history` · `add_stash` / `add_stash_path` / `download_stash` / `delete_stash` · `get_config` / `set_config`（`merge_save` 浅合并）· `set_panel_mode` · `set_always_on_top` · `set_hotkey` / `suspend_hotkey` · `generate_pair_code` / `import_pair_code` · `app_version` · `check_update`（spawn_blocking 调本机 `gh`）· `open_url` · `restart_app`。
+- **托盘/窗口**：macOS `ActivationPolicy::Accessory`（无 Dock），单色 template 托盘图标三态（idle/active/未读红点，仅远端触发），popover 失焦自动收起（置顶时抑制）；窗口 `transparent:true`（macOS vibrancy 需要），**Windows 画不透明背景**（`html.win`，避黑边 + 去 acrylic 修缩放卡顿）。
+- **前端**：单页（`index.html` / `app.js` / `style.css`），液态玻璃；剪贴板列表 + 收纳箱 + 就地全幅分版块配置（同步 / 设备 / 存储 / 外观 / 配对 / 关于）。
+
+## 持久化 / 配置
+
+- `config.json`（`~/.config/clipsync/`）：`relay` · `account` · `device` · `token` · `group_key` · `clipboard`(后端) · UI 偏好（`sync_enabled` / `image_sync` / `retention` / `autoclean_7d` / `launch_at_login` / `theme` / `hotkey` / `panel_mode`）· 窗口尺寸（`win_w` / `win_h`）· `auto_update_check` · `hidden_devices`。
+- `history.json`（同目录）：剪贴板历史（含置顶），启动加载 + 退出/节流落盘。
+
+## relay（`clipsync-relay`，Go）
+
+- 内存态 `account` 房间：`conns` + `stash` + `devices`（device_id → presence）。
+- 收 `hello` 加入房间、广播 `Devices`；收 `event` 广播给同房间所有连接（**含发送者**）+ 回 `Ack`；维护 cursor + last-clip 快照（新设备进来补发）；stash 转发 + 快照。
+- 设备名册随进程生命周期累积（在线/离线都留），**relay 重启即清空**。
+- 只解析路由所需字段，**从不解密内容**。
+
+## 数据流（一次复制同步）
+
+```
+复制 → poll_clipboard(change_count 闸) → Bundle(text/png/rtf)
+   → 加密(XChaCha20) + HLC 时间戳 + event_id → WS 上行 relay
+   → relay 广播同 account 其它设备（含发送者，relay 不解密）
+   → 对端 apply_event: LWW 比较 → write_rich 写本地剪贴板
+      ↳ 3s grace 保护本机刚复制内容不被覆盖；write-token 防回环
+```
+
+## 构建 / 部署拓扑
+
+| 目标 | 方式 |
+|---|---|
+| macOS `.app` + `.dmg` | `build_macos_app.sh`（系统工具链 sips/iconutil/hdiutil，ad-hoc 签名，`LSUIElement=true`）|
+| Windows `.exe` | `build_windows_installer.sh`（**cargo-xwin** 交叉编译 MSVC + **makensis** NSIS per-user，`$LOCALAPPDATA\Programs\Clipsync`）|
+| relay | `go build` → VPS systemd 常驻，`ws://…:9099` |
+| 发布 | GitHub 私库 `zhuisen/clipsync` Release（dmg + setup.exe，版本号文件名）|
+
+版本号三处需一致：`clipsync-tauri/tauri.conf.json` · `clipsync-tauri/Cargo.toml` · `clipsync-tauri/installer/clipsync.nsi`（`APPVER`）。`app_version` 命令读 `CARGO_PKG_VERSION`。
+
+## 已知边界 / 未做
+
+代码签名 / 公证 · relay TLS(wss)（当前 ws，内容已 E2EE，明文仅元数据）· 大文件分块 · stash TTL · OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对（当前短码文本）· 设备移除为本地隐藏（非 relay 级 forget，跨设备不同步）· 早期 `docs/` 提到的 tusd / SQLite / Caddy 是规划项，当前 relay 是单一内存 WS hub。

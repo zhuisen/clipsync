@@ -18,28 +18,15 @@
 
 ## 架构
 
-Rust workspace（2 crate）+ 1 个 Go relay。GUI app **内嵌**同步引擎（同进程后台线程，非独立 daemon 进程），引擎逻辑抽成共享 lib，relay 无状态中转、只见密文。
-
-```
-┌─ 设备 A (Clipsync.app) ──────────┐     ┌─ VPS ──────────┐     ┌─ 设备 B ──────┐
-│ WebView 前端 (index/app.js/css)  │     │ clipsync-relay │     │  同结构        │
-│   ↕ Tauri commands (invoke)      │     │ (Go WS hub)    │     │               │
-│ Rust 后端 (clipsync-tauri)       │     │ 按 account 分房 │     │               │
-│   └ 内嵌引擎线程 sync::run() ◀───┼─ws─▶│ 广播(含发送者)  │◀─ws▶│  引擎线程      │
-│       ↕ Clipboard trait          │     │ 只见密文+ct_len │     │   ↕ 系统剪贴板 │
-│   macOS NSPasteboard / Win32     │     └────────────────┘     └───────────────┘
-└──────────────────────────────────┘
-```
+Rust workspace（2 crate）+ 1 个 Go relay。GUI app **内嵌**同步引擎（同进程后台线程，非独立 daemon 进程）；内容 E2EE（XChaCha20 + HKDF），HLC LWW 冲突解决，relay 只见密文。
 
 | 组件 | 语言/形态 | 职责 |
 |---|---|---|
-| `clipsync-daemon` | Rust **lib**（+ CLI bin） | 同步引擎内核，被 `clipsync-tauri` 复用：剪贴板监听、E2EE、HLC LWW 冲突解决、防回环、设备名册、持久化、配对握手 |
-| `clipsync-tauri` | Rust + Tauri 2 | GUI app：`std::thread::spawn` 内嵌 `sync::run()`，与 Tauri 命令共享 `Arc<Mutex<History/Stash/Flags/Devices>>` + `mpsc` 命令通道；托盘 + 全局热键 + window-vibrancy + 静态前端 |
-| `clipsync-relay` | Go 单二进制 | content-confidential WS hub：按 account 分房、广播（含发送者）、cursor、last-clip 快照、stash 转发；只见密文 + ct_len，从不解密 |
+| `clipsync-daemon` | Rust **lib**（+ CLI bin） | 同步引擎内核，被 `clipsync-tauri` 复用：剪贴板监听、E2EE、HLC LWW、防回环、设备名册、持久化、配对 |
+| `clipsync-tauri` | Rust + Tauri 2 | GUI app：内嵌引擎线程 + Tauri 命令 + 托盘 + window-vibrancy + 静态前端 |
+| `clipsync-relay` | Go 单二进制 | content-confidential WS hub：按 account 分房、广播（含发送者）、cursor、last-clip 快照、stash 转发 |
 
-**daemon 模块**：`sync.rs`（状态机：连 relay / HLC LWW / 防回环 write-token + 3s 本地复制保护 / 重连 / 设备名册）· `crypto.rs`（GroupKey→HKDF 子密钥 / XChaCha20-Poly1305 / `event_id=HMAC` 不含明文 / X25519 配对）· `model.rs`（`Bundle` 多格式 text·png·rtf / 消息 / HLC）· `platform/`（`Clipboard` trait + `macos`(NSPasteboard) / `windows`(Win32 CF_DIB↔PNG) / `mock`）· `config.rs`（`~/.config/clipsync/config.json`）。
-
-**数据流**：复制 → `poll_clipboard`（`change_count` 闸）→ `Bundle` → 加密 + HLC + `event_id` → WS 上行 relay → relay 广播同 account 设备 → 对端 `apply_event`（LWW 比较）→ 写本地剪贴板；3s grace 保护本机新复制不被覆盖，write-token 防回环。
+> **完整架构**（拓扑图 / daemon 模块 / 同步与加密模型 / 数据流 / 部署拓扑 / 已知边界）见 **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**。
 
 ## 安装 / 使用
 从 [Releases](https://github.com/zhuisen/clipsync/releases) 下载对应平台产物：
