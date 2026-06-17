@@ -194,3 +194,23 @@ clipsync-daemon-windows-x64.exe --clipboard windows --relay ws://<relay>:9099/ws
 - **发布**：GitHub 私库 `zhuisen/clipsync` + **Release v0.1.0**（含 macOS `.dmg` + Windows `setup.exe`）。
 
 **仍缺**：代码签名 / 公证（首启 Gatekeeper / SmartScreen 提示）· HTML 格式保留 · paste-stack · 自动粘贴（需 macOS Accessibility）· 大文件分块 · relay TLS(wss) · 扫码 QR 配对（当前为短码文本）。Windows 运行时端到端实测待真机确认。
+
+---
+
+## v0.1.1 — 菜单栏弹窗体验重做 (2026-06-16)
+
+- **配置面板就地全幅重构**：菜单栏 popover 下不再是缩小版居中模态卡片（scrim + 嵌套卡片在已浮层的 popover 里造成双重圆角留白），改为**替换剪贴板视图、占满 `.body`** 的全幅视图（复用 `.body` flex 链，彻底绕开 `100vh` 浮层坑）；紧凑单行、说明转 hover；可见设置项约翻倍。
+- **配置卡尺寸 flex 修复**：先前 `height: calc(100vh - …)` 在 macOS WebView 上 `100vh` > 真实窗口 → 卡片溢出被裁/底部黑边；改 flex 元素盒后消除。
+- **菜单栏图标放大**：glyph 从占画布 ~72% 高放大到 ~89%（源模板留白过多显小）；未读红点同步放大。
+- **置顶在 popover 真正生效**：popover 失焦自动收起此前盖过 always-on-top；新增 `pinned` 标志，置顶时抑制失焦隐藏。
+- **未读红点仅远端触发**：tray 线程跟踪最新**远端**条目 ts（非历史长度），本机复制不再误触发。
+- 发布 **Release v0.1.1**；README 重写为现状、DELIVERY 追加。
+
+## v0.1.2 — 关于页 / 设备移除 / Windows 修复 (2026-06-17)
+
+- **Windows 渲染/交互修复**：窗口为 macOS vibrancy 而创建为透明，Windows 上未被覆盖的边缘渲染成黑（黑边）、且 `apply_acrylic` 拖边时模糊每帧重算导致缩放卡顿。修法：**Windows 画不透明背景**（`html.win`，透明窗口被实心内容盖满）+ **移除 acrylic**；macOS vibrancy 不变（`.win` class 作用域隔离，已用品红"桌面"渲染验证）。
+- **新增「关于」section**（配置第 6 版块）：应用名 + 版本（`CARGO_PKG_VERSION`）+ 检查更新 + 自动检查更新（12h 静默，仅新版本时 toast）+ 项目主页 + 版权。**检查更新走本机 `gh` CLI**（探测绝对路径，用现有 GitHub 登录，无 token）；gh 缺失/未登录降级浏览器。原先实现过 PAT 版（reqwest），按用户要求改 gh CLI 并移除 reqwest 依赖（包体回落 ~5MB）。
+- **设备列表可移除离线设备**：离线非本机行加 ✕ → 本地隐藏（`hidden_devices` 持久化）；被移除设备**再次上线自动恢复**（名册 relay 权威，活设备不该隐藏）。`get_config` 暴露每设备 `device_id`（blake3(label)，非敏感）。真正跨设备 forget 需 relay 协议改 + 重部署，**未做**。
+- 发布 **Release v0.1.2**（含 macOS `.dmg` + Windows `setup.exe`，版本号文件名）。
+
+**仍缺**（v0.1.2 时点）：代码签名/公证 · relay TLS(wss) · 大文件分块 · stash TTL · OpenMLS 硬化 · 扫码 QR 配对 · relay 级设备 forget。
