@@ -35,9 +35,11 @@ assert_eq(){ if [ "$2" = "$3" ]; then echo "  PASS: $1"; PASS=$((PASS+1)); else 
 # IMPORTANT: sleep BETWEEN polls. A tight nc loop starves the debug daemon's CPU
 # (base64+encrypt of ~60 MiB is slow in debug) and the stash never gets encoded —
 # a harness artifact, not a product bug. The quiet gaps let the daemon work.
-wait_bytes(){ local port=$1 name=$2 want=$3 got=""; sleep 5; for _ in $(seq 1 40); do
-    got="$(ctl "$port" SLIST | awk -F'|' -v n="$name" '$1==n{print $2; exit}')"
-    [ "$got" = "$want" ] && { echo "$got"; return; }; sleep 3; done; echo "$got"; }
+# Poll SLIST until a line literally contains "<name>|<want-bytes>" (chunked items
+# reassemble on the receiver, so we just wait for the final byte count to appear).
+wait_bytes(){ local port=$1 name=$2 want=$3; sleep 5; for _ in $(seq 1 60); do
+    if ctl "$port" SLIST | grep -qF "$name|$want"; then echo "$want"; return; fi
+    sleep 2; done; ctl "$port" SLIST | tr '\n' ' '; }
 
 [ -f "$F20" ] || dd if=/dev/urandom of="$F20" bs=1048576 count=20 2>/dev/null
 [ -f "$F45" ] || dd if=/dev/urandom of="$F45" bs=1048576 count=45 2>/dev/null

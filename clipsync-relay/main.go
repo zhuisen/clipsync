@@ -67,9 +67,10 @@ type account struct {
 	cursor     uint64
 	lastClip   []byte // a full server "event" frame, for snapshot
 	lastCursor uint64
-	conns      map[*conn]bool
-	stash      map[string]json.RawMessage // id -> encrypted StashEnvelope (content-confidential)
-	devices    map[string]*deviceInfo     // device_id -> presence
+	conns       map[*conn]bool
+	stash       map[string]json.RawMessage   // id -> encrypted StashEnvelope (whole-item, legacy)
+	stashChunks map[string][]json.RawMessage // id -> ordered encrypted chunk frames (protocol-v2)
+	devices     map[string]*deviceInfo       // device_id -> presence
 }
 
 type hub struct {
@@ -87,7 +88,7 @@ func (h *hub) account(name string) *account {
 	defer h.mu.Unlock()
 	a := h.accounts[name]
 	if a == nil {
-		a = &account{conns: map[*conn]bool{}, stash: map[string]json.RawMessage{}, devices: map[string]*deviceInfo{}}
+		a = &account{conns: map[*conn]bool{}, stash: map[string]json.RawMessage{}, stashChunks: map[string][]json.RawMessage{}, devices: map[string]*deviceInfo{}}
 		h.accounts[name] = a
 	}
 	return a
@@ -163,6 +164,12 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	for _, v := range acc.stash {
 		stashItems = append(stashItems, v)
 	}
+	chunkSets := make([][]json.RawMessage, 0, len(acc.stashChunks))
+	for _, ch := range acc.stashChunks {
+		cp := make([]json.RawMessage, len(ch))
+		copy(cp, ch)
+		chunkSets = append(chunkSets, cp)
+	}
 	di := acc.devices[hl.DeviceID]
 	if di == nil {
 		di = &deviceInfo{}
@@ -194,7 +201,24 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	if len(stashItems) > 0 {
 		c.send <- mustJSON(map[string]any{"type": "stash_snapshot", "items": stashItems})
 	}
-	log.Printf("connect account=%s device=%s base_cursor=%d stash=%d", hl.Account, hl.DeviceID, base, len(stashItems))
+	// replay stored chunked items (protocol-v2) — only COMPLETE sets, so a new
+	// joiner is not flooded with partial uploads it can never reassemble.
+	for _, chunks := range chunkSets {
+		if len(chunks) == 0 {
+			continue
+		}
+		var m struct {
+			Total int `json:"total"`
+		}
+		_ = json.Unmarshal(chunks[0], &m)
+		if m.Total <= 0 || len(chunks) < m.Total {
+			continue
+		}
+		for _, ch := range chunks {
+			c.send <- mustJSON(map[string]any{"type": "stash_chunk", "item": ch})
+		}
+	}
+	log.Printf("connect account=%s device=%s base_cursor=%d stash=%d chunks=%d", hl.Account, hl.DeviceID, base, len(stashItems), len(chunkSets))
 	broadcastDevices(acc)
 
 	defer func() {
@@ -229,6 +253,8 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 			h.handleEvent(acc, c, hl.Account, cm.Event)
 		case "stash_add":
 			h.handleStashAdd(acc, hl.Account, cm.Item)
+		case "stash_chunk":
+			h.handleStashChunk(acc, c, hl.Account, cm.Item)
 		case "stash_del":
 			h.handleStashDel(acc, hl.Account, cm.Id)
 		}
@@ -292,6 +318,49 @@ func (h *hub) handleStashAdd(acc *account, accName string, itemRaw json.RawMessa
 	}
 }
 
+// protocol-v2: store + forward one encrypted stash chunk. Forwarded to everyone
+// EXCEPT the sender (no_echo) so the uploader never receives its own large item
+// back; on the final chunk the sender gets a stash_ack to confirm the upload.
+func (h *hub) handleStashChunk(acc *account, sender *conn, accName string, itemRaw json.RawMessage) {
+	var meta struct {
+		Id    string `json:"id"`
+		Seq   uint32 `json:"seq"`
+		Total uint32 `json:"total"`
+		Ct    string `json:"ct"`
+	}
+	if err := json.Unmarshal(itemRaw, &meta); err != nil || meta.Id == "" || meta.Total == 0 || meta.Seq >= meta.Total {
+		return
+	}
+	frame := mustJSON(map[string]any{"type": "stash_chunk", "item": itemRaw})
+	acc.mu.Lock()
+	acc.stashChunks[meta.Id] = append(acc.stashChunks[meta.Id], itemRaw)
+	conns := make([]*conn, 0, len(acc.conns))
+	for cc := range acc.conns {
+		if cc != sender { // no_echo
+			conns = append(conns, cc)
+		}
+	}
+	acc.mu.Unlock()
+	log.Printf("stash_chunk account=%s id=%s seq=%d/%d ct_len=%d", accName, meta.Id, meta.Seq, meta.Total, len(meta.Ct))
+	// Unlike clips (small, lossy-OK), a dropped chunk makes the whole item
+	// un-reassemblable. Block (bounded by a timeout) instead of dropping on a full
+	// buffer — this also paces the uploader to the slowest consumer (backpressure).
+	// The timeout only fires if a consumer is genuinely stuck, so we never stall the
+	// uploader forever on a dead connection.
+	for _, cc := range conns {
+		select {
+		case cc.send <- frame:
+		case <-time.After(15 * time.Second):
+		}
+	}
+	if meta.Seq == meta.Total-1 {
+		select {
+		case sender.send <- mustJSON(map[string]any{"type": "stash_ack", "id": meta.Id}):
+		default:
+		}
+	}
+}
+
 func (h *hub) handleStashDel(acc *account, accName string, id string) {
 	if id == "" {
 		return
@@ -299,6 +368,7 @@ func (h *hub) handleStashDel(acc *account, accName string, id string) {
 	frame := mustJSON(map[string]any{"type": "stash_removed", "id": id})
 	acc.mu.Lock()
 	delete(acc.stash, id)
+	delete(acc.stashChunks, id)
 	conns := make([]*conn, 0, len(acc.conns))
 	for cc := range acc.conns {
 		conns = append(conns, cc)
