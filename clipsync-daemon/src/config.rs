@@ -26,6 +26,8 @@ pub struct FileConfig {
     // persisted window frame size (logical px), set when the user resizes the window
     pub win_w: Option<f64>,
     pub win_h: Option<f64>,
+    // About / update-check preference (the check itself uses the local `gh` login).
+    pub auto_update_check: Option<bool>,
 }
 
 /// Load the raw config as a JSON object (for shallow-merge updates).
@@ -89,6 +91,7 @@ pub fn write_template(path: &Path) -> std::io::Result<()> {
         panel_mode: Some(default_panel_mode().to_string()),
         win_w: None,
         win_h: None,
+        auto_update_check: Some(false),
     };
     std::fs::write(path, serde_json::to_string_pretty(&tmpl).unwrap())
 }

@@ -10,6 +10,7 @@ let pinned = false;
 let toolbarTab = null;   // which tab's toolbar is currently mounted
 let lastRev = "";        // revision gate — only re-render when content changed
 let selIndex = -1;       // keyboard-selected clip index (clip tab)
+let appVer = "";         // current app version (from the Rust app_version command)
 
 const esc = (s) => (s || "").replace(/[&<>"]/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[m]));
 function rel(ts) {
@@ -183,6 +184,9 @@ function applyConfigUI() {
       e2eeSub.textContent = "未配置密钥 — 同步未加密";
     }
   }
+  // about / update section
+  setToggle("t-autoupdate", cfg.auto_update_check);
+  { const vn = document.getElementById("verNum"); if (vn && appVer) vn.textContent = "v" + appVer; }
   applyTheme(cfg.theme || "dark");
   renderHotkey();
 }
@@ -339,6 +343,53 @@ async function renderPairCode() {
   };
 }
 
+// ---- about / update check (queries the private GitHub repo's latest release) ----
+const HOMEPAGE = "https://github.com/zhuisen/clipsync";
+(async () => {
+  try { appVer = await invoke("app_version"); const e = document.getElementById("verNum"); if (e) e.textContent = "v" + appVer; } catch (e) {}
+})();
+
+function renderUpdateResult(info, errMsg) {
+  const row = document.getElementById("updateRow");
+  const msg = document.getElementById("updateMsg");
+  const link = document.getElementById("updateLink");
+  if (!row || !msg || !link) return;
+  if (errMsg) { row.style.display = "flex"; msg.textContent = errMsg; msg.style.color = "#ffcf99"; link.style.display = "none"; return; }
+  if (!info) { row.style.display = "none"; return; }
+  row.style.display = "flex";
+  if (info.newer) {
+    msg.textContent = "发现新版本 v" + info.latest + "（当前 v" + info.current + "）"; msg.style.color = "#9cd67e";
+    link.style.display = "inline"; link.dataset.url = info.url; link.textContent = "下载 →";
+  } else {
+    msg.textContent = "已是最新 v" + info.current; msg.style.color = ""; link.style.display = "none";
+  }
+}
+async function doCheckUpdate(silent) {
+  const btn = document.getElementById("checkUpdate");
+  if (btn && !silent) btn.textContent = "检查中…";
+  try {
+    const info = await invoke("check_update");
+    if (!silent) renderUpdateResult(info);
+    else if (info && info.newer) { toast("发现新版本 v" + info.latest); renderUpdateResult(info); }
+    return info;
+  } catch (e) {
+    if (!silent) renderUpdateResult(null, String(e));
+    return null;
+  } finally {
+    if (btn && !silent) btn.textContent = "检查更新";
+  }
+}
+{
+  const cb = document.getElementById("checkUpdate"); if (cb) cb.onclick = () => doCheckUpdate(false);
+  const hl = document.getElementById("homeLink"); if (hl) hl.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: HOMEPAGE }).catch(() => {}); };
+  const ul = document.getElementById("updateLink"); if (ul) ul.onclick = (e) => { e.preventDefault(); if (ul.dataset.url) invoke("open_url", { url: ul.dataset.url }).catch(() => {}); };
+}
+bindToggle("t-autoupdate", "auto_update_check");
+// auto-check: once a few seconds after boot, then every 12h — silent, toast on newer
+function maybeAutoCheck() { if (cfg && cfg.auto_update_check) doCheckUpdate(true); }
+setTimeout(maybeAutoCheck, 8000);
+setInterval(maybeAutoCheck, 12 * 3600 * 1000);
+
 // pin / always-on-top
 document.getElementById("pin").onclick = async () => {
   pinned = !pinned;
@@ -455,6 +506,7 @@ async function tick() {
 (async () => {
   try {
     const c = await invoke("get_config");
+    if (c) cfg = c; // populate global cfg at boot so auto-update-check works before the config panel is ever opened
     applyTheme(c.theme || "dark");
     document.body.classList.toggle("popover", (c.panel_mode || "window") === "popover");
   } catch (e) { applyTheme("dark"); }

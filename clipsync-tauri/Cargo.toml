@@ -18,6 +18,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
 clipsync-daemon = { path = "../clipsync-daemon" }
 rfd = "0.15"
 base64 = "0.22"
+# About page: `open` launches the project homepage / release page in the browser.
+# The update check shells out to the user's local `gh` CLI (their existing GitHub
+# login) — no token, no HTTP client dependency.
+open = "5"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

@@ -50,6 +50,7 @@
             <div class="cfg-tab" data-sec="storage">存储</div>
             <div class="cfg-tab" data-sec="appearance">外观</div>
             <div class="cfg-tab" data-sec="pair">配对</div>
+            <div class="cfg-tab" data-sec="about">关于</div>
           </div>
         </div>
 
@@ -138,6 +139,35 @@
                   <input id="pairDevice" class="pair-input" placeholder="本机名称（留空用主机名）" />
                   <div class="mini" id="pairImport" style="margin-top:8px;">导入并重启</div>
                 </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="cfg-sec" data-sec="about">
+            <div class="about-head">
+              <div class="about-name">Clipsync</div>
+              <div class="about-tag">跨设备端到端加密剪贴板同步</div>
+            </div>
+            <div class="group">
+              <div class="row">
+                <div class="row-main"><div class="row-label">版本</div></div>
+                <div class="ver-wrap"><span class="ver-num" id="verNum">…</span><div class="mini" id="checkUpdate">检查更新</div></div>
+              </div>
+              <div class="row" id="updateRow" style="display:none;">
+                <div class="row-main"><div class="row-sub" id="updateMsg"></div></div>
+                <a class="about-link" id="updateLink" href="#" style="display:none;">下载</a>
+              </div>
+              <div class="row">
+                <div class="row-main"><div class="row-label">自动检查更新</div><div class="row-sub">每 12 小时用本机 GitHub 登录静默查一次，发现新版本才通知你。</div></div>
+                <button class="toggle" id="t-autoupdate"><span class="knob"></span></button>
+              </div>
+              <div class="row">
+                <div class="row-main"><div class="row-label">项目主页</div></div>
+                <a class="about-link" id="homeLink" href="#">github.com/zhuisen/clipsync</a>
+              </div>
+              <div class="row">
+                <div class="row-main"><div class="row-label">版权</div></div>
+                <div class="row-sub" style="margin-top:0;">© 2026 Clipsync</div>
               </div>
             </div>
           </div>
