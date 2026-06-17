@@ -8,7 +8,7 @@ use crate::platform::Clipboard;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
@@ -56,6 +56,16 @@ pub struct StashEntry {
     pub origin: String,
     pub ts_ms: u64,
     pub status: StashStatus,
+}
+
+/// Reassembly buffer for an inbound chunked stash item (protocol-v2). Holds the
+/// per-chunk plaintext until every chunk has arrived, then concatenated -> StashEntry.
+struct ChunkAccum {
+    total: u32,
+    name: String,
+    mime: String,
+    parts: Vec<Option<Vec<u8>>>,
+    have: u32,
 }
 
 pub type Stash = Arc<Mutex<Vec<StashEntry>>>;
@@ -114,6 +124,10 @@ fn set_conn(flags: &Option<Flags>, v: u32) {
 /// Max size of a single stash (收纳箱) item. Single source of truth — the Tauri
 /// UI references this same constant so the pre-send check can't drift.
 pub const MAX_STASH_BYTES: usize = 50 * 1024 * 1024;
+/// Plaintext bytes per stash chunk (protocol-v2). Small frames let clip/ping
+/// interleave between chunks in the writer task — no head-of-line stall, no PONG
+/// starvation, and no big single-frame CPU spike.
+pub const STASH_CHUNK_BYTES: usize = 1024 * 1024;
 /// WebSocket message/frame cap. tungstenite defaults (64 MiB message, 16 MiB
 /// frame) reject a large stash item: a MAX_STASH_BYTES file inflates to ~1.8x on
 /// the wire (StashPlain.data base64 -> encrypt -> ct base64 again). 128 MiB
@@ -307,6 +321,8 @@ struct State {
     /// Used to protect the clipboard from being overwritten by remote events
     /// while the user is actively copying on this device.
     last_local_copy_at: u64,
+    /// Inbound chunked-stash reassembly buffers, keyed by stash id.
+    incoming_chunks: HashMap<String, ChunkAccum>,
 }
 
 impl State {
@@ -370,6 +386,7 @@ pub async fn run(
         last_cursor: 0,
         last_change: clipboard.change_count(),
         last_local_copy_at: 0,
+        incoming_chunks: HashMap::new(),
     };
 
     let mut cmd_rx = cmd_rx;
@@ -471,21 +488,33 @@ pub async fn run(
                             } else {
                                 let id = crypto::random_bytes::<16>();
                                 let id_hex = to_hex(&id);
-                                let frame = build_stash_add(&st, &id, &name, &mime, &bytes);
-                                // Optimistic local insert so the item shows immediately
-                                // (status=Uploading); the relay echo flips it to Synced,
-                                // a send error flips it to Failed — the UI reflects both.
-                                put_stash(&stash, StashEntry { id: id_hex.clone(), name, mime, bytes, origin: st.device_hex.clone(), ts_ms: now_ms(), status: StashStatus::Uploading });
-                                match frame {
-                                    Some(f) => {
-                                        if out_tx.send(Message::Text(f)).await.is_err() {
-                                            warn!("stash send failed (writer gone); reconnecting");
-                                            set_stash_status(&stash, &id_hex, StashStatus::Failed);
-                                            break;
+                                // Optimistic local insert (Uploading) so the item shows
+                                // instantly; the relay's stash_ack on the final chunk flips
+                                // it to Synced, a send error flips it to Failed.
+                                put_stash(&stash, StashEntry { id: id_hex.clone(), name: name.clone(), mime: mime.clone(), bytes: bytes.clone(), origin: st.device_hex.clone(), ts_ms: now_ms(), status: StashStatus::Uploading });
+                                // Chunk + send in a DETACHED task so the select loop keeps
+                                // polling read.next(): the writer task drains 1 MiB chunks
+                                // concurrently and clip/ping interleave between them (no HOL,
+                                // no PONG starvation, no big single-frame CPU spike).
+                                let producer = out_tx.clone();
+                                let (k_clip, dev_id, dev_hex) = (st.keys.k_clip, st.device_id, st.device_hex.clone());
+                                let stash_h = stash.clone();
+                                tokio::spawn(async move {
+                                    let total = ((bytes.len() + STASH_CHUNK_BYTES - 1) / STASH_CHUNK_BYTES).max(1) as u32;
+                                    for seq in 0..total {
+                                        let lo = seq as usize * STASH_CHUNK_BYTES;
+                                        let hi = ((seq as usize + 1) * STASH_CHUNK_BYTES).min(bytes.len());
+                                        match build_stash_chunk(&dev_id, &dev_hex, &k_clip, &id, seq, total, &name, &mime, &bytes[lo..hi]) {
+                                            Some(f) => {
+                                                if producer.send(Message::Text(f)).await.is_err() {
+                                                    set_stash_status(&stash_h, &id_hex, StashStatus::Failed);
+                                                    return;
+                                                }
+                                            }
+                                            None => { set_stash_status(&stash_h, &id_hex, StashStatus::Failed); return; }
                                         }
                                     }
-                                    None => set_stash_status(&stash, &id_hex, StashStatus::Failed),
-                                }
+                                });
                             }
                         }
                         Some(EngineCmd::DelStash { id }) => {
@@ -691,30 +720,112 @@ fn handle_server(
             }
         }
         ServerMsg::StashRemoved { id } => remove_stash(stash, &id),
+        ServerMsg::StashChunk { item } => accept_chunk(st, stash, &item),
+        ServerMsg::StashAck { id } => set_stash_status(stash, &id, StashStatus::Synced),
     }
     Ok(())
 }
 
-fn build_stash_add(st: &State, id: &[u8; 16], name: &str, mime: &str, bytes: &[u8]) -> Option<String> {
-    let aad = stash_aad(1, &st.device_id, id);
-    let plain = StashPlain {
+/// Build one encrypted stash chunk frame (protocol-v2). Standalone (no &State) so
+/// it can run inside the detached chunker task. name/mime ride on every chunk.
+fn build_stash_chunk(
+    device_id: &[u8; 16],
+    device_hex: &str,
+    k_clip: &[u8; 32],
+    id: &[u8; 16],
+    seq: u32,
+    total: u32,
+    name: &str,
+    mime: &str,
+    slice: &[u8],
+) -> Option<String> {
+    let aad = stash_chunk_aad(1, device_id, id, seq, total);
+    let plain = ChunkPlain {
         name: name.to_string(),
         mime: mime.to_string(),
-        data: STANDARD.encode(bytes),
+        data: STANDARD.encode(slice),
     };
     let pt = serde_json::to_vec(&plain).ok()?;
     let nonce = crypto::random_bytes::<24>();
-    let ct = crypto::encrypt(&st.keys.k_clip, &nonce, &aad, &pt).ok()?;
-    let env = StashEnvelope {
+    let ct = crypto::encrypt(k_clip, &nonce, &aad, &pt).ok()?;
+    let env = ChunkEnvelope {
         v: 1,
         id: to_hex(id),
-        origin: st.device_hex.clone(),
+        origin: device_hex.to_string(),
+        seq,
+        total,
         ts: now_ms(),
         nonce: STANDARD.encode(nonce),
         ct: STANDARD.encode(ct),
     };
-    info!("stash add: {} ({} bytes)", name, bytes.len());
-    serde_json::to_string(&ClientMsg::StashAdd { item: env }).ok()
+    serde_json::to_string(&ClientMsg::StashChunk { item: env }).ok()
+}
+
+/// Decrypt one inbound chunk -> (seq, total, name, mime, slice bytes).
+fn decrypt_chunk(st: &State, env: &ChunkEnvelope) -> Option<(u32, u32, String, String, Vec<u8>)> {
+    if env.total == 0 || env.seq >= env.total {
+        return None;
+    }
+    let origin = from_hex16(&env.origin).ok()?;
+    let id = from_hex16(&env.id).ok()?;
+    let aad = stash_chunk_aad(env.v, &origin, &id, env.seq, env.total);
+    let nonce_v = STANDARD.decode(&env.nonce).ok()?;
+    let nonce: [u8; 24] = nonce_v.try_into().ok()?;
+    if env.ct.len() > (STASH_CHUNK_BYTES + 4096) * 2 {
+        return None; // base64 of an oversized chunk — reject before decode (DoS guard)
+    }
+    let ct = STANDARD.decode(&env.ct).ok()?;
+    let pt = crypto::decrypt(&st.keys.k_clip, &nonce, &aad, &ct).ok()?;
+    let plain: ChunkPlain = serde_json::from_slice(&pt).ok()?;
+    let bytes = STANDARD.decode(&plain.data).ok()?;
+    Some((env.seq, env.total, safe_name(&plain.name), safe_mime(&plain.mime), bytes))
+}
+
+/// Buffer an inbound chunk; on the final chunk, reassemble -> StashEntry(Synced).
+fn accept_chunk(st: &mut State, stash: &Option<Stash>, env: &ChunkEnvelope) {
+    let Some((seq, total, name, mime, bytes)) = decrypt_chunk(st, env) else {
+        warn!("stash chunk decrypt/reject id={} seq={} total={} ct_len={}", env.id, env.seq, env.total, env.ct.len());
+        return;
+    };
+    debug!("recv stash chunk id={} seq={}/{} bytes={}", env.id, seq, total, bytes.len());
+    // cap chunk count so a malicious `total` can't pre-allocate a giant Vec
+    if total as usize > (MAX_STASH_BYTES / STASH_CHUNK_BYTES) + 64 {
+        return;
+    }
+    let complete = {
+        let acc = st.incoming_chunks.entry(env.id.clone()).or_insert_with(|| ChunkAccum {
+            total,
+            name,
+            mime,
+            parts: (0..total).map(|_| None).collect(),
+            have: 0,
+        });
+        if acc.total != total || (seq as usize) >= acc.parts.len() {
+            return; // inconsistent total / out-of-range seq for this id
+        }
+        if acc.parts[seq as usize].is_none() {
+            acc.parts[seq as usize] = Some(bytes);
+            acc.have += 1;
+        }
+        acc.have == acc.total
+    };
+    if complete {
+        if let Some(acc) = st.incoming_chunks.remove(&env.id) {
+            let mut data = Vec::new();
+            for p in acc.parts {
+                match p {
+                    Some(b) => data.extend_from_slice(&b),
+                    None => return,
+                }
+            }
+            if data.len() <= MAX_STASH_BYTES {
+                info!("stash reassembled id={} chunks={} bytes={}", env.id, total, data.len());
+                put_stash(stash, StashEntry { id: env.id.clone(), name: acc.name, mime: acc.mime, bytes: data, origin: env.origin.clone(), ts_ms: env.ts, status: StashStatus::Synced });
+            } else {
+                warn!("stash reassembled too large id={} bytes={}", env.id, data.len());
+            }
+        }
+    }
 }
 
 /// Restrict a remote-supplied MIME to a safe charset (defends downstream

@@ -266,6 +266,45 @@ pub struct StashPlain {
     pub data: String, // base64 file bytes
 }
 
+pub const MSG_TYPE_STASH_CHUNK: u8 = 0x03;
+
+/// AAD for one stash chunk: ver(1) type(1) origin(16) id(16) seq(4 BE) total(4 BE)
+/// = 42 bytes. Binding seq+total stops a chunk being replayed at another position
+/// or spliced across items.
+pub fn stash_chunk_aad(v: u8, origin: &[u8; 16], id: &[u8; 16], seq: u32, total: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(42);
+    b.push(v);
+    b.push(MSG_TYPE_STASH_CHUNK);
+    b.extend_from_slice(origin);
+    b.extend_from_slice(id);
+    b.extend_from_slice(&seq.to_be_bytes());
+    b.extend_from_slice(&total.to_be_bytes());
+    b
+}
+
+/// One encrypted chunk of a large stash item (per-chunk AEAD). The relay forwards
+/// these to other devices and stores them for snapshot; it never decrypts.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ChunkEnvelope {
+    pub v: u8,
+    pub id: String,     // hex16, shared by all chunks of the item
+    pub origin: String, // hex16
+    pub seq: u32,
+    pub total: u32,
+    pub ts: u64,
+    pub nonce: String, // b64 (24B)
+    pub ct: String,    // b64 AEAD(K_clip, stash_chunk_aad, ChunkPlain json)
+}
+
+/// Decrypted chunk payload. name/mime ride on every chunk (small) so reassembly
+/// needs no particular chunk to arrive first.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ChunkPlain {
+    pub name: String,
+    pub mime: String,
+    pub data: String, // base64 of this chunk's file-byte slice
+}
+
 // ---------- clip-event (wire) ----------
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -299,6 +338,8 @@ pub enum ClientMsg {
     Event { event: ClipEvent },
     #[serde(rename = "stash_add")]
     StashAdd { item: StashEnvelope },
+    #[serde(rename = "stash_chunk")]
+    StashChunk { item: ChunkEnvelope },
     #[serde(rename = "stash_del")]
     StashDel { id: String },
     #[serde(rename = "ping")]
@@ -326,6 +367,10 @@ pub enum ServerMsg {
     StashRemoved { id: String },
     #[serde(rename = "stash_snapshot")]
     StashSnapshot { items: Vec<StashEnvelope> },
+    #[serde(rename = "stash_chunk")]
+    StashChunk { item: ChunkEnvelope },
+    #[serde(rename = "stash_ack")]
+    StashAck { id: String },
     #[serde(rename = "devices")]
     Devices { devices: Vec<DeviceInfo> },
 }
