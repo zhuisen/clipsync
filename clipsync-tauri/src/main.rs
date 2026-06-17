@@ -757,8 +757,13 @@ fn main() {
             }
             #[cfg(target_os = "windows")]
             {
-                use window_vibrancy::apply_acrylic;
-                let _ = apply_acrylic(&win, Some((18, 20, 27, 200)));
+                // No acrylic on Windows. window-vibrancy's acrylic has a documented
+                // resize-lag bug — the blur recomputes every frame while the window
+                // edge is dragged — and, on a transparent window, leaves a dark edge.
+                // Instead the frontend paints an OPAQUE background on Windows
+                // (html.win in style.css), so the (still transparent) window renders
+                // fully solid: no black border, and resize is smooth.
+                let _ = &win;
             }
 
             // Run as a menu-bar/tray background agent on macOS: no Dock icon, don't

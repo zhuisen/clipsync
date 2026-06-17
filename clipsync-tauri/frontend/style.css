@@ -322,3 +322,14 @@ body.popover .titlebar::after {
   width: 38px; height: 4px; border-radius: 3px; background: rgba(255,255,255,0.25);
 }
 .header[data-tauri-drag-region] { cursor: default; }
+
+/* Windows: the window is created transparent (macOS needs it for vibrancy), but
+   Windows has no blur that resizes smoothly — acrylic lags on resize and leaves a
+   black edge on a transparent window. So on Windows we paint an OPAQUE background:
+   the transparent window then renders fully solid (no black border), and with the
+   blur gone resize is smooth. macOS is unaffected — it never gets the .win class,
+   so body stays `background: transparent` and the native vibrancy shows through. */
+html.win, html.win body { background: #14161c; }
+html.win #app { background: #1b1e27; }
+html.win[data-theme="light"], html.win[data-theme="light"] body { background: #e7e9ef; }
+html.win[data-theme="light"] #app { background: #f3f4f8; }
