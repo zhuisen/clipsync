@@ -59,7 +59,41 @@ type eventMeta struct {
 type conn struct {
 	ws       *websocket.Conn
 	send     chan []byte
+	done     chan struct{} // closed when the conn is torn down; senders select on it
 	deviceID string
+}
+
+// deliver enqueues a frame unless the conn is gone. We NEVER close c.send (a concurrent
+// sender racing close(c.send) would "send on closed channel" -> panic -> whole relay
+// process dies). Instead the reader closes c.done and every sender selects on it.
+func deliver(c *conn, frame []byte) {
+	select {
+	case c.send <- frame:
+	case <-c.done:
+	}
+}
+
+// deliverLossy drops the frame if the buffer is full (fine for idempotent clip/device
+// frames) or the conn is gone. Non-blocking.
+func deliverLossy(c *conn, frame []byte) {
+	select {
+	case c.send <- frame:
+	case <-c.done:
+	default:
+	}
+}
+
+// deliverCritical blocks (bounded) for buffer space — used for stash chunks and the
+// stash_ack, where a dropped frame is unrecoverable. Returns whether it was delivered.
+func deliverCritical(c *conn, frame []byte) bool {
+	select {
+	case c.send <- frame:
+		return true
+	case <-c.done:
+		return false
+	case <-time.After(15 * time.Second):
+		return false
+	}
 }
 
 type account struct {
@@ -123,10 +157,7 @@ func broadcastDevices(acc *account) {
 	}
 	acc.mu.Unlock()
 	for _, cc := range conns {
-		select {
-		case cc.send <- frame:
-		default:
-		}
+		deliverLossy(cc, frame)
 	}
 }
 
@@ -136,6 +167,10 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.Close()
+	// DoS guard: the largest legit inbound frame is an image clip event (~11MB for an
+	// 8MB image base64+AEAD); chunks are ~0.7MB. 16MB caps that comfortably while
+	// rejecting a hostile client trying to OOM the relay with one giant frame.
+	ws.SetReadLimit(16 << 20)
 
 	// first frame must be hello
 	_, raw, err := ws.ReadMessage()
@@ -153,7 +188,7 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	acc := h.account(hl.Account)
-	c := &conn{ws: ws, send: make(chan []byte, 64), deviceID: hl.DeviceID}
+	c := &conn{ws: ws, send: make(chan []byte, 64), done: make(chan struct{}), deviceID: hl.DeviceID}
 
 	acc.mu.Lock()
 	acc.conns[c] = true
@@ -183,23 +218,28 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	di.LastSeen = nowMs()
 	acc.mu.Unlock()
 
-	// writer goroutine (single writer per conn)
+	// writer goroutine (single writer per conn). Exits on c.done (c.send is never closed).
 	go func() {
-		for msg := range c.send {
-			if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+		for {
+			select {
+			case msg := <-c.send:
+				if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+					return
+				}
+			case <-c.done:
 				return
 			}
 		}
 	}()
 
 	// sync barrier: begin -> (snapshot) -> complete
-	c.send <- mustJSON(map[string]any{"type": "sync_begin", "base_cursor": base})
+	deliver(c, mustJSON(map[string]any{"type": "sync_begin", "base_cursor": base}))
 	if lastClip != nil && lastCursor > hl.LastCursor {
-		c.send <- lastClip
+		deliver(c, lastClip)
 	}
-	c.send <- mustJSON(map[string]any{"type": "sync_complete", "cursor": base})
+	deliver(c, mustJSON(map[string]any{"type": "sync_complete", "cursor": base}))
 	if len(stashItems) > 0 {
-		c.send <- mustJSON(map[string]any{"type": "stash_snapshot", "items": stashItems})
+		deliver(c, mustJSON(map[string]any{"type": "stash_snapshot", "items": stashItems}))
 	}
 	// replay stored chunked items (protocol-v2) — only COMPLETE sets, so a new
 	// joiner is not flooded with partial uploads it can never reassemble.
@@ -215,7 +255,7 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		for _, ch := range chunks {
-			c.send <- mustJSON(map[string]any{"type": "stash_chunk", "item": ch})
+			deliver(c, mustJSON(map[string]any{"type": "stash_chunk", "item": ch}))
 		}
 	}
 	log.Printf("connect account=%s device=%s base_cursor=%d stash=%d chunks=%d", hl.Account, hl.DeviceID, base, len(stashItems), len(chunkSets))
@@ -232,7 +272,7 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		acc.mu.Unlock()
-		close(c.send)
+		close(c.done) // never close(c.send): a concurrent sender would panic
 		broadcastDevices(acc)
 		log.Printf("disconnect account=%s device=%s", hl.Account, hl.DeviceID)
 	}()
@@ -248,7 +288,7 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		switch cm.Type {
 		case "ping":
-			c.send <- mustJSON(map[string]any{"type": "pong", "t": cm.T})
+			deliverLossy(c, mustJSON(map[string]any{"type": "pong", "t": cm.T}))
 		case "event":
 			h.handleEvent(acc, c, hl.Account, cm.Event)
 		case "stash_add":
@@ -281,16 +321,9 @@ func (h *hub) handleEvent(acc *account, sender *conn, accName string, evRaw json
 	log.Printf("event account=%s from=%s cursor=%d event_id=%s ct_len=%d", accName, meta.Origin, cursor, meta.EventID, len(meta.Ct))
 
 	for _, cc := range conns {
-		select {
-		case cc.send <- frame:
-		default: // slow consumer; drop (P0)
-		}
+		deliverLossy(cc, frame) // clip fanout: idempotent + cursor-recoverable, lossy-OK
 	}
-	// ack sender
-	select {
-	case sender.send <- mustJSON(map[string]any{"type": "ack", "event_id": meta.EventID, "cursor": cursor}):
-	default:
-	}
+	deliverLossy(sender, mustJSON(map[string]any{"type": "ack", "event_id": meta.EventID, "cursor": cursor}))
 }
 
 func (h *hub) handleStashAdd(acc *account, accName string, itemRaw json.RawMessage) {
@@ -311,10 +344,7 @@ func (h *hub) handleStashAdd(acc *account, accName string, itemRaw json.RawMessa
 	acc.mu.Unlock()
 	log.Printf("stash_add account=%s id=%s ct_len=%d", accName, meta.Id, len(meta.Ct))
 	for _, cc := range conns {
-		select {
-		case cc.send <- frame:
-		default:
-		}
+		deliverLossy(cc, frame)
 	}
 }
 
@@ -348,20 +378,16 @@ func (h *hub) handleStashChunk(acc *account, sender *conn, accName string, itemR
 	// The timeout only fires if a consumer is genuinely stuck, so we never stall the
 	// uploader forever on a dead connection.
 	for _, cc := range conns {
-		select {
-		case cc.send <- frame:
-		case <-time.After(15 * time.Second):
-		}
+		deliverCritical(cc, frame) // a dropped chunk makes the item un-reassemblable
 	}
 	if meta.Seq == meta.Total-1 {
 		// The stash_ack is the ONLY upload confirmation (no_echo) and is NOT recoverable:
 		// a dropped ack strands the sender at "uploading" forever even though every chunk
 		// arrived. So block (bounded) for buffer space instead of dropping like clips do.
-		select {
-		case sender.send <- mustJSON(map[string]any{"type": "stash_ack", "id": meta.Id}):
+		if deliverCritical(sender, mustJSON(map[string]any{"type": "stash_ack", "id": meta.Id})) {
 			log.Printf("stash_ack account=%s id=%s total=%d (upload complete)", accName, meta.Id, meta.Total)
-		case <-time.After(15 * time.Second):
-			log.Printf("stash_ack DROPPED (send timeout) account=%s id=%s", accName, meta.Id)
+		} else {
+			log.Printf("stash_ack DROPPED (send timeout/gone) account=%s id=%s", accName, meta.Id)
 		}
 	}
 }
@@ -381,10 +407,7 @@ func (h *hub) handleStashDel(acc *account, accName string, id string) {
 	acc.mu.Unlock()
 	log.Printf("stash_del account=%s id=%s", accName, id)
 	for _, cc := range conns {
-		select {
-		case cc.send <- frame:
-		default:
-		}
+		deliverLossy(cc, frame)
 	}
 }
 

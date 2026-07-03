@@ -961,6 +961,13 @@ fn apply_event(
             }
         }
     } else if let Some(text) = bundle.text_plain() {
+        // Validate inbound text at the boundary (a peer with the same group_key could be a
+        // buggy/old build): an embedded NUL panics macOS's CString write path, and an
+        // oversized clip is a memory hazard. Outbound already canonicalizes; be symmetric.
+        if text.contains('\u{0}') || text.len() > MAX_TEXT_BYTES {
+            debug!(from = %ev.origin, "skip malformed/oversized inbound text");
+            return Ok(());
+        }
         let rtf = bundle.rtf();
         push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: Some(text.to_string()), image: None, pinned: false, rtf: rtf.map(|s| s.to_string()) }, current_cap(flags), current_autoclean(flags));
         if history_only {

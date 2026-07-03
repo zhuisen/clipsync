@@ -423,7 +423,7 @@ body.settings-window #app {
   height:100vh; width:100vw; display:flex; flex-direction:column;
   background:#1f1e24; border-radius:12px; overflow:hidden; border:1px solid rgba(255,255,255,0.08);
 }
-body.settings-window[data-theme="light"] #app { background:#f2f2f5; border-color: rgba(0,0,0,0.1); }
+html[data-theme="light"] body.settings-window #app { background:#f2f2f5; border-color: rgba(0,0,0,0.1); }
 body.settings-window .titlebar { display:none; }
 /* Windows: the settings window is native-decorated + opaque (transparent renders blank
    there). Keep an opaque html so the webview never shows white, drop the custom title bar

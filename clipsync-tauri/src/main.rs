@@ -659,8 +659,12 @@ fn set_panel_mode(app: tauri::AppHandle, mode: String) {
 /// macOS preferences panel, instead of an in-place overlay over the clipboard list.
 /// It loads the same index.html; app.js renders config-only when its window label is
 /// "settings".
+// MUST be async: building a WebviewWindow inside a sync command deadlocks the main
+// thread on Windows (WebView2's controller init needs the message pump, which the
+// blocked command has stalled) -> blank window + frozen app. (Windows uses the in-place
+// overlay anyway; this keeps open_settings correct + safe on every platform.)
 #[tauri::command]
-fn open_settings(app: tauri::AppHandle) {
+async fn open_settings(app: tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("settings") {
         let _ = w.show();
         let _ = w.set_focus();
