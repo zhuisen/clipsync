@@ -321,6 +321,11 @@ struct State {
     /// Used to protect the clipboard from being overwritten by remote events
     /// while the user is actively copying on this device.
     last_local_copy_at: u64,
+    /// True while catching up inside a relay sync barrier (SyncBegin..SyncComplete).
+    /// Snapshot clips replayed during catch-up go to history ONLY, never the live
+    /// clipboard — otherwise every reconnect re-writes the last synced clip and steals
+    /// whatever the user just copied. Reset at each session start for safety.
+    syncing: bool,
     /// Inbound chunked-stash reassembly buffers, keyed by stash id.
     incoming_chunks: HashMap<String, ChunkAccum>,
 }
@@ -386,6 +391,7 @@ pub async fn run(
         last_cursor: 0,
         last_change: clipboard.change_count(),
         last_local_copy_at: 0,
+        syncing: false,
         incoming_chunks: HashMap::new(),
     };
 
@@ -433,6 +439,7 @@ pub async fn run(
         }
         info!(device = %config.device_label, "connected + hello sent");
         set_conn(&flags, 2);
+        st.syncing = false; // clear any stuck catch-up flag from a session that dropped mid-barrier
 
         // Dedicated writer task owns the SplitSink; clip/ping/stash enqueue frames on a
         // BOUNDED channel (never unbounded -> no OOM under a burst of large uploads). A
@@ -665,6 +672,11 @@ fn poll_clipboard(
         let item = HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: Some(lf.clone()), image: None, pinned: false, rtf: snap.rtf };
         (bundle, h, item)
     } else {
+        // A user clipboard change we can't read/broadcast (e.g. a Windows screenshot image —
+        // image reading isn't implemented there). clipsync never WRITES unreadable content,
+        // so this is always user-originated: protect it from remote overwrite via the grace
+        // window, otherwise the next remote clip silently replaces the user's screenshot.
+        st.last_local_copy_at = now_ms();
         return None;
     };
 
@@ -698,8 +710,11 @@ fn handle_server(
                 }
             }
         }
-        ServerMsg::SyncBegin { .. } => {}
-        ServerMsg::SyncComplete { cursor } => st.last_cursor = st.last_cursor.max(cursor),
+        ServerMsg::SyncBegin { .. } => st.syncing = true,
+        ServerMsg::SyncComplete { cursor } => {
+            st.syncing = false;
+            st.last_cursor = st.last_cursor.max(cursor);
+        }
         ServerMsg::Ack { cursor, .. } => st.last_cursor = st.last_cursor.max(cursor),
         ServerMsg::Pong { .. } => {}
         ServerMsg::Error { message } => warn!("relay error: {message}"),
@@ -928,12 +943,16 @@ fn apply_event(
     const LOCAL_COPY_PROTECT_MS: u64 = 3_000;
     let in_grace = st.last_local_copy_at > 0
         && now_ms().saturating_sub(st.last_local_copy_at) < LOCAL_COPY_PROTECT_MS;
+    // history-only (don't touch the live clipboard) when EITHER the user just copied
+    // (grace) OR we're replaying a reconnect snapshot (syncing) — a catch-up clip must
+    // never steal the clipboard the user is currently using.
+    let history_only = in_grace || st.syncing;
 
     if bundle.is_image() {
         if let Some(png) = bundle.image_png_bytes() {
             push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: None, image: Some(png.clone()), pinned: false, rtf: None }, current_cap(flags), current_autoclean(flags));
-            if in_grace {
-                debug!(from = %ev.origin, "remote image in history only (local copy grace window)");
+            if history_only {
+                debug!(from = %ev.origin, "remote image -> history only (grace/sync-barrier)");
             } else {
                 let token = crypto::random_bytes::<16>();
                 st.record_write(token, bundle_hash_bytes(&png));
@@ -944,8 +963,8 @@ fn apply_event(
     } else if let Some(text) = bundle.text_plain() {
         let rtf = bundle.rtf();
         push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: Some(text.to_string()), image: None, pinned: false, rtf: rtf.map(|s| s.to_string()) }, current_cap(flags), current_autoclean(flags));
-        if in_grace {
-            debug!(from = %ev.origin, bytes = text.len(), "remote text in history only (local copy grace window)");
+        if history_only {
+            debug!(from = %ev.origin, bytes = text.len(), "remote text -> history only (grace/sync-barrier)");
         } else {
             let token = crypto::random_bytes::<16>();
             st.record_write(token, bundle_hash(text));
@@ -986,5 +1005,58 @@ mod tests {
         // updating a missing id is a no-op (doesn't panic / insert)
         set_stash_status(&s, "missing", StashStatus::Synced);
         assert_eq!(s.as_ref().unwrap().lock().unwrap().len(), 1);
+    }
+
+    fn test_state(gk: [u8; 32], id: [u8; 16]) -> State {
+        State {
+            device_id: id,
+            device_hex: to_hex(&id),
+            keys: crypto::derive_subkeys(&gk),
+            epoch: 1,
+            hlc: HlcState::new(1),
+            seq: 0,
+            recent_writes: VecDeque::new(),
+            seen: VecDeque::new(),
+            seen_set: HashSet::new(),
+            last_applied: None,
+            last_cursor: 0,
+            last_change: 0,
+            last_local_copy_at: 0,
+            syncing: false,
+            incoming_chunks: HashMap::new(),
+        }
+    }
+
+    fn clip_event(sender: &mut State, text: &str) -> ClipEvent {
+        let json = make_event(sender, &Bundle::text(text, 1)).unwrap();
+        match serde_json::from_str::<ClientMsg>(&json).unwrap() {
+            ClientMsg::Event { event } => event,
+            _ => panic!("expected ClientMsg::Event"),
+        }
+    }
+
+    // Regression: a reconnect snapshot (replayed inside the SyncBegin..SyncComplete
+    // barrier) must NOT overwrite the live clipboard — it only records history. This is
+    // the "clipboard hijack" bug: flaky links reconnect often, and every reconnect used
+    // to re-write the last synced clip, stealing whatever the user just copied.
+    #[test]
+    fn sync_barrier_snapshot_goes_to_history_not_clipboard() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [7u8; 32];
+        let mut sender = test_state(gk, [1u8; 16]);
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut recv = test_state(gk, [2u8; 16]);
+
+        // catch-up snapshot inside the sync barrier -> history only, clipboard untouched
+        recv.syncing = true;
+        apply_event(&mut recv, &clip, &history, &None, clip_event(&mut sender, "old synced clip")).unwrap();
+        assert_eq!(clip.current(), None, "sync-barrier snapshot must not touch the live clipboard");
+        assert_eq!(history.as_ref().unwrap().lock().unwrap().len(), 1, "but it is recorded in history");
+
+        // after SyncComplete, a live clip DOES apply to the clipboard
+        recv.syncing = false;
+        apply_event(&mut recv, &clip, &history, &None, clip_event(&mut sender, "live clip")).unwrap();
+        assert_eq!(clip.current().as_deref(), Some("live clip"), "a live (post-barrier) clip writes the clipboard");
     }
 }
