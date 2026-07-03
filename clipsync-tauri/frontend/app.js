@@ -5,6 +5,9 @@ const invoke = (c, a) => T.core.invoke(c, a);
 // settings window ("settings"). The settings window renders config-only.
 let IS_SETTINGS = false;
 try { IS_SETTINGS = T.window.getCurrentWindow().label === "settings"; } catch (e) {}
+// Windows uses the in-place config overlay (a 2nd WebView2 window blanks/hangs there);
+// macOS uses the standalone settings window. `html.win` is set by the platform script.
+const IS_WIN = document.documentElement.classList.contains("win");
 
 let tab = "clip";
 let search = "";
@@ -145,9 +148,22 @@ document.querySelectorAll(".seg-item").forEach((el) => el.onclick = () => {
 
 // config sheet
 const sheet = document.getElementById("sheet");
-// the main window opens config in a separate settings window (macOS-prefs style); the
-// settings window itself renders config inline at boot (see bottom of file).
-document.getElementById("openConfig").onclick = () => { invoke("open_settings").catch(() => {}); };
+// Open the config UI. macOS uses a standalone settings window (macOS-prefs style; the
+// settings window renders config inline at boot — see bottom of file). Windows uses the
+// IN-PLACE overlay in the main window, because a second WebView2 window renders blank and
+// hangs the app on Windows.
+function openConfigPanel() {
+  if (IS_WIN) {
+    (async () => {
+      try { const c = await invoke("get_config"); if (c) cfg = c; } catch (e) { console.error(e); }
+      try { applyConfigUI(); } catch (e) { console.error("config UI error:", e); }
+      sheet.classList.add("show");
+    })();
+  } else {
+    invoke("open_settings").catch(() => {});
+  }
+}
+document.getElementById("openConfig").onclick = openConfigPanel;
 document.getElementById("closeConfig").onclick = () => {
   cancelHotkeyCapture();
   if (IS_SETTINGS) { try { T.window.getCurrentWindow().close(); } catch (e) {} }
@@ -167,7 +183,7 @@ document.addEventListener("keydown", (e) => {
     try { IS_SETTINGS ? T.window.getCurrentWindow().close() : T.window.getCurrentWindow().hide(); } catch (_) {}
   } else if (k === ",") {
     e.preventDefault();
-    invoke("open_settings").catch(() => {});
+    openConfigPanel();
   } else if (e.shiftKey && k === "p") {
     e.preventDefault();
     if (!IS_SETTINGS) togglePin();
