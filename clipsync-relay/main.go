@@ -63,10 +63,10 @@ type conn struct {
 }
 
 type account struct {
-	mu         sync.Mutex
-	cursor     uint64
-	lastClip   []byte // a full server "event" frame, for snapshot
-	lastCursor uint64
+	mu          sync.Mutex
+	cursor      uint64
+	lastClip    []byte // a full server "event" frame, for snapshot
+	lastCursor  uint64
 	conns       map[*conn]bool
 	stash       map[string]json.RawMessage   // id -> encrypted StashEnvelope (whole-item, legacy)
 	stashChunks map[string][]json.RawMessage // id -> ordered encrypted chunk frames (protocol-v2)
@@ -354,9 +354,14 @@ func (h *hub) handleStashChunk(acc *account, sender *conn, accName string, itemR
 		}
 	}
 	if meta.Seq == meta.Total-1 {
+		// The stash_ack is the ONLY upload confirmation (no_echo) and is NOT recoverable:
+		// a dropped ack strands the sender at "uploading" forever even though every chunk
+		// arrived. So block (bounded) for buffer space instead of dropping like clips do.
 		select {
 		case sender.send <- mustJSON(map[string]any{"type": "stash_ack", "id": meta.Id}):
-		default:
+			log.Printf("stash_ack account=%s id=%s total=%d (upload complete)", accName, meta.Id, meta.Total)
+		case <-time.After(15 * time.Second):
+			log.Printf("stash_ack DROPPED (send timeout) account=%s id=%s", accName, meta.Id)
 		}
 	}
 }

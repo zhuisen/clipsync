@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, State, WindowEvent};
+use tauri::{Emitter, Manager, State, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 /// Default global hotkey. `CommandOrControl` maps to ⌘ on macOS and Ctrl on Windows,
@@ -43,13 +43,37 @@ fn apply_panel_mode(win: &tauri::WebviewWindow, popover: bool, saved: Option<(f6
         // Do not toggle set_decorations dynamically on macOS as it can freeze the window.
         let _ = win.set_always_on_top(true);
         let _ = win.set_skip_taskbar(true);
+        let _ = win.set_min_size(None::<LogicalSize<f64>>);
     } else {
         let _ = win.set_always_on_top(false);
         let _ = win.set_skip_taskbar(false);
+        // the large-window mode uses the 2-pane Notes browser (198px sidebar + list),
+        // so enforce a minimum that keeps both panes usable.
+        let _ = win.set_min_size(Some(LogicalSize::new(640.0, 460.0)));
     }
-    // honor a user-resized size if one was saved; otherwise the per-mode default
-    let (w, h) = saved.unwrap_or(if popover { (330.0, 440.0) } else { (370.0, 540.0) });
+    // The popover is a fixed menu-bar dropdown — always its own compact size, never the
+    // (shared) saved size, which is the large window's. The large window honors a saved
+    // user-resized size, falling back to the default (also when a stale narrow size from
+    // an older single-column build would break the 2-pane browser).
+    let (w, h) = if popover {
+        (330.0, 440.0)
+    } else {
+        match saved {
+            Some((sw, sh)) if sw >= 720.0 => (sw, sh),
+            _ => (900.0, 620.0),
+        }
+    };
     let _ = win.set_size(LogicalSize::new(w, h));
+}
+
+/// Show + focus the panel and tell the front-end to reset to the main clipboard view.
+/// Used for every user-initiated REOPEN (hotkey, tray) so the transient config overlay
+/// never persists as the landing view. NOT used by set_panel_mode's show (the config
+/// panel is open there while the user switches modes — resetting would close it).
+fn show_panel(w: &tauri::WebviewWindow) {
+    let _ = w.show();
+    let _ = w.set_focus();
+    let _ = w.emit("reset-view", ());
 }
 
 /// Show/focus the panel when hidden or behind; hide it when it's already frontmost.
@@ -60,8 +84,7 @@ fn toggle_main_window(app: &tauri::AppHandle) {
         if visible && focused {
             let _ = w.hide();
         } else {
-            let _ = w.show();
-            let _ = w.set_focus();
+            show_panel(&w);
         }
     }
 }
@@ -562,7 +585,7 @@ async fn check_update() -> Result<UpdateInfo, String> {
 }
 
 #[tauri::command]
-fn set_config(state: State<AppState>, patch: Value) -> Result<(), String> {
+fn set_config(app: tauri::AppHandle, state: State<AppState>, patch: Value) -> Result<(), String> {
     config::merge_save(&state.cfg_path, &patch).map_err(|e| e.to_string())?;
     if let Some(v) = patch.get("sync_enabled").and_then(|v| v.as_bool()) {
         state.flags.paused.store(!v, Ordering::Relaxed);
@@ -579,6 +602,9 @@ fn set_config(state: State<AppState>, patch: Value) -> Result<(), String> {
     if let Some(v) = patch.get("launch_at_login").and_then(|v| v.as_bool()) {
         let _ = set_login_item(v);
     }
+    // config now lives in a separate settings window — tell the main window to re-apply
+    // theme / panel_mode (and refresh) live.
+    let _ = app.emit_to("main", "config-changed", ());
     Ok(())
 }
 
@@ -607,9 +633,17 @@ fn set_panel_mode(app: tauri::AppHandle, mode: String) {
     
     if let Some(win) = app.get_webview_window("main") {
         let f = config::load(&st.cfg_path);
-        apply_panel_mode(&win, popover, f.win_w.zip(f.win_h));
-        // Force a window un-hide to clear any rendering glitches
+        // hide → resize → reposition → show, so the panel appears already at the right
+        // place/size (no flash). popover re-anchors under the menu-bar tray icon; the
+        // large window re-centers on screen (instead of being left at the tray position).
         let _ = win.hide();
+        apply_panel_mode(&win, popover, f.win_w.zip(f.win_h));
+        if popover {
+            use tauri_plugin_positioner::{Position, WindowExt};
+            let _ = win.move_window(Position::TrayBottomCenter);
+        } else {
+            let _ = win.center();
+        }
         let _ = win.show();
         let _ = win.set_focus();
     }
@@ -617,6 +651,34 @@ fn set_panel_mode(app: tauri::AppHandle, mode: String) {
         &st.cfg_path,
         &json!({ "panel_mode": if popover { "popover" } else { "window" } }),
     );
+    // main window's body.popover class + layout follow from this — re-apply on its side
+    let _ = app.emit_to("main", "config-changed", ());
+}
+
+/// Open (or focus) the standalone settings window — a normal decorated window, like a
+/// macOS preferences panel, instead of an in-place overlay over the clipboard list.
+/// It loads the same index.html; app.js renders config-only when its window label is
+/// "settings".
+#[tauri::command]
+fn open_settings(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("settings") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    // decorations:false + transparent so keyboard events (⌘W via the front-end) actually
+    // reach the webview — a native-decorated window in an accessory (LSUIElement) app
+    // swallows ⌘W (no menu owner), which is why earlier ⌘W attempts failed. The window
+    // gets a custom title bar + ✕ close button (see index.html .settings-bar).
+    let _ = tauri::WebviewWindowBuilder::new(&app, "settings", tauri::WebviewUrl::App("index.html".into()))
+        .title("Clipsync 设置")
+        .inner_size(520.0, 680.0)
+        .min_inner_size(460.0, 460.0)
+        .resizable(true)
+        .decorations(false)
+        .transparent(true)
+        .center()
+        .build();
 }
 
 /// Register a new global hotkey from the config UI and persist it.
@@ -863,6 +925,7 @@ fn main() {
             set_always_on_top,
             get_revision,
             set_panel_mode,
+            open_settings,
             set_hotkey,
             suspend_hotkey,
             generate_pair_code,
@@ -931,8 +994,7 @@ fn main() {
                 .on_menu_event(|app, ev| match ev.id.as_ref() {
                     "show" => {
                         if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
+                            show_panel(&w);
                         }
                     }
                     "quit" => app.exit(0),
@@ -956,17 +1018,39 @@ fn main() {
                                 } else {
                                     use tauri_plugin_positioner::{Position, WindowExt};
                                     let _ = w.move_window(Position::TrayBottomCenter);
-                                    let _ = w.show();
-                                    let _ = w.set_focus();
+                                    show_panel(&w);
                                 }
                             } else {
-                                let _ = w.show();
-                                let _ = w.set_focus();
+                                show_panel(&w);
                             }
                         }
                     }
                 })
                 .build(app)?;
+
+            // macOS app menu — NOT shown for an accessory (LSUIElement) app, but its
+            // ⌘-key equivalents are active in our windows. Without it, ⌘W is a native
+            // window command with no bound menu item, so it just beeps instead of closing
+            // (this is why ⌘W didn't close the settings window). Also gives the text
+            // fields standard ⌘C/⌘V/⌘X/⌘A and ⌘M minimize.
+            #[cfg(target_os = "macos")]
+            {
+                use tauri::menu::{PredefinedMenuItem, Submenu};
+                let h = app.handle();
+                let app_menu = Submenu::with_items(h, "Clipsync", true, &[&PredefinedMenuItem::quit(h, None)?])?;
+                let edit = Submenu::with_items(h, "编辑", true, &[
+                    &PredefinedMenuItem::cut(h, None)?,
+                    &PredefinedMenuItem::copy(h, None)?,
+                    &PredefinedMenuItem::paste(h, None)?,
+                    &PredefinedMenuItem::select_all(h, None)?,
+                ])?;
+                let window_menu = Submenu::with_items(h, "窗口", true, &[
+                    &PredefinedMenuItem::minimize(h, None)?,
+                    &PredefinedMenuItem::close_window(h, None)?,
+                ])?;
+                let menu = Menu::with_items(h, &[&app_menu, &edit, &window_menu])?;
+                let _ = app.set_menu(menu);
+            }
 
             // close button hides to tray instead of quitting (but allow real quit);
             // in popover mode, losing focus also hides the panel.
@@ -982,16 +1066,19 @@ fn main() {
                     }
                 }
                 WindowEvent::Focused(false) => {
-                    // persist the (possibly user-resized) window size, deduped, so it
-                    // survives quit/reopen
-                    if let Ok(sz) = win2.inner_size() {
-                        let scale = win2.scale_factor().unwrap_or(1.0);
-                        let w = (sz.width as f64 / scale).round();
-                        let h = (sz.height as f64 / scale).round();
-                        if w > 0.0 && h > 0.0 {
-                            let f = config::load(&cfg_path_save);
-                            if f.win_w != Some(w) || f.win_h != Some(h) {
-                                let _ = config::merge_save(&cfg_path_save, &json!({ "win_w": w, "win_h": h }));
+                    // persist the (possibly user-resized) size — but ONLY in large-window
+                    // mode. The popover is a fixed dropdown; saving its 330×440 would
+                    // pollute win_w/win_h and make the large window reopen tiny.
+                    if !pm_blur.load(Ordering::Relaxed) {
+                        if let Ok(sz) = win2.inner_size() {
+                            let scale = win2.scale_factor().unwrap_or(1.0);
+                            let w = (sz.width as f64 / scale).round();
+                            let h = (sz.height as f64 / scale).round();
+                            if w > 0.0 && h > 0.0 {
+                                let f = config::load(&cfg_path_save);
+                                if f.win_w != Some(w) || f.win_h != Some(h) {
+                                    let _ = config::merge_save(&cfg_path_save, &json!({ "win_w": w, "win_h": h }));
+                                }
                             }
                         }
                     }
@@ -1067,14 +1154,18 @@ fn main() {
             if let Ok(v) = history_exit.lock() {
                 sync::save_history(&history_path, &v);
             }
-            // persist the final window size on quit
+            // persist the final window size on quit — only in large-window mode, so the
+            // popover's fixed size never overwrites the remembered large-window size.
             if let Some(w) = app_h.get_webview_window("main") {
-                if let Ok(sz) = w.inner_size() {
-                    let scale = w.scale_factor().unwrap_or(1.0);
-                    let ww = (sz.width as f64 / scale).round();
-                    let hh = (sz.height as f64 / scale).round();
-                    if ww > 0.0 && hh > 0.0 {
-                        let _ = config::merge_save(&cfg_path_exit, &json!({ "win_w": ww, "win_h": hh }));
+                let popover = app_h.state::<AppState>().popover_mode.load(Ordering::Relaxed);
+                if !popover {
+                    if let Ok(sz) = w.inner_size() {
+                        let scale = w.scale_factor().unwrap_or(1.0);
+                        let ww = (sz.width as f64 / scale).round();
+                        let hh = (sz.height as f64 / scale).round();
+                        if ww > 0.0 && hh > 0.0 {
+                            let _ = config::merge_save(&cfg_path_exit, &json!({ "win_w": ww, "win_h": hh }));
+                        }
                     }
                 }
             }

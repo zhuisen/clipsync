@@ -127,7 +127,7 @@ pub const MAX_STASH_BYTES: usize = 50 * 1024 * 1024;
 /// Plaintext bytes per stash chunk (protocol-v2). Small frames let clip/ping
 /// interleave between chunks in the writer task — no head-of-line stall, no PONG
 /// starvation, and no big single-frame CPU spike.
-pub const STASH_CHUNK_BYTES: usize = 1024 * 1024;
+pub const STASH_CHUNK_BYTES: usize = 256 * 1024;
 /// WebSocket message/frame cap. tungstenite defaults (64 MiB message, 16 MiB
 /// frame) reject a large stash item: a MAX_STASH_BYTES file inflates to ~1.8x on
 /// the wire (StashPlain.data base64 -> encrypt -> ct base64 again). 128 MiB

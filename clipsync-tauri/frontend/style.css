@@ -76,7 +76,13 @@ body {
    descendant like the sheet), so the top edge does not flicker. */
 .titlebar { height: 40px; flex: none; z-index: 41; }
 
-.body { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 0 11px 10px; }
+.body { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+/* two layouts share .body: .compact = menu-bar popover (single column), .notesview =
+   large-window 2-pane browser. Padding lives on .compact/.cfgview so .notesview is full-bleed. */
+.compact { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; padding: 0 11px 10px; }
+.notesview { flex:1 1 auto; min-height:0; display:flex; }
+body.popover .notesview { display:none; }
+body:not(.popover) .compact { display:none; }
 
 .header { display:flex; align-items:center; justify-content:space-between; margin-bottom: 9px; }
 .header-left { display:flex; align-items:center; gap:7px; min-width:0; }
@@ -126,6 +132,8 @@ body {
   color: var(--text); box-shadow: inset 0 1px 0 rgba(255,255,255,0.2);
 }
 .mini:hover { background: rgba(255,255,255,0.16); }
+.mini.danger { color:#ff8a8a; background: rgba(255,90,90,0.12); border-color: rgba(255,90,90,0.3); }
+.mini.danger:hover { background: rgba(255,90,90,0.2); }
 .search {
   flex:1; height:26px; display:flex; align-items:center; gap:6px; padding:0 10px;
   border-radius: var(--r-ctrl); background: rgba(255,255,255,0.09); border:1px solid rgba(255,255,255,0.14);
@@ -139,19 +147,22 @@ body {
 .search input::placeholder { color: var(--text-3); }
 
 /* list */
-.list { flex:1; overflow-y:auto; overflow-x:hidden; display:flex; flex-direction:column; gap:6px; padding-right:2px; }
+.list { flex:1; overflow-y:auto; overflow-x:hidden; display:flex; flex-direction:column; padding-right:2px; }
 .list::-webkit-scrollbar { width:7px; }
 .list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius:4px; }
 
+/* popover rows: flat hairline rows (not per-item glass cards) — same visual language as
+   the window's .nv-it list, denser (~9 vs ~6 visible). Class name kept (.card) so the
+   keyboard nav selector #list .card[data-copy] and the pinned-first sort keep working. */
 .card {
-  display:flex; align-items:center; gap:8px; padding:7px 9px; border-radius: 11px;
-  background: var(--card); border:1px solid var(--glass-border);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,0.14); cursor:pointer; transition: background .12s; flex:none;
+  position:relative; display:flex; align-items:center; gap:9px; padding:6px 9px;
+  border-bottom:1px solid var(--glass-border); cursor:pointer; transition: background .1s; flex:none;
 }
+.card:last-child { border-bottom:none; }
 .card:hover { background: var(--card-hover); }
 .badge {
-  width:27px; height:27px; border-radius:8px; flex:none; display:flex; align-items:center; justify-content:center;
-  font-size:7.5px; font-weight:700; font-family: ui-monospace,"SF Mono",Menlo,monospace;
+  width:20px; height:20px; border-radius:6px; flex:none; display:flex; align-items:center; justify-content:center;
+  font-size:7px; font-weight:700; font-family: ui-monospace,"SF Mono",Menlo,monospace;
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.2); overflow:hidden;
 }
 .badge.url { background: rgba(10,132,255,0.28); color:#9cc7ff; }
@@ -160,7 +171,8 @@ body {
 .badge.file { background: rgba(255,255,255,0.10); color: rgba(255,255,255,0.7); font-size:11.5px; }
 .badge img { width:100%; height:100%; object-fit:cover; }
 .card-main { flex:1; min-width:0; }
-.card-title { font-size:11.5px; color: var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.card-title { font-size:11.5px; color: var(--text);
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; overflow-wrap:anywhere; }
 [data-theme="light"] .card-title { color:#111; }
 .card-meta { font-size:10px; color: var(--text-2); margin-top:1px; }
 .card-act { display:flex; gap:6px; flex:none; }
@@ -177,10 +189,10 @@ body {
 .card:hover .card-pin { opacity:.55; }
 .card-pin:hover { opacity:1 !important; background: rgba(255,255,255,0.14); }
 .card-pin.on { opacity:1; filter:none; }
-.card.pinned { border-color: var(--accent-border); background: var(--accent-tint); }
-.card.pinned:hover { background: var(--accent-fill); }
-/* keyboard-selected clip (arrow-key navigation) */
-.card.selected { background: var(--card-hover); box-shadow: inset 0 0 0 1.5px var(--accent-border); }
+/* pinned: a quiet accent left rail + the always-on 📌, no heavy tinted card */
+.card.pinned { box-shadow: inset 2px 0 0 var(--accent-border); }
+/* keyboard-selected clip (arrow-key navigation): blue left rail + light tint */
+.card.selected { background: var(--accent-tint); box-shadow: inset 2.5px 0 0 var(--accent); }
 
 /* empty */
 .empty { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:18px; }
@@ -207,13 +219,11 @@ body {
    clipboard view inside .body — no modal card, no scrim, no 100vh. It reuses
    .body's flex chain (which fills the real window box and never had a sizing bug),
    so the whole class of overlay/100vh problems is gone. */
-.cfgview { display:none; }
+.cfgview { display:none; padding: 0 11px 10px; }
 #sheet.show { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; }
 /* while config is open, hide the clipboard view so config gets the whole body */
-.body:has(#sheet.show) > .header,
-.body:has(#sheet.show) > .seg,
-.body:has(#sheet.show) > .toolrow,
-.body:has(#sheet.show) > .list { display:none; }
+.body:has(#sheet.show) > .compact,
+.body:has(#sheet.show) > .notesview { display:none; }
 
 /* thin top bar: back-to-clipboard + section switcher (no big title, no close X) */
 .cfg-bar { display:flex; align-items:center; gap:7px; flex:none; margin-bottom:12px; }
@@ -356,3 +366,98 @@ html.win[data-theme="light"] #app { background: #f3f4f8; }
 .stash-st { font-size:9.5px; padding:1px 5px; border-radius:5px; white-space:nowrap; }
 .stash-st.up { color:#f5c451; background: rgba(245,196,81,0.16); }
 .stash-st.fail { color:#ff6b6b; background: rgba(255,90,90,0.18); }
+
+/* ===== large-window 2-pane Notes-style browser (.notesview) ===== */
+.nv-side { width:198px; flex:none; display:flex; flex-direction:column; gap:2px; padding:10px 8px;
+  background: rgba(255,255,255,0.03); border-right:1px solid var(--glass-border); }
+[data-theme="light"] .nv-side { background: rgba(0,0,0,0.03); }
+.nv-brand { display:flex; align-items:center; gap:8px; padding:6px 8px 10px; }
+.nv-srcs { flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:2px; }
+.nv-srcs::-webkit-scrollbar { width:7px; } .nv-srcs::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius:4px; }
+.nv-grp { font-size:10.5px; color:var(--text-3); font-weight:700; letter-spacing:.05em; padding:10px 10px 4px; text-transform:uppercase; }
+.nv-src { display:flex; align-items:center; gap:9px; padding:7px 10px; border-radius:8px; font-size:13px; color:var(--text); cursor:default; }
+.nv-src .nv-ic { width:18px; text-align:center; opacity:.9; flex:none; }
+.nv-src .nv-n { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.nv-src .nv-c { font-size:11px; color:var(--text-3); flex:none; }
+.nv-src.active { background: var(--accent); color:#fff; }
+.nv-src.active .nv-c { color: rgba(255,255,255,0.82); }
+.nv-src:hover:not(.active) { background: rgba(255,255,255,0.06); }
+[data-theme="light"] .nv-src:hover:not(.active) { background: rgba(0,0,0,0.05); }
+.nv-main { flex:1; min-width:0; display:flex; flex-direction:column; }
+/* top row of the right pane: search (left) + window actions 置顶/配置 (top-right corner) */
+.nv-top { display:flex; align-items:center; gap:10px; margin:12px 14px 6px; }
+.nv-actions { display:flex; gap:8px; flex:none; }
+.nv-search { flex:1; min-width:0; height:32px; border-radius:9px; display:flex; align-items:center; gap:8px; padding:0 11px;
+  background: rgba(255,255,255,0.07); border:1px solid var(--glass-border); }
+.nv-search svg { flex:none; opacity:.5; }
+.nv-search input { flex:1; background:transparent; border:none; outline:none; color:var(--text); font-size:13px; font-family:inherit; }
+.nv-search input::placeholder { color: var(--text-3); }
+.nv-list { flex:1; overflow-y:auto; padding-bottom:10px; }
+.nv-list::-webkit-scrollbar { width:8px; } .nv-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius:4px; }
+.nv-ghead { font-size:12px; font-weight:700; color:var(--text); padding:8px 18px 5px; }
+.nv-it { position:relative; display:flex; gap:12px; align-items:center; padding:10px 18px; border-bottom:1px solid var(--glass-border); cursor:default; }
+.nv-it:hover { background: rgba(255,255,255,0.05); }
+[data-theme="light"] .nv-it:hover { background: rgba(0,0,0,0.04); }
+.nv-it .badge { width:36px; height:36px; border-radius:8px; }
+.nv-mid { flex:1; min-width:0; }
+.nv-t { font-size:13.5px; font-weight:600; color:var(--text);
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; overflow-wrap:anywhere; }
+[data-theme="light"] .nv-t { color:#111; }
+.nv-pv { font-size:12px; color:var(--text-2); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.nv-mt { font-size:11px; color:var(--text-3); margin-top:2px; }
+.nv-pin { flex:none; font-size:12px; opacity:.85; }
+.nv-acts { position:absolute; right:14px; top:50%; transform:translateY(-50%); display:none; gap:6px; }
+.nv-it:hover .nv-acts { display:flex; }
+.nv-it:hover .nv-pin { opacity:0; }
+.nv-ab { font-size:11px; padding:5px 10px; border-radius:7px; cursor:pointer; color:var(--text);
+  border:1px solid var(--glass-border); background: var(--card-hover); box-shadow: 0 4px 12px rgba(0,0,0,0.25); }
+.nv-ab:hover { background: rgba(255,255,255,0.2); }
+.nv-ab.primary { background: var(--accent-fill); border-color: var(--accent-border); color:#cfe2ff; }
+.nv-empty { padding:48px 20px; text-align:center; color: var(--text-2); font-size:13px; }
+
+/* ===== standalone settings window (separate window, macOS-preferences style — a single
+   scrolling page). It is decorationless + transparent (so ⌘W reaches the webview), so the
+   html/body stay transparent and #app is the opaque rounded panel with a custom title bar. ===== */
+html.settings-window, html.settings-window body { background: transparent; }
+body.settings-window #app {
+  height:100vh; width:100vw; display:flex; flex-direction:column;
+  background:#1f1e24; border-radius:12px; overflow:hidden; border:1px solid rgba(255,255,255,0.08);
+}
+body.settings-window[data-theme="light"] #app { background:#f2f2f5; border-color: rgba(0,0,0,0.1); }
+body.settings-window .titlebar { display:none; }
+body.settings-window .compact,
+body.settings-window .notesview { display:none; }
+/* custom title bar (no native chrome) */
+.settings-bar { display:none; }
+body.settings-window .settings-bar {
+  display:flex; align-items:center; flex:none; height:38px; padding:0 12px;
+  border-bottom:1px solid var(--glass-border); position:relative;
+}
+.settings-title { flex:1; text-align:center; font-size:13px; font-weight:600; color: var(--text); }
+[data-theme="light"] .settings-title { color:#111; }
+.settings-close {
+  position:absolute; right:9px; top:50%; transform:translateY(-50%);
+  width:22px; height:22px; border-radius:6px; display:flex; align-items:center; justify-content:center;
+  font-size:13px; color: var(--text-2); cursor:pointer;
+}
+.settings-close:hover { background: rgba(255,90,90,0.22); color:#ff8a8a; }
+/* single scrolling page (no tab switcher): show ALL sections stacked, each with a
+   header, and scroll to see everything — like macOS preferences. */
+body.settings-window .cfg-bar { display:none; }
+body.settings-window .cfgview { padding: 14px 16px; }
+body.settings-window .cfg-sec { display:block; margin-bottom:20px; }
+body.settings-window .cfg-sec:last-child { margin-bottom:6px; }
+body.settings-window .cfg-sec::before {
+  content:""; display:block; font-size:12px; font-weight:700; letter-spacing:.04em;
+  color: var(--text-2); text-transform:uppercase; margin:2px 2px 9px;
+}
+body.settings-window .cfg-sec[data-sec="sync"]::before { content:"同步"; }
+body.settings-window .cfg-sec[data-sec="devices"]::before { content:"设备"; }
+body.settings-window .cfg-sec[data-sec="storage"]::before { content:"存储"; }
+body.settings-window .cfg-sec[data-sec="appearance"]::before { content:"外观"; }
+body.settings-window .cfg-sec[data-sec="pair"]::before { content:"配对"; }
+body.settings-window .cfg-sec[data-sec="about"]::before { content:"关于"; }
+/* the big scrolling window has room — restore the per-row descriptions the popover hides */
+body.settings-window .cfg-sec[data-sec="sync"] .row-sub,
+body.settings-window .cfg-sec[data-sec="storage"] .row-sub,
+body.settings-window .cfg-sec[data-sec="appearance"] .row-sub { display:block; }

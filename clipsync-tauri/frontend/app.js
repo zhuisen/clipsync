@@ -1,6 +1,10 @@
 // clipsync front-end — talks to the Rust backend via window.__TAURI__
 const T = window.__TAURI__;
 const invoke = (c, a) => T.core.invoke(c, a);
+// This same page is loaded in two windows: the main panel ("main") and the standalone
+// settings window ("settings"). The settings window renders config-only.
+let IS_SETTINGS = false;
+try { IS_SETTINGS = T.window.getCurrentWindow().label === "settings"; } catch (e) {}
 
 let tab = "clip";
 let search = "";
@@ -42,18 +46,14 @@ function ensureToolbar() {
   toolbarTab = tab;
   const tr = document.getElementById("toolrow");
   if (tab === "clip") {
+    // count moved into the seg-tab label; 清空 moved to 配置 → 存储 (out of the quick-paste path)
     tr.innerHTML =
-      `<div class="count" id="count">0 条</div>` +
-      `<div class="mini" id="clearBtn">清空</div>` +
       `<div class="search"><svg width="13" height="13" viewBox="0 0 13 13"><circle cx="5" cy="5" r="4" fill="none" stroke="currentColor" stroke-width="1.5"/><line x1="8" y1="8" x2="12" y2="12" stroke="currentColor" stroke-width="1.5"/></svg><input id="searchInput" placeholder="搜索文本…"/></div>`;
-    document.getElementById("clearBtn").onclick = async () => { await invoke("clear_history"); lastRev = ""; refresh(); };
     const si = document.getElementById("searchInput");
     si.value = search;
     si.oninput = (e) => { search = e.target.value; selIndex = -1; renderList(lastState); };
   } else {
-    tr.innerHTML =
-      `<div class="mini" id="addBtn">➕ 添加文件</div>` +
-      `<div class="count" id="count">0 项</div>`;
+    tr.innerHTML = `<div class="mini" id="addBtn">➕ 添加文件</div>`;
     document.getElementById("addBtn").onclick = async () => {
       try { const n = await invoke("add_stash"); if (n > 0) toast("已加入收纳箱(" + n + ")，同步中"); }
       catch (e) { toast("添加失败：" + e); }
@@ -62,13 +62,15 @@ function ensureToolbar() {
 }
 
 function renderConn(status) {
-  const el = document.getElementById("connStatus");
-  if (!el) return;
   const map = { 0: ["off", "离线"], 1: ["connecting", "连接中"], 2: ["online", "已同步"] };
   const s = map[status] || map[0];
-  el.className = "sync-pill " + s[0];
-  el.textContent = s[1];
-  el.title = "同步状态：" + s[1];
+  for (const id of ["connStatus", "connStatus2"]) {   // popover pill + notesview sidebar pill
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.className = "sync-pill " + s[0];
+    el.textContent = s[1];
+    el.title = "同步状态：" + s[1];
+  }
 }
 
 async function refresh() {
@@ -76,11 +78,11 @@ async function refresh() {
   try { st = await invoke("get_state"); } catch (e) { return; }
   lastState = st;
   renderConn(st.sync_status);
+  document.querySelector('[data-tab="clip"]').textContent = `剪贴板 (${st.history.length})`;
   document.querySelector('[data-tab="stash"]').textContent = `收纳箱 (${st.stash.length})`;
   ensureToolbar();
-  const cnt = document.getElementById("count");
-  if (cnt) cnt.textContent = tab === "clip" ? `${st.history.length} 条` : `${st.stash.length} 项`;
   renderList(st);
+  renderNotes();   // large-window 2-pane browser (no-op when its DOM is hidden)
 }
 
 function renderList(st) {
@@ -98,10 +100,13 @@ function renderList(st) {
         ? `<div class="badge img">${i.image ? `<img src="${esc(i.image)}"/>` : ""}</div>`
         : `<div class="badge ${i.kind}">${i.kind.toUpperCase()}</div>`;
       const who = i.from_self ? "本机" : "远端";
-      return `<div class="card${i.pinned ? " pinned" : ""}" data-copy="${i.key}">${badge}<div class="card-main"><div class="card-title">${esc(i.title)}</div><div class="card-meta">${who} · ${rel(i.ts)}</div></div><div class="card-pin${i.pinned ? " on" : ""}" data-pin="${i.key}" title="${i.pinned ? "取消置顶" : "置顶"}">📌</div></div>`;
+      return `<div class="card${i.pinned ? " pinned" : ""}" data-copy="${i.key}" title="${esc((i.title || "").slice(0, 500))}">${badge}<div class="card-main"><div class="card-title">${esc(i.title)}</div><div class="card-meta">${who} · ${rel(i.ts)}</div></div><div class="card-pin${i.pinned ? " on" : ""}" data-pin="${i.key}" title="${i.pinned ? "取消置顶" : "置顶"}">📌</div></div>`;
     }).join("");
     list.querySelectorAll("[data-copy]").forEach((el) => el.onclick = async () => {
-      await invoke("copy_item", { key: Number(el.dataset.copy) }); toast("已复制到剪贴板");
+      // popover is a quick-paste surface: copy + close (the disappearing window is the
+      // confirmation, so no toast). Window mode keeps the panel open + toasts.
+      if (document.body.classList.contains("popover")) copyByKey(el.dataset.copy, true);
+      else { await invoke("copy_item", { key: Number(el.dataset.copy) }); toast("已复制到剪贴板"); }
     });
     list.querySelectorAll("[data-pin]").forEach((el) => el.onclick = async (e) => {
       e.stopPropagation(); // don't trigger the card's copy handler
@@ -135,19 +140,78 @@ document.querySelectorAll(".seg-item").forEach((el) => el.onclick = () => {
   tab = el.dataset.tab;
   selIndex = -1;
   ensureToolbar();
-  const cnt = document.getElementById("count");
-  if (cnt) cnt.textContent = tab === "clip" ? `${lastState.history.length} 条` : `${lastState.stash.length} 项`;
   renderList(lastState);
 });
 
 // config sheet
 const sheet = document.getElementById("sheet");
-document.getElementById("openConfig").onclick = async () => { 
-  try { const c = await invoke("get_config"); if (c) cfg = c; } catch (e) { console.error(e); } 
-  try { applyConfigUI(); } catch (e) { console.error("UI error:", e); }
-  sheet.classList.add("show"); 
+// the main window opens config in a separate settings window (macOS-prefs style); the
+// settings window itself renders config inline at boot (see bottom of file).
+document.getElementById("openConfig").onclick = () => { invoke("open_settings").catch(() => {}); };
+document.getElementById("closeConfig").onclick = () => {
+  cancelHotkeyCapture();
+  if (IS_SETTINGS) { try { T.window.getCurrentWindow().close(); } catch (e) {} }
+  else sheet.classList.remove("show");
 };
-document.getElementById("closeConfig").onclick = () => { cancelHotkeyCapture(); sheet.classList.remove("show"); };
+// 清空 lives in 配置 → 存储 now (moved out of the quick-paste toolrow)
+{ const ch = document.getElementById("clearHistoryBtn"); if (ch) ch.onclick = async () => { await invoke("clear_history"); lastRev = ""; refresh(); }; }
+
+// ---- app-level keyboard shortcuts (any view, both windows; not gated by the clipboard
+// nav handler). ⌘W close settings / hide panel · ⌘, open settings (macOS standard) ·
+// ⌘⇧P toggle 置顶 keep-on-top (main panel only). ----
+document.addEventListener("keydown", (e) => {
+  if (!(e.metaKey || e.ctrlKey)) return;
+  const k = (e.key || "").toLowerCase();
+  if (k === "w") {
+    e.preventDefault();
+    try { IS_SETTINGS ? T.window.getCurrentWindow().close() : T.window.getCurrentWindow().hide(); } catch (_) {}
+  } else if (k === ",") {
+    e.preventDefault();
+    invoke("open_settings").catch(() => {});
+  } else if (e.shiftKey && k === "p") {
+    e.preventDefault();
+    if (!IS_SETTINGS) togglePin();
+  }
+});
+// custom title-bar ✕ on the settings window
+{ const sc = document.getElementById("settingsClose"); if (sc) sc.onclick = () => { try { T.window.getCurrentWindow().close(); } catch (_) {} }; }
+
+// The app's landing view is always the main clipboard list. The config panel is a
+// transient overlay, so whenever the panel is HIDDEN (popover blur-hide, Esc, tray
+// toggle, ⌘V-paste close, app hide), dismiss config and reset tab/search/selection —
+// reopening then always lands on a clean main view instead of wherever you left off.
+// visibilitychange fires on macOS when the window is ordered out (hidden/occluded),
+// which is exactly "exited"; mere focus loss in window mode does NOT hide, so it won't
+// wrongly reset while you're mid-config and just switched apps.
+function resetToMain() {
+  cancelHotkeyCapture();
+  sheet.classList.remove("show");
+  search = "";
+  selIndex = -1;
+  if (tab !== "clip") {
+    tab = "clip";
+    document.querySelectorAll(".seg-item").forEach((x) => x.classList.toggle("active", x.dataset.tab === "clip"));
+  }
+  ensureToolbar();
+  const si = document.getElementById("searchInput"); if (si) si.value = "";
+  renderList(lastState);
+}
+// main-window only: the settings window must never reset/hide itself this way.
+if (!IS_SETTINGS) {
+  document.addEventListener("visibilitychange", () => { if (document.hidden) resetToMain(); });
+  if (T && T.event && T.event.listen) {
+    // Rust emits "reset-view" on every user-initiated reopen (hotkey / tray) — backstop
+    // in case visibilitychange doesn't fire on a given hide path.
+    T.event.listen("reset-view", () => resetToMain());
+    // the settings window changed theme / panel_mode — re-apply live on the main window
+    T.event.listen("config-changed", async () => {
+      try { const c = await invoke("get_config"); if (c) cfg = c; } catch (e) { return; }
+      applyTheme(cfg.theme || "dark");
+      document.body.classList.toggle("popover", (cfg.panel_mode || "window") === "popover");
+      lastRev = ""; refresh();
+    });
+  }
+}
 
 // config section nav — show ONE short section at a time so it fits a small window
 document.querySelectorAll("#cfgNav .cfg-tab").forEach((t) => t.onclick = () => {
@@ -410,12 +474,16 @@ function maybeAutoCheck() { if (cfg && cfg.auto_update_check) doCheckUpdate(true
 setTimeout(maybeAutoCheck, 8000);
 setInterval(maybeAutoCheck, 12 * 3600 * 1000);
 
-// pin / always-on-top
-document.getElementById("pin").onclick = async () => {
+// pin / always-on-top (mirrored on both the popover pin and the notesview sidebar pin)
+async function togglePin() {
   pinned = !pinned;
-  document.getElementById("pin").classList.toggle("on", pinned);
+  document.getElementById("pin")?.classList.toggle("on", pinned);
+  document.getElementById("pin2")?.classList.toggle("on", pinned);
   try { await invoke("set_always_on_top", { on: pinned }); } catch (e) {}
-};
+}
+document.getElementById("pin").onclick = togglePin;
+{ const p2 = document.getElementById("pin2"); if (p2) p2.onclick = togglePin; }
+{ const o2 = document.getElementById("openConfig2"); if (o2) o2.onclick = () => document.getElementById("openConfig").click(); }
 
 // drag-drop files into the stash
 async function handleDrop(paths) {
@@ -454,7 +522,8 @@ document.addEventListener("drop", (e) => e.preventDefault());
 
 // Register ALL available drag-drop channels (webview + window + global) — whichever
 // the runtime delivers will fire; onDropPaths dedupes so files aren't added twice.
-(async function setupDrop() {
+// (skip in the settings window — drag-to-stash is a main-window/clipboard feature)
+if (!IS_SETTINGS) (async function setupDrop() {
   try {
     const wv = T && T.webview && T.webview.getCurrentWebview ? T.webview.getCurrentWebview() : null;
     if (wv && wv.onDragDropEvent) await wv.onDragDropEvent((e) => onDragPayload(e.payload));
@@ -485,8 +554,8 @@ function highlightSel() {
 }
 async function copyByKey(key, close, plain) {
   try { await invoke(plain ? "copy_item_plain" : "copy_item", { key: Number(key) }); } catch (e) { return; }
-  toast(plain ? "已复制（纯文本）" : "已复制到剪贴板");
-  if (close) { try { await T.window.getCurrentWindow().hide(); } catch (e) {} }
+  if (close) { try { await T.window.getCurrentWindow().hide(); } catch (e) {} }   // window vanishing IS the confirmation
+  else { toast(plain ? "已复制（纯文本）" : "已复制到剪贴板"); }
 }
 document.addEventListener("keydown", (e) => {
   if (hkRecording) return;                       // hotkey capture owns the keyboard
@@ -515,6 +584,125 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+// ===== large-window 2-pane Notes-style browser (.notesview) =====
+// Reuses get_state data + copy_item/toggle_pin/download_stash/delete_stash. Sidebar
+// filters client-side; the list groups by 置顶 then 今天/过去7天/更早.
+let nvFilter = "all";
+
+function nvTimeBucket(ts) {
+  const d = new Date(ts), now = new Date();
+  if (d.toDateString() === now.toDateString()) return "今天";
+  if (Date.now() - ts < 7 * 86400000) return "过去 7 天";
+  return "更早";
+}
+function nvClipKind(k) { return k === "img" ? "img" : k === "url" ? "url" : "text"; }
+
+function nvRows() {
+  const hist = (lastState.history || []).slice().reverse();   // newest first
+  const stash = (lastState.stash || []).slice().reverse();
+  const clip = hist.map((i) => ({
+    type: "clip", key: i.key, kind: nvClipKind(i.kind), badge: i.kind, pinned: !!i.pinned,
+    ts: i.ts, from_self: i.from_self, title: i.title,
+    // no separate preview line for clips — the 2-line clamped title carries the content
+    // (showing title+preview was the same text twice). stash keeps its size/meta preview.
+    preview: "", image: i.image || null,
+  }));
+  const stsh = stash.map((s) => {
+    const isImg = s.mime.startsWith("image/");
+    const tag = s.status === "uploading" ? " · ⏳上传中" : s.status === "failed" ? " · ⚠️上传失败" : "";
+    return {
+      type: "stash", id: s.id, kind: isImg ? "img" : "file", badge: isImg ? "img" : "file",
+      pinned: false, ts: s.ts, from_self: true, title: s.name, preview: human(s.size) + tag, image: s.image || null,
+    };
+  });
+  let rows;
+  switch (nvFilter) {
+    case "pinned": rows = clip.filter((r) => r.pinned); break;
+    case "text":   rows = clip.filter((r) => r.kind === "text"); break;
+    case "url":    rows = clip.filter((r) => r.kind === "url"); break;
+    case "img":    rows = clip.filter((r) => r.kind === "img"); break;
+    case "stash":  rows = stsh; break;
+    case "self":   rows = clip.filter((r) => r.from_self); break;
+    case "remote": rows = clip.filter((r) => !r.from_self); break;
+    default:       rows = clip.concat(stsh); break;   // all
+  }
+  const q = search.trim().toLowerCase();
+  if (q) rows = rows.filter((r) => r.kind !== "img" && (r.title || "").toLowerCase().includes(q));
+  return rows;
+}
+
+function nvBadge(r) {
+  if (r.badge === "img") return `<div class="badge img">${r.image ? `<img src="${esc(r.image)}"/>` : ""}</div>`;
+  if (r.badge === "file") return `<div class="badge file">📄</div>`;
+  return `<div class="badge ${r.badge}">${(r.badge || "txt").toUpperCase()}</div>`;
+}
+function nvRowHtml(r) {
+  const who = r.from_self ? "本机" : "远端";
+  const pv = r.preview ? `<div class="nv-pv">${esc(r.preview)}</div>` : "";
+  const acts = r.type === "stash"
+    ? `<div class="nv-acts"><div class="nv-ab primary" data-dl="${esc(r.id)}">下载</div><div class="nv-ab" data-del="${esc(r.id)}">删除</div></div>`
+    : `<div class="nv-acts"><div class="nv-ab primary" data-copy="${r.key}">复制</div><div class="nv-ab" data-pin="${r.key}">${r.pinned ? "取消置顶" : "📌 置顶"}</div></div>`;
+  const rowAttr = r.type === "stash" ? `data-srow="${esc(r.id)}"` : `data-crow="${r.key}"`;
+  return `<div class="nv-it" ${rowAttr}>${nvBadge(r)}<div class="nv-mid"><div class="nv-t" title="${esc((r.title || "").slice(0, 500))}">${esc(r.title)}</div>${pv}<div class="nv-mt">${rel(r.ts)} · ${who}</div></div>${r.pinned ? '<div class="nv-pin">📌</div>' : ""}${acts}</div>`;
+}
+
+function nvUpdateCounts() {
+  const h = lastState.history || [], s = lastState.stash || [];
+  const set = (f, n) => { const e = document.querySelector(`#nvSrcs .nv-src[data-f="${f}"] .nv-c`); if (e) e.textContent = n || ""; };
+  set("all", h.length + s.length);
+  set("pinned", h.filter((i) => i.pinned).length);
+  set("text", h.filter((i) => i.kind !== "img" && i.kind !== "url").length);
+  set("url", h.filter((i) => i.kind === "url").length);
+  set("img", h.filter((i) => i.kind === "img").length);
+  set("stash", s.length);
+  set("self", h.filter((i) => i.from_self).length);
+  set("remote", h.filter((i) => !i.from_self).length);
+}
+
+function renderNotes() {
+  const el = document.getElementById("nvList");
+  if (!el) return;
+  nvUpdateCounts();
+  const rows = nvRows();
+  if (!rows.length) { el.innerHTML = `<div class="nv-empty">没有内容</div>`; return; }
+  const showPin = (nvFilter === "all" || nvFilter === "pinned");
+  let html = "";
+  if (showPin) {
+    const pinned = rows.filter((r) => r.pinned);
+    if (pinned.length) html += `<div class="nv-ghead">置顶</div>` + pinned.map(nvRowHtml).join("");
+  }
+  const rest = showPin ? rows.filter((r) => !r.pinned) : rows;
+  const groups = {};
+  rest.forEach((r) => { const g = nvTimeBucket(r.ts); (groups[g] = groups[g] || []).push(r); });
+  for (const g of ["今天", "过去 7 天", "更早"]) {
+    if (groups[g]) html += `<div class="nv-ghead">${g}</div>` + groups[g].map(nvRowHtml).join("");
+  }
+  el.innerHTML = html;
+  el.querySelectorAll("[data-copy]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); await invoke("copy_item", { key: Number(b.dataset.copy) }); toast("已复制到剪贴板"); });
+  el.querySelectorAll("[data-pin]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); await invoke("toggle_pin", { key: Number(b.dataset.pin) }); lastRev = ""; refresh(); });
+  el.querySelectorAll("[data-dl]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { const p = await invoke("download_stash", { id: b.dataset.dl }); toast("已保存到 " + p); } catch (err) { toast("下载失败：" + err); } });
+  el.querySelectorAll("[data-del]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); await invoke("delete_stash", { id: b.dataset.del }); lastRev = ""; refresh(); });
+  el.querySelectorAll("[data-crow]").forEach((row) => row.onclick = async () => { await invoke("copy_item", { key: Number(row.dataset.crow) }); toast("已复制到剪贴板"); });
+  el.querySelectorAll("[data-srow]").forEach((row) => row.onclick = async () => { try { const p = await invoke("download_stash", { id: row.dataset.srow }); toast("已保存到 " + p); } catch (err) { toast("下载失败：" + err); } });
+}
+
+// one-time: render the 设备 sources (本机/远端) + wire sidebar filter clicks + search
+(function setupNotes() {
+  const dv = document.getElementById("nvDevices");
+  if (dv) {
+    dv.innerHTML =
+      `<div class="nv-src" data-f="self"><span class="nv-ic">💻</span><span class="nv-n">本机</span><span class="nv-c"></span></div>` +
+      `<div class="nv-src" data-f="remote"><span class="nv-ic">🖥</span><span class="nv-n">远端</span><span class="nv-c"></span></div>`;
+    const grp = document.getElementById("nvDevGrp"); if (grp) grp.style.display = "";
+  }
+  document.querySelectorAll("#nvSrcs .nv-src").forEach((el) => el.onclick = () => {
+    document.querySelectorAll("#nvSrcs .nv-src").forEach((x) => x.classList.toggle("active", x === el));
+    nvFilter = el.dataset.f; renderNotes();
+  });
+  const nvs = document.getElementById("nvSearch");
+  if (nvs) nvs.oninput = (e) => { search = e.target.value; renderNotes(); };
+})();
+
 // revision-gated polling: cheap get_revision each tick; only re-render on change
 async function tick() {
   let rev;
@@ -530,16 +718,26 @@ async function tick() {
     applyTheme(c.theme || "dark");
     document.body.classList.toggle("popover", (c.panel_mode || "window") === "popover");
   } catch (e) { applyTheme("dark"); }
+  if (IS_SETTINGS) {
+    // standalone settings window: render the config form inline, no clipboard UI.
+    // (html class too, so the opaque window background applies — this window has no vibrancy.)
+    document.documentElement.classList.add("settings-window");
+    document.body.classList.add("settings-window");
+    try { applyConfigUI(); } catch (e) { console.error(e); }
+    sheet.classList.add("show");
+  }
 })();
-ensureToolbar();
-refresh();
-setInterval(tick, 300); // revision check is cheap (no image encoding) — poll often so stash/clip sync feels live
+if (!IS_SETTINGS) {
+  ensureToolbar();
+  refresh();
+  setInterval(tick, 300); // revision check is cheap (no image encoding) — poll often so stash/clip sync feels live
+}
 
-// keep the device list live while the config sheet is open
+// keep the device list live while the config sheet is open (always true in the settings window)
 setInterval(async () => {
   if (!sheet.classList.contains("show")) return;
   try {
     const c = await invoke("get_config");
-    if (c) { cfg.devices = c.devices; renderDevices(); }
+    if (c) { cfg.devices = c.devices; cfg.hidden_devices = c.hidden_devices; renderDevices(); }
   } catch (e) {}
 }, 2000);

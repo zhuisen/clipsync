@@ -16,27 +16,69 @@
 </head>
 <body>
   <div id="app">
+    <!-- custom title bar for the (decorationless) settings window — drag + ✕ close -->
+    <div class="settings-bar" data-tauri-drag-region>
+      <span class="settings-title">设置</span>
+      <div class="settings-close" id="settingsClose" title="关闭 (⌘W)">✕</div>
+    </div>
     <div class="titlebar" data-tauri-drag-region></div>
     <div class="body">
-      <div class="header" data-tauri-drag-region>
-        <div class="header-left" data-tauri-drag-region>
-          <div class="logo" data-tauri-drag-region>Clipsync</div>
-          <div class="sync-pill off" id="connStatus" title="同步状态">离线</div>
+      <!-- compact single-column layout (menu-bar popover mode) -->
+      <div class="compact">
+        <div class="header" data-tauri-drag-region>
+          <div class="header-left" data-tauri-drag-region>
+            <div class="logo" data-tauri-drag-region>Clipsync</div>
+            <div class="sync-pill off" id="connStatus" title="同步状态">离线</div>
+          </div>
+          <div class="header-actions">
+            <div class="pill icon" id="pin" title="置顶 · 保持打开 (⌘⇧P)">📌</div>
+            <div class="pill" id="openConfig" title="设置 (⌘,)">打开配置</div>
+          </div>
         </div>
-        <div class="header-actions">
-          <div class="pill icon" id="pin" title="窗口置顶">📌</div>
-          <div class="pill" id="openConfig">打开配置</div>
+
+        <div class="seg">
+          <div class="seg-item active" data-tab="clip">剪贴板</div>
+          <div class="seg-item" data-tab="stash">收纳箱 (0)</div>
         </div>
+
+        <div class="toolrow" id="toolrow"></div>
+
+        <div class="list" id="list"></div>
       </div>
 
-      <div class="seg">
-        <div class="seg-item active" data-tab="clip">剪贴板</div>
-        <div class="seg-item" data-tab="stash">收纳箱 (0)</div>
+      <!-- 2-pane Notes-style browser (large-window mode): sources sidebar + grouped list -->
+      <div class="notesview">
+        <div class="nv-side" data-tauri-drag-region>
+          <div class="nv-brand" data-tauri-drag-region>
+            <span class="logo">Clipsync</span>
+            <span class="sync-pill off" id="connStatus2" title="同步状态">离线</span>
+          </div>
+          <div class="nv-srcs" id="nvSrcs">
+            <div class="nv-src active" data-f="all"><span class="nv-ic">📋</span><span class="nv-n">全部</span><span class="nv-c"></span></div>
+            <div class="nv-src" data-f="pinned"><span class="nv-ic">📌</span><span class="nv-n">置顶</span><span class="nv-c"></span></div>
+            <div class="nv-grp">类型</div>
+            <div class="nv-src" data-f="text"><span class="nv-ic">🔤</span><span class="nv-n">文本</span><span class="nv-c"></span></div>
+            <div class="nv-src" data-f="url"><span class="nv-ic">🔗</span><span class="nv-n">链接</span><span class="nv-c"></span></div>
+            <div class="nv-src" data-f="img"><span class="nv-ic">🖼</span><span class="nv-n">图片</span><span class="nv-c"></span></div>
+            <div class="nv-src" data-f="stash"><span class="nv-ic">📥</span><span class="nv-n">收纳箱</span><span class="nv-c"></span></div>
+            <div class="nv-grp" id="nvDevGrp" style="display:none;">设备</div>
+            <div id="nvDevices"></div>
+          </div>
+        </div>
+        <div class="nv-main">
+          <div class="nv-top" data-tauri-drag-region>
+            <div class="nv-search">
+              <svg width="13" height="13" viewBox="0 0 13 13"><circle cx="5" cy="5" r="4" fill="none" stroke="currentColor" stroke-width="1.5"/><line x1="8" y1="8" x2="12" y2="12" stroke="currentColor" stroke-width="1.5"/></svg>
+              <input id="nvSearch" placeholder="搜索剪贴板…"/>
+            </div>
+            <div class="nv-actions">
+              <div class="pill icon" id="pin2" title="置顶 · 保持打开 (⌘⇧P)">📌</div>
+              <div class="pill" id="openConfig2" title="设置 (⌘,)">配置</div>
+            </div>
+          </div>
+          <div class="nv-list" id="nvList"></div>
+        </div>
       </div>
-
-      <div class="toolrow" id="toolrow"></div>
-
-      <div class="list" id="list"></div>
 
       <!-- config: in-place full-bleed view (replaces the clipboard view; no modal
            card, no scrim, no 100vh). Reuses .body's flex chain so it fills the
@@ -94,6 +136,10 @@
               <div class="row">
                 <div class="row-main"><div class="row-label">登录时启动</div></div>
                 <button class="toggle" id="t-launch"><span class="knob"></span></button>
+              </div>
+              <div class="row">
+                <div class="row-main"><div class="row-label">清空剪贴板历史</div><div class="row-sub">删除全部历史条目（含置顶）；收纳箱不受影响</div></div>
+                <div class="mini danger" id="clearHistoryBtn">清空</div>
               </div>
             </div>
           </div>
