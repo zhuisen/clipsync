@@ -425,6 +425,13 @@ body.settings-window #app {
 }
 body.settings-window[data-theme="light"] #app { background:#f2f2f5; border-color: rgba(0,0,0,0.1); }
 body.settings-window .titlebar { display:none; }
+/* Windows: the settings window is native-decorated + opaque (transparent renders blank
+   there). Keep an opaque html so the webview never shows white, drop the custom title bar
+   (native one is used), and square the panel to fill the decorated frame. */
+html.win.settings-window, html.win.settings-window body { background:#1f1e24; }
+html.win.settings-window[data-theme="light"], html.win.settings-window[data-theme="light"] body { background:#f2f2f5; }
+html.win body.settings-window #app { border-radius:0; border:none; }
+html.win body.settings-window .settings-bar { display:none; }
 body.settings-window .compact,
 body.settings-window .notesview { display:none; }
 /* custom title bar (no native chrome) */

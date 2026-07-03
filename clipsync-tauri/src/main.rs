@@ -666,19 +666,23 @@ fn open_settings(app: tauri::AppHandle) {
         let _ = w.set_focus();
         return;
     }
-    // decorations:false + transparent so keyboard events (⌘W via the front-end) actually
-    // reach the webview — a native-decorated window in an accessory (LSUIElement) app
-    // swallows ⌘W (no menu owner), which is why earlier ⌘W attempts failed. The window
-    // gets a custom title bar + ✕ close button (see index.html .settings-bar).
-    let _ = tauri::WebviewWindowBuilder::new(&app, "settings", tauri::WebviewUrl::App("index.html".into()))
+    // Platform split:
+    //  - macOS: a native-decorated window in an accessory (LSUIElement) app swallows ⌘W
+    //    (no menu owner), so go decorationless + transparent with a custom title bar +
+    //    ✕ (see index.html .settings-bar) so keyboard/close reach the webview.
+    //  - Windows: no such ⌘W issue, and a decorationless+transparent window renders BLANK
+    //    (white) there — so keep the native title bar (opaque, decorated) like other apps.
+    let mut b = tauri::WebviewWindowBuilder::new(&app, "settings", tauri::WebviewUrl::App("index.html".into()))
         .title("Clipsync 设置")
         .inner_size(520.0, 680.0)
         .min_inner_size(460.0, 460.0)
         .resizable(true)
-        .decorations(false)
-        .transparent(true)
-        .center()
-        .build();
+        .center();
+    #[cfg(target_os = "macos")]
+    {
+        b = b.decorations(false).transparent(true);
+    }
+    let _ = b.build();
 }
 
 /// Register a new global hotkey from the config UI and persist it.
