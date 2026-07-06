@@ -177,11 +177,9 @@ fn save_to_downloads(name: &str, bytes: &[u8]) -> Result<String, String> {
         .map_err(|_| "no home".to_string())?;
     let dir = PathBuf::from(&home).join("Downloads");
     std::fs::create_dir_all(&dir).ok();
-    let now = model::now_ms();
-    let mut target = dir.join(base);
-    if target.exists() {
-        target = dir.join(format!("clipsync-{now}-{base}"));
-    }
+    // Keep the ORIGINAL filename. Re-downloading the same item overwrites it in place
+    // rather than piling up clipsync-<timestamp>-<name> copies.
+    let target = dir.join(base);
     std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
     Ok(target.display().to_string())
 }
