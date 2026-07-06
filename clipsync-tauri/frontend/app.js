@@ -5,9 +5,6 @@ const invoke = (c, a) => T.core.invoke(c, a);
 // settings window ("settings"). The settings window renders config-only.
 let IS_SETTINGS = false;
 try { IS_SETTINGS = T.window.getCurrentWindow().label === "settings"; } catch (e) {}
-// Windows uses the in-place config overlay (a 2nd WebView2 window blanks/hangs there);
-// macOS uses the standalone settings window. `html.win` is set by the platform script.
-const IS_WIN = document.documentElement.classList.contains("win");
 
 let tab = "clip";
 let search = "";
@@ -148,20 +145,11 @@ document.querySelectorAll(".seg-item").forEach((el) => el.onclick = () => {
 
 // config sheet
 const sheet = document.getElementById("sheet");
-// Open the config UI. macOS uses a standalone settings window (macOS-prefs style; the
-// settings window renders config inline at boot — see bottom of file). Windows uses the
-// IN-PLACE overlay in the main window, because a second WebView2 window renders blank and
-// hangs the app on Windows.
+// Open the config UI as a standalone settings window on BOTH platforms — a single
+// scrolling macOS-prefs-style page. The Windows blank/hang was a non-async command
+// deadlock (fixed: open_settings is now async), not the second window itself.
 function openConfigPanel() {
-  if (IS_WIN) {
-    (async () => {
-      try { const c = await invoke("get_config"); if (c) cfg = c; } catch (e) { console.error(e); }
-      try { applyConfigUI(); } catch (e) { console.error("config UI error:", e); }
-      sheet.classList.add("show");
-    })();
-  } else {
-    invoke("open_settings").catch(() => {});
-  }
+  invoke("open_settings").catch(() => {});
 }
 document.getElementById("openConfig").onclick = openConfigPanel;
 document.getElementById("closeConfig").onclick = () => {
@@ -727,6 +715,16 @@ async function tick() {
 }
 
 // boot
+if (IS_SETTINGS) {
+  // Standalone settings window. Set the classes SYNCHRONOUSLY (before any await) so it
+  // never flashes the main clipboard UI for a frame; html class too so the opaque window
+  // background applies (no vibrancy on this window). Esc closes the window.
+  document.documentElement.classList.add("settings-window");
+  document.body.classList.add("settings-window");
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); try { T.window.getCurrentWindow().close(); } catch (_) {} }
+  });
+}
 (async () => {
   try {
     const c = await invoke("get_config");
@@ -735,10 +733,6 @@ async function tick() {
     document.body.classList.toggle("popover", (c.panel_mode || "window") === "popover");
   } catch (e) { applyTheme("dark"); }
   if (IS_SETTINGS) {
-    // standalone settings window: render the config form inline, no clipboard UI.
-    // (html class too, so the opaque window background applies — this window has no vibrancy.)
-    document.documentElement.classList.add("settings-window");
-    document.body.classList.add("settings-window");
     try { applyConfigUI(); } catch (e) { console.error(e); }
     sheet.classList.add("show");
   }
