@@ -99,7 +99,7 @@ function renderList(st) {
       const badge = i.kind === "img"
         ? `<div class="badge img">${i.image ? `<img src="${esc(i.image)}"/>` : ""}</div>`
         : `<div class="badge ${i.kind}">${i.kind.toUpperCase()}</div>`;
-      const who = i.from_self ? "本机" : "远端";
+      const who = i.device || (i.from_self ? "本机" : "远端");
       return `<div class="card${i.pinned ? " pinned" : ""}" data-copy="${i.key}" title="${esc((i.title || "").slice(0, 500))}">${badge}<div class="card-main"><div class="card-title">${esc(i.title)}</div><div class="card-meta">${who} · ${rel(i.ts)}</div></div><div class="card-pin${i.pinned ? " on" : ""}" data-pin="${i.key}" title="${i.pinned ? "取消置顶" : "置顶"}">📌</div></div>`;
     }).join("");
     list.querySelectorAll("[data-copy]").forEach((el) => el.onclick = async () => {
@@ -122,7 +122,7 @@ function renderList(st) {
       const badge = isImg ? `<div class="badge img">${s.image ? `<img src="${esc(s.image)}"/>` : ""}</div>` : `<div class="badge file">📄</div>`;
       const st = s.status === "uploading" ? ` · <span class="stash-st up">⏳ 上传中</span>`
         : s.status === "failed" ? ` · <span class="stash-st fail">⚠️ 上传失败</span>` : "";
-      return `<div class="card">${badge}<div class="card-main"><div class="card-title">${esc(s.name)}</div><div class="card-meta">${human(s.size)} · ${rel(s.ts)}${st}</div></div><div class="card-act"><div class="card-btn primary" data-dl="${esc(s.id)}">下载</div><div class="card-btn" data-del="${esc(s.id)}">删除</div></div></div>`;
+      return `<div class="card">${badge}<div class="card-main"><div class="card-title">${esc(s.name)}</div><div class="card-meta">${human(s.size)} · ${esc(s.device || "设备")} · ${rel(s.ts)}${st}</div></div><div class="card-act"><div class="card-btn primary" data-dl="${esc(s.id)}">下载</div><div class="card-btn" data-del="${esc(s.id)}">删除</div></div></div>`;
     }).join("");
     list.querySelectorAll("[data-dl]").forEach((el) => el.onclick = async () => {
       try { const p = await invoke("download_stash", { id: el.dataset.dl }); toast("已保存到 " + p); } catch (e) { toast("下载失败：" + e); }
@@ -606,7 +606,7 @@ function nvRows() {
   const stash = (lastState.stash || []).slice().reverse();
   const clip = hist.map((i) => ({
     type: "clip", key: i.key, kind: nvClipKind(i.kind), badge: i.kind, pinned: !!i.pinned,
-    ts: i.ts, from_self: i.from_self, title: i.title,
+    ts: i.ts, from_self: i.from_self, device: i.device || "设备", title: i.title,
     // no separate preview line for clips — the 2-line clamped title carries the content
     // (showing title+preview was the same text twice). stash keeps its size/meta preview.
     preview: "", image: i.image || null,
@@ -616,18 +616,20 @@ function nvRows() {
     const tag = s.status === "uploading" ? " · ⏳上传中" : s.status === "failed" ? " · ⚠️上传失败" : "";
     return {
       type: "stash", id: s.id, kind: isImg ? "img" : "file", badge: isImg ? "img" : "file",
-      pinned: false, ts: s.ts, from_self: true, title: s.name, preview: human(s.size) + tag, image: s.image || null,
+      pinned: false, ts: s.ts, from_self: s.from_self, device: s.device || "设备",
+      title: s.name, preview: human(s.size) + tag, image: s.image || null,
     };
   });
   let rows;
-  switch (nvFilter) {
+  if (nvFilter.startsWith("dev:")) {
+    const dev = nvFilter.slice(4);
+    rows = clip.concat(stsh).filter((r) => r.device === dev);
+  } else switch (nvFilter) {
     case "pinned": rows = clip.filter((r) => r.pinned); break;
     case "text":   rows = clip.filter((r) => r.kind === "text"); break;
     case "url":    rows = clip.filter((r) => r.kind === "url"); break;
     case "img":    rows = clip.filter((r) => r.kind === "img"); break;
     case "stash":  rows = stsh; break;
-    case "self":   rows = clip.filter((r) => r.from_self); break;
-    case "remote": rows = clip.filter((r) => !r.from_self); break;
     default:       rows = clip.concat(stsh); break;   // all
   }
   const q = search.trim().toLowerCase();
@@ -641,7 +643,7 @@ function nvBadge(r) {
   return `<div class="badge ${r.badge}">${(r.badge || "txt").toUpperCase()}</div>`;
 }
 function nvRowHtml(r) {
-  const who = r.from_self ? "本机" : "远端";
+  const who = r.device || (r.from_self ? "本机" : "远端");
   const pv = r.preview ? `<div class="nv-pv">${esc(r.preview)}</div>` : "";
   const acts = r.type === "stash"
     ? `<div class="nv-acts"><div class="nv-ab primary" data-dl="${esc(r.id)}">下载</div><div class="nv-ab" data-del="${esc(r.id)}">删除</div></div>`
@@ -659,14 +661,29 @@ function nvUpdateCounts() {
   set("url", h.filter((i) => i.kind === "url").length);
   set("img", h.filter((i) => i.kind === "img").length);
   set("stash", s.length);
-  set("self", h.filter((i) => i.from_self).length);
-  set("remote", h.filter((i) => !i.from_self).length);
+}
+// Render the 设备 filter from the ACTUAL device names in history+stash (each filterable),
+// instead of a static 本机/远端.
+function renderNvDevices() {
+  const dv = document.getElementById("nvDevices");
+  if (!dv) return;
+  const counts = {};
+  (lastState.history || []).forEach((i) => { const d = i.device || "设备"; counts[d] = (counts[d] || 0) + 1; });
+  (lastState.stash || []).forEach((s) => { const d = s.device || "设备"; counts[d] = (counts[d] || 0) + 1; });
+  const names = Object.keys(counts).sort();
+  const grp = document.getElementById("nvDevGrp");
+  if (grp) grp.style.display = names.length ? "" : "none";
+  dv.innerHTML = names.map((n) =>
+    `<div class="nv-src" data-f="dev:${esc(n)}"><span class="nv-ic">🖥</span><span class="nv-n">${esc(n)}</span><span class="nv-c">${counts[n]}</span></div>`
+  ).join("");
 }
 
 function renderNotes() {
   const el = document.getElementById("nvList");
   if (!el) return;
   nvUpdateCounts();
+  renderNvDevices();
+  document.querySelectorAll("#nvSrcs .nv-src").forEach((x) => x.classList.toggle("active", x.dataset.f === nvFilter));
   const rows = nvRows();
   if (!rows.length) { el.innerHTML = `<div class="nv-empty">没有内容</div>`; return; }
   const showPin = (nvFilter === "all" || nvFilter === "pinned");
@@ -690,18 +707,15 @@ function renderNotes() {
   el.querySelectorAll("[data-srow]").forEach((row) => row.onclick = async () => { try { const p = await invoke("download_stash", { id: row.dataset.srow }); toast("已保存到 " + p); } catch (err) { toast("下载失败：" + err); } });
 }
 
-// one-time: render the 设备 sources (本机/远端) + wire sidebar filter clicks + search
+// one-time: wire sidebar filter clicks (delegated — device rows render dynamically from
+// the actual device names) + search.
 (function setupNotes() {
-  const dv = document.getElementById("nvDevices");
-  if (dv) {
-    dv.innerHTML =
-      `<div class="nv-src" data-f="self"><span class="nv-ic">💻</span><span class="nv-n">本机</span><span class="nv-c"></span></div>` +
-      `<div class="nv-src" data-f="remote"><span class="nv-ic">🖥</span><span class="nv-n">远端</span><span class="nv-c"></span></div>`;
-    const grp = document.getElementById("nvDevGrp"); if (grp) grp.style.display = "";
-  }
-  document.querySelectorAll("#nvSrcs .nv-src").forEach((el) => el.onclick = () => {
-    document.querySelectorAll("#nvSrcs .nv-src").forEach((x) => x.classList.toggle("active", x === el));
-    nvFilter = el.dataset.f; renderNotes();
+  const src = document.getElementById("nvSrcs");
+  if (src) src.addEventListener("click", (e) => {
+    const el = e.target.closest(".nv-src");
+    if (!el || !el.dataset.f) return;
+    nvFilter = el.dataset.f;
+    renderNotes();
   });
   const nvs = document.getElementById("nvSearch");
   if (nvs) nvs.oninput = (e) => { search = e.target.value; renderNotes(); };

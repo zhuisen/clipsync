@@ -112,6 +112,7 @@ struct ItemDto {
     key: u64,
     kind: String,
     from_self: bool,
+    device: String, // resolved originating-device name (label), not "本机/远端"
     ts: u64,
     title: String,
     image: Option<String>,
@@ -127,6 +128,8 @@ struct StashDto {
     ts: u64,
     image: Option<String>,
     status: String, // "synced" | "uploading" | "failed"
+    from_self: bool,
+    device: String, // resolved originating-device name (which device uploaded it)
 }
 
 #[derive(Serialize)]
@@ -221,6 +224,22 @@ fn set_login_item(_enable: bool) -> std::io::Result<()> {
 fn get_state(state: State<AppState>) -> StateDto {
     let history = state.history.lock().map(|v| v.clone()).unwrap_or_default();
     let stash = state.stash.lock().map(|v| v.clone()).unwrap_or_default();
+    // resolve a clip/stash origin (device_hex) to its device name, so the UI shows the
+    // actual device (e.g. "Windows-PC") instead of "本机/远端".
+    let devices = state.devices.lock().map(|v| v.clone()).unwrap_or_default();
+    let own_device = state.own_device.clone();
+    let own_name = if state.device.is_empty() { "本机".to_string() } else { state.device.clone() };
+    let name_of = |origin: &str| -> String {
+        if origin == own_device {
+            own_name.clone()
+        } else {
+            devices
+                .iter()
+                .find(|d| d.device_id == origin)
+                .map(|d| if d.label.is_empty() { "设备".to_string() } else { d.label.clone() })
+                .unwrap_or_else(|| "其它设备".to_string())
+        }
+    };
     let items = history
         .iter()
         .map(|h| {
@@ -229,6 +248,7 @@ fn get_state(state: State<AppState>) -> StateDto {
                     key: h.ts_ms,
                     kind: "img".into(),
                     from_self: h.from_self,
+                    device: name_of(&h.origin),
                     ts: h.ts_ms,
                     title: format!("图片 · {} KB", img.len() / 1024),
                     image: Some(data_url("image/png", img)),
@@ -240,6 +260,7 @@ fn get_state(state: State<AppState>) -> StateDto {
                     key: h.ts_ms,
                     kind: classify(&t).into(),
                     from_self: h.from_self,
+                    device: name_of(&h.origin),
                     ts: h.ts_ms,
                     title: t,
                     image: None,
@@ -267,6 +288,8 @@ fn get_state(state: State<AppState>) -> StateDto {
                 StashStatus::Failed => "failed",
             }
             .to_string(),
+            from_self: s.origin == own_device,
+            device: name_of(&s.origin),
         })
         .collect();
     StateDto {
