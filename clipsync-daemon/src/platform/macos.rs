@@ -159,10 +159,15 @@ impl Clipboard for MacosClipboard {
         }
     }
 
-    fn write_image(&self, png: &[u8], write_token: [u8; 16]) {
+    fn write_image(&self, png: &[u8], write_token: [u8; 16], expected_change: i64) -> bool {
         unsafe {
             let _pool: Id = msg_send![class!(NSAutoreleasePool), new];
             let pb = pasteboard();
+            let cc: isize = msg_send![pb, changeCount];
+            if cc as i64 != expected_change {
+                let _: () = msg_send![_pool, drain];
+                return false; // CAS: user copied since our decision — don't clobber
+            }
             let _: isize = msg_send![pb, clearContents];
 
             let png_type = nsstring(PNG_TYPE);
@@ -183,17 +188,22 @@ impl Clipboard for MacosClipboard {
             let _ok2: bool = msg_send![pb, setData: mdata forType: marker_type];
 
             let _: () = msg_send![_pool, drain];
+            true
         }
     }
 
-    fn write_rich(&self, text: &str, rtf: Option<&str>, write_token: [u8; 16]) {
+    fn write_rich(&self, text: &str, rtf: Option<&str>, write_token: [u8; 16], expected_change: i64) -> bool {
         let Some(rtf) = rtf else {
-            self.write_text(text, write_token);
-            return;
+            return self.write_text(text, write_token, expected_change);
         };
         unsafe {
             let _pool: Id = msg_send![class!(NSAutoreleasePool), new];
             let pb = pasteboard();
+            let cc: isize = msg_send![pb, changeCount];
+            if cc as i64 != expected_change {
+                let _: () = msg_send![_pool, drain];
+                return false;
+            }
             let _: isize = msg_send![pb, clearContents];
 
             let utf8 = nsstring(UTF8_TYPE);
@@ -220,13 +230,19 @@ impl Clipboard for MacosClipboard {
             let _ok2: bool = msg_send![pb, setData: data forType: marker_type];
 
             let _: () = msg_send![_pool, drain];
+            true
         }
     }
 
-    fn write_text(&self, text: &str, write_token: [u8; 16]) {
+    fn write_text(&self, text: &str, write_token: [u8; 16], expected_change: i64) -> bool {
         unsafe {
             let _pool: Id = msg_send![class!(NSAutoreleasePool), new];
             let pb = pasteboard();
+            let cc: isize = msg_send![pb, changeCount];
+            if cc as i64 != expected_change {
+                let _: () = msg_send![_pool, drain];
+                return false;
+            }
             let _: isize = msg_send![pb, clearContents];
 
             let utf8 = nsstring(UTF8_TYPE);
@@ -247,6 +263,7 @@ impl Clipboard for MacosClipboard {
             let _ok2: bool = msg_send![pb, setData: data forType: marker_type];
 
             let _: () = msg_send![_pool, drain];
+            true
         }
     }
 }

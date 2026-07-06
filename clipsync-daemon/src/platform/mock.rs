@@ -82,23 +82,31 @@ impl Clipboard for MockClipboard {
         }
     }
 
-    fn write_text(&self, text: &str, write_token: [u8; 16]) {
+    fn write_text(&self, text: &str, write_token: [u8; 16], expected_change: i64) -> bool {
         let mut g = self.inner.lock().unwrap();
+        if g.change != expected_change {
+            return false; // CAS: the clipboard changed since the caller decided to write
+        }
         g.change += 1;
         g.text = Some(text.to_string());
         g.image = None;
         g.concealed = false;
         g.transient = false;
         g.marker = Some(write_token);
+        true
     }
 
-    fn write_image(&self, png: &[u8], write_token: [u8; 16]) {
+    fn write_image(&self, png: &[u8], write_token: [u8; 16], expected_change: i64) -> bool {
         let mut g = self.inner.lock().unwrap();
+        if g.change != expected_change {
+            return false;
+        }
         g.change += 1;
         g.text = None;
         g.image = Some(png.to_vec());
         g.concealed = false;
         g.transient = false;
         g.marker = Some(write_token);
+        true
     }
 }

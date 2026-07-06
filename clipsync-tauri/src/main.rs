@@ -335,10 +335,13 @@ fn copy_item(state: State<AppState>, key: u64) {
         .and_then(|v| v.iter().find(|h| h.ts_ms == key).cloned());
     if let Some(item) = item {
         let token = crypto::random_bytes::<16>();
+        // user explicitly picked this item -> write unconditionally (pass the current
+        // change_count so the write-side CAS always passes).
+        let exp = state.clipboard.change_count();
         if let Some(t) = &item.text {
-            state.clipboard.write_rich(t, item.rtf.as_deref(), token);
+            state.clipboard.write_rich(t, item.rtf.as_deref(), token, exp);
         } else if let Some(img) = &item.image {
-            state.clipboard.write_image(img, token);
+            state.clipboard.write_image(img, token, exp);
         }
     }
 }
@@ -353,10 +356,11 @@ fn copy_item_plain(state: State<AppState>, key: u64) {
         .and_then(|v| v.iter().find(|h| h.ts_ms == key).cloned());
     if let Some(item) = item {
         let token = crypto::random_bytes::<16>();
+        let exp = state.clipboard.change_count();
         if let Some(t) = &item.text {
-            state.clipboard.write_text(t, token);
+            state.clipboard.write_text(t, token, exp);
         } else if let Some(img) = &item.image {
-            state.clipboard.write_image(img, token);
+            state.clipboard.write_image(img, token, exp);
         }
     }
 }

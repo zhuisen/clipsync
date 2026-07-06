@@ -321,14 +321,19 @@ impl Clipboard for WindowsClipboard {
         }
     }
 
-    fn write_rich(&self, text: &str, rtf: Option<&str>, write_token: [u8; 16]) {
+    fn write_rich(&self, text: &str, rtf: Option<&str>, write_token: [u8; 16], expected_change: i64) -> bool {
         let Some(rtf) = rtf else {
-            self.write_text(text, write_token);
-            return;
+            return self.write_text(text, write_token, expected_change);
         };
         unsafe {
             if !open_with_backoff() {
-                return;
+                return false;
+            }
+            // CAS: the user may have copied something during the backoff — abandon rather
+            // than EmptyClipboard over their fresh copy (the clip is already in history).
+            if GetClipboardSequenceNumber() as i64 != expected_change {
+                let _ = CloseClipboard();
+                return false;
             }
             let _ = EmptyClipboard();
             // CF_UNICODETEXT
@@ -345,13 +350,18 @@ impl Clipboard for WindowsClipboard {
             set_global(rtf_fmt(), rtf.as_bytes());
             set_global(marker_fmt(), &write_token);
             let _ = CloseClipboard();
+            true
         }
     }
 
-    fn write_text(&self, text: &str, write_token: [u8; 16]) {
+    fn write_text(&self, text: &str, write_token: [u8; 16], expected_change: i64) -> bool {
         unsafe {
             if !open_with_backoff() {
-                return;
+                return false;
+            }
+            if GetClipboardSequenceNumber() as i64 != expected_change {
+                let _ = CloseClipboard();
+                return false;
             }
             let _ = EmptyClipboard();
 
@@ -370,18 +380,23 @@ impl Clipboard for WindowsClipboard {
             set_global(marker_fmt(), &write_token);
 
             let _ = CloseClipboard();
+            true
         }
     }
 
-    fn write_image(&self, png: &[u8], write_token: [u8; 16]) {
+    fn write_image(&self, png: &[u8], write_token: [u8; 16], expected_change: i64) -> bool {
         // Build the CF_DIB before touching the clipboard (decode can fail) so we never
         // clear the clipboard for nothing.
         let Some(dib) = png_to_dib(png) else {
-            return;
+            return false;
         };
         unsafe {
             if !open_with_backoff() {
-                return;
+                return false;
+            }
+            if GetClipboardSequenceNumber() as i64 != expected_change {
+                let _ = CloseClipboard();
+                return false;
             }
             let _ = EmptyClipboard();
             // CF_DIB for universal paste; the registered "PNG" format for apps that
@@ -390,6 +405,7 @@ impl Clipboard for WindowsClipboard {
             set_global(png_fmt(), png);
             set_global(marker_fmt(), &write_token);
             let _ = CloseClipboard();
+            true
         }
     }
 }

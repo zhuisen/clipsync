@@ -28,14 +28,19 @@ pub struct ClipSnapshot {
 pub trait Clipboard: Send + Sync {
     fn change_count(&self) -> i64;
     fn snapshot(&self) -> ClipSnapshot;
-    /// Write text + tag it with our write_token (app-private pasteboard format).
-    fn write_text(&self, text: &str, write_token: [u8; 16]);
-    /// Write a PNG image + tag with write_token. Default: no-op (backends that
-    /// don't support image writes yet).
-    fn write_image(&self, _png: &[u8], _write_token: [u8; 16]) {}
-    /// Write text plus an optional RTF representation (preserves formatting) + tag
-    /// with write_token. Default: write plain text only (backends without rich support).
-    fn write_rich(&self, text: &str, _rtf: Option<&str>, write_token: [u8; 16]) {
-        self.write_text(text, write_token);
+    /// Write text + tag it with our write_token (app-private pasteboard format), but ONLY
+    /// if the clipboard's change counter still equals `expected_change` (checked while
+    /// holding the clipboard lock). If it differs, the user copied something between our
+    /// decision to write and now — ABANDON (return false) rather than destroying their
+    /// fresh copy. Returns true iff the write happened.
+    fn write_text(&self, text: &str, write_token: [u8; 16], expected_change: i64) -> bool;
+    /// Write a PNG image + tag with write_token (same CAS semantics). Default: no-op.
+    fn write_image(&self, _png: &[u8], _write_token: [u8; 16], _expected_change: i64) -> bool {
+        false
+    }
+    /// Write text plus an optional RTF representation (preserves formatting) + tag with
+    /// write_token (same CAS semantics). Default: plain text only.
+    fn write_rich(&self, text: &str, _rtf: Option<&str>, write_token: [u8; 16], expected_change: i64) -> bool {
+        self.write_text(text, write_token, expected_change)
     }
 }

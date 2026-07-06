@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 
 const RECENT_WRITES_CAP: usize = 8;
 const SEEN_CAP: usize = 1000;
-const MARKER_STRIP_SUPPRESS_MS: u64 = 500;
+const MARKER_STRIP_SUPPRESS_MS: u64 = 3_000;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const HISTORY_CAP: usize = 200;
@@ -326,6 +326,12 @@ struct State {
     /// clipboard — otherwise every reconnect re-writes the last synced clip and steals
     /// whatever the user just copied. Reset at each session start for safety.
     syncing: bool,
+    /// The clipboard currently holds LOCAL user content we have NOT broadcast (sensitive,
+    /// oversized, un-canonicalizable, or unreadable — anything poll_clipboard saw but
+    /// couldn't send). Remote clips must not overwrite it. Sticky (unlike the 3s grace):
+    /// stays true until the user's content IS broadcast or clipsync itself writes the
+    /// clipboard. Closes the "my copy silently disappears" class the grace window missed.
+    clipboard_local_unsynced: bool,
     /// Inbound chunked-stash reassembly buffers, keyed by stash id.
     incoming_chunks: HashMap<String, ChunkAccum>,
 }
@@ -392,6 +398,7 @@ pub async fn run(
         last_change: clipboard.change_count(),
         last_local_copy_at: 0,
         syncing: false,
+        clipboard_local_unsynced: false,
         incoming_chunks: HashMap::new(),
     };
 
@@ -638,6 +645,12 @@ fn poll_clipboard(
     if flag(flags, |f| f.paused.load(Ordering::Relaxed), false) {
         return None; // sync paused
     }
+    // Any user clipboard change is provisionally "unsynced local content" that remote clips
+    // must NOT overwrite — cleared below only when we successfully broadcast it or recognize
+    // it as our own write. This sticky flag outlives the 3s grace and covers every early-
+    // return path (sensitive / oversized / un-canonicalizable / unreadable) that the grace
+    // window missed, which is what let the hijack through.
+    st.clipboard_local_unsynced = true;
     if snap.concealed || snap.transient {
         debug!("skip sensitive clipboard content");
         return None;
@@ -667,7 +680,12 @@ fn poll_clipboard(
         let h = bundle_hash(&lf);
         let mut bundle = Bundle::text(&lf, now_ms());
         if let Some(r) = &snap.rtf {
-            bundle.formats.insert("text/rtf".to_string(), r.clone());
+            // Drop oversized RTF (Word/Excel embed images as base64 -> tens of MB): the
+            // frame would trip the relay's 16MB read limit and kill the connection, losing
+            // the whole clip. Plain text still syncs; embedded images sync via the image path.
+            if r.len() <= 1024 * 1024 {
+                bundle.formats.insert("text/rtf".to_string(), r.clone());
+            }
         }
         let item = HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: Some(lf.clone()), image: None, pinned: false, rtf: snap.rtf };
         (bundle, h, item)
@@ -681,12 +699,14 @@ fn poll_clipboard(
     };
 
     if st.is_own_write(snap.our_marker, &hash) {
+        st.clipboard_local_unsynced = false; // our own write = synced remote content, not unsynced local
         debug!("loop-guard: own write, not broadcasting");
         return None;
     }
 
     let frame = make_event(st, &bundle)?;
     st.last_local_copy_at = now_ms(); // protect clipboard from remote overwrites for a grace window
+    st.clipboard_local_unsynced = false; // successfully broadcast -> the local content is now synced
     push_history(history, hist, current_cap(flags), current_autoclean(flags));
     info!("broadcast local clip (seq={})", st.seq);
     Some(frame)
@@ -946,18 +966,26 @@ fn apply_event(
     // history-only (don't touch the live clipboard) when EITHER the user just copied
     // (grace) OR we're replaying a reconnect snapshot (syncing) — a catch-up clip must
     // never steal the clipboard the user is currently using.
-    let history_only = in_grace || st.syncing;
+    let history_only = in_grace || st.syncing || st.clipboard_local_unsynced;
 
     if bundle.is_image() {
         if let Some(png) = bundle.image_png_bytes() {
             push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: None, image: Some(png.clone()), pinned: false, rtf: None }, current_cap(flags), current_autoclean(flags));
-            if history_only {
-                debug!(from = %ev.origin, "remote image -> history only (grace/sync-barrier)");
+            // respect the image-sync toggle on inbound too (was outbound-only): don't write
+            // a remote image to the live clipboard when image sync is off.
+            let img_off = !flag(flags, |f| f.image_sync.load(std::sync::atomic::Ordering::Relaxed), true);
+            if history_only || img_off {
+                debug!(from = %ev.origin, "remote image -> history only (grace/sync-barrier/image-off)");
             } else {
                 let token = crypto::random_bytes::<16>();
-                st.record_write(token, bundle_hash_bytes(&png));
-                clip.write_image(&png, token);
-                info!(from = %ev.origin, "applied remote image clip");
+                if clip.write_image(&png, token, st.last_change) {
+                    st.record_write(token, bundle_hash_bytes(&png));
+                    st.last_change = clip.change_count(); // our own write; don't re-detect it
+                    st.clipboard_local_unsynced = false;
+                    info!(from = %ev.origin, "applied remote image clip");
+                } else {
+                    debug!(from = %ev.origin, "image write abandoned (local copy landed first); kept in history");
+                }
             }
         }
     } else if let Some(text) = bundle.text_plain() {
@@ -974,9 +1002,14 @@ fn apply_event(
             debug!(from = %ev.origin, bytes = text.len(), "remote text -> history only (grace/sync-barrier)");
         } else {
             let token = crypto::random_bytes::<16>();
-            st.record_write(token, bundle_hash(text));
-            clip.write_rich(text, rtf, token);
-            info!(from = %ev.origin, bytes = text.len(), "applied remote text clip");
+            if clip.write_rich(text, rtf, token, st.last_change) {
+                st.record_write(token, bundle_hash(text));
+                st.last_change = clip.change_count(); // our own write; don't re-detect it
+                st.clipboard_local_unsynced = false;
+                info!(from = %ev.origin, bytes = text.len(), "applied remote text clip");
+            } else {
+                debug!(from = %ev.origin, "text write abandoned (local copy landed first); kept in history");
+            }
         }
     }
     Ok(())
@@ -1030,6 +1063,7 @@ mod tests {
             last_change: 0,
             last_local_copy_at: 0,
             syncing: false,
+            clipboard_local_unsynced: false,
             incoming_chunks: HashMap::new(),
         }
     }
@@ -1065,5 +1099,25 @@ mod tests {
         recv.syncing = false;
         apply_event(&mut recv, &clip, &history, &None, clip_event(&mut sender, "live clip")).unwrap();
         assert_eq!(clip.current().as_deref(), Some("live clip"), "a live (post-barrier) clip writes the clipboard");
+    }
+
+    // Regression: the write-side CAS abandons a remote write when the user copied something
+    // AFTER apply_event decided to write (the Windows TOCTOU) — the fresh copy survives.
+    #[test]
+    fn remote_write_abandoned_when_local_copy_landed_first() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [9u8; 32];
+        let mut sender = test_state(gk, [1u8; 16]);
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut recv = test_state(gk, [2u8; 16]);
+
+        recv.last_change = 0; // engine decided to write based on change=0
+        clip.user_copy("user's fresh copy", false, false); // ...but the user copies first (change -> 1)
+
+        apply_event(&mut recv, &clip, &history, &None, clip_event(&mut sender, "stale remote clip")).unwrap();
+
+        assert_eq!(clip.current().as_deref(), Some("user's fresh copy"), "CAS must abandon the write; the fresh copy survives");
+        assert_eq!(history.as_ref().unwrap().lock().unwrap().len(), 1, "the remote clip is still recorded in history");
     }
 }
