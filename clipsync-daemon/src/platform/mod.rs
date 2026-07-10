@@ -25,22 +25,46 @@ pub struct ClipSnapshot {
     pub our_marker: Option<[u8; 16]>,
 }
 
+/// Result of a clipboard write attempt. Three states, deliberately distinct: the engine
+/// treats "someone else changed the clipboard" (Abandoned) very differently from "the write
+/// did not happen" (Failed) — conflating them (as a bare `bool`/`Option` did) either reopens
+/// the cross-instance loop or wrongly suppresses a later re-apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// The write succeeded. Carries the clipboard sequence number / changeCount observed
+    /// immediately AFTER the write, so the engine records `last_change` without a racy
+    /// re-read (the gap between CloseClipboard and a separate read is a TOCTOU window
+    /// where a fresh user copy's bump could be silently absorbed and then never detected).
+    Written(i64),
+    /// CAS abandon: the clipboard's counter changed between our decision to write and the
+    /// write itself (the user copied, or a second instance sharing this OS clipboard wrote
+    /// first). We did NOT clobber it. The clipboard now holds *something* — the engine
+    /// re-derives exactly what on the next poll, so a bounce-back is still recognised.
+    Abandoned,
+    /// The write itself failed (couldn't open the clipboard, or SetClipboardData failed).
+    /// Nothing was placed and the live clipboard is unchanged / unknown — the engine must
+    /// NOT record this content as current, or a later re-apply would be wrongly skipped.
+    Failed,
+}
+
 pub trait Clipboard: Send + Sync {
     fn change_count(&self) -> i64;
     fn snapshot(&self) -> ClipSnapshot;
     /// Write text + tag it with our write_token (app-private pasteboard format), but ONLY
     /// if the clipboard's change counter still equals `expected_change` (checked while
     /// holding the clipboard lock). If it differs, the user copied something between our
-    /// decision to write and now — ABANDON (return false) rather than destroying their
-    /// fresh copy. Returns true iff the write happened.
-    fn write_text(&self, text: &str, write_token: [u8; 16], expected_change: i64) -> bool;
+    /// decision to write and now — ABANDON (return `None`) rather than destroying their
+    /// fresh copy.
+    ///
+    /// See [`WriteOutcome`] for the three-state result.
+    fn write_text(&self, text: &str, write_token: [u8; 16], expected_change: i64) -> WriteOutcome;
     /// Write a PNG image + tag with write_token (same CAS semantics). Default: no-op.
-    fn write_image(&self, _png: &[u8], _write_token: [u8; 16], _expected_change: i64) -> bool {
-        false
+    fn write_image(&self, _png: &[u8], _write_token: [u8; 16], _expected_change: i64) -> WriteOutcome {
+        WriteOutcome::Failed
     }
     /// Write text plus an optional RTF representation (preserves formatting) + tag with
     /// write_token (same CAS semantics). Default: plain text only.
-    fn write_rich(&self, text: &str, _rtf: Option<&str>, write_token: [u8; 16], expected_change: i64) -> bool {
+    fn write_rich(&self, text: &str, _rtf: Option<&str>, write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
         self.write_text(text, write_token, expected_change)
     }
 }

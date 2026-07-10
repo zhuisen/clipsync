@@ -5,7 +5,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !define APPNAME "Clipsync"
-!define APPVER "0.2.8"
+!define APPVER "0.2.9"
 !define EXE "clipsync.exe"
 
 Name "${APPNAME}"
@@ -30,6 +30,13 @@ ShowUninstDetails show
 !insertmacro MUI_LANGUAGE "English"
 
 Section "Install"
+  ; Kill any running instance BEFORE copying files. Otherwise an update leaves the old
+  ; build running: the single-instance guard then makes the freshly-launched new version
+  ; exit and hand control back to the stale one (the "old instance never dies after update"
+  ; case behind the multi-instance clipboard loop). Force-kill is safe — history is
+  ; persisted continuously, there is no unsaved state. taskkill is built into Windows.
+  nsExec::Exec 'taskkill /F /IM "${EXE}"'
+  Sleep 500
   SetOutPath "$INSTDIR"
   File "/oname=${EXE}" "${ROOT}/target/x86_64-pc-windows-msvc/release/clipsync-tauri.exe"
   CreateDirectory "$SMPROGRAMS\${APPNAME}"
@@ -47,6 +54,8 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
+  nsExec::Exec 'taskkill /F /IM "${EXE}"'
+  Sleep 500
   Delete "$INSTDIR\${EXE}"
   Delete "$INSTDIR\uninstall.exe"
   Delete "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk"

@@ -143,6 +143,56 @@ pub fn bundle_hash_bytes(b: &[u8]) -> String {
     to_hex(blake3::hash(b).as_bytes())
 }
 
+/// Max decoded image size. A few-KB PNG can decode to gigabytes of raw RGBA (a
+/// decompression bomb), so `MAX_IMAGE_BYTES` on the *compressed* stream is not enough —
+/// we also bound the pixel count before any full decode. 64 MP ⇒ ≤256 MB decoded RGBA,
+/// comfortably above any real multi-monitor high-DPI screenshot.
+pub const MAX_IMAGE_PIXELS: u64 = 8192 * 8192;
+
+/// Read ONLY the PNG header (IHDR) and report whether the image is a decodable PNG within
+/// [`MAX_IMAGE_PIXELS`], WITHOUT decoding the pixels. Guards every full-decode entry point
+/// (fingerprinting and the Windows CF_DIB conversion) against decompression bombs.
+pub fn png_within_limits(png: &[u8]) -> bool {
+    use image::ImageDecoder;
+    match image::codecs::png::PngDecoder::new(std::io::Cursor::new(png)) {
+        Ok(dec) => {
+            let (w, h) = dec.dimensions();
+            (w as u64) * (h as u64) <= MAX_IMAGE_PIXELS
+        }
+        Err(_) => false,
+    }
+}
+
+/// Canonical *pixel-level* fingerprint of a PNG image: BLAKE3 over a version tag,
+/// width, height and the RGB planes — **alpha is deliberately ignored**.
+///
+/// The loop guard used to hash the raw PNG bytes, but a PNG that round-trips
+/// through the Windows clipboard comes back as CF_DIB and is re-encoded to a
+/// *different* byte stream (`dib_to_png`), so a byte hash of the read-back image
+/// never matches the byte hash of what we wrote → the clip is misread as a fresh
+/// user copy and re-broadcast → infinite image ping-pong across devices.
+///
+/// Hashing decoded pixels makes the fingerprint invariant to PNG/DIB re-encoding.
+/// Alpha is dropped because the 32bpp `BI_RGB` DIB round-trip flattens transparency
+/// (the `image` BMP decoder discards the 4th byte → alpha becomes 255), so an
+/// alpha-sensitive fingerprint would still drift between platforms.
+pub fn image_fp(png: &[u8]) -> Option<String> {
+    if !png_within_limits(png) {
+        return None; // oversized / undecodable — fall back to the byte hash (content_fp)
+    }
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"clipsync:image-content:v1\0");
+    hasher.update(&w.to_be_bytes());
+    hasher.update(&h.to_be_bytes());
+    for p in rgba.pixels() {
+        hasher.update(&p.0[..3]); // R,G,B — ignore alpha
+    }
+    Some(to_hex(hasher.finalize().as_bytes()))
+}
+
 // ---------- canonical bundle (plaintext, encrypted) ----------
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -195,6 +245,21 @@ impl Bundle {
         self.formats
             .get("image/png")
             .and_then(|b| STANDARD.decode(b).ok())
+    }
+
+    /// Canonical content fingerprint used by the loop guard / receiver de-dup.
+    /// Images use the pixel-level [`image_fp`] (invariant to PNG/DIB re-encoding);
+    /// text uses [`bundle_hash`] over the already-canonicalized (LF) text. Both are
+    /// stable across a clipboard round-trip, so a clip we just applied is recognised
+    /// when it bounces back and is never re-broadcast. Falls back to the byte hash
+    /// only if an image fails to decode (never `None`).
+    pub fn content_fp(&self) -> String {
+        if let Some(png) = self.image_png_bytes() {
+            if let Some(fp) = image_fp(&png) {
+                return fp;
+            }
+        }
+        self.bundle_hash.clone()
     }
 
     pub fn to_plaintext_bytes(&self) -> Vec<u8> {

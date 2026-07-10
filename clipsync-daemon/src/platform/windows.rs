@@ -7,11 +7,11 @@
 //! skip. `::windows::` paths are used so the `windows` crate is unambiguous
 //! relative to this module's name.
 
-use super::{ClipSnapshot, Clipboard};
+use super::{ClipSnapshot, Clipboard, WriteOutcome};
 use std::sync::OnceLock;
 use std::time::Duration;
 use ::windows::core::PCWSTR;
-use ::windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use ::windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use ::windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -121,18 +121,53 @@ unsafe fn read_dword(fmt: u32) -> Option<u32> {
 }
 
 /// Write one clipboard format from a byte slice. MUST be called with the clipboard
-/// already open + emptied; ownership of the HGLOBAL transfers to the system.
-unsafe fn set_global(fmt: u32, bytes: &[u8]) {
+/// already open + emptied. Returns whether `SetClipboardData` actually succeeded —
+/// the old version discarded every error and unconditionally reported success, so a
+/// silently-failed write (e.g. NULL clipboard owner after `OpenClipboard(NULL)`) was
+/// indistinguishable from a real one and the marker could go unwritten. On failure
+/// `SetClipboardData` does NOT take ownership of the HGLOBAL, so we free it here to
+/// avoid leaking a handle on every failed write.
+unsafe fn set_global(fmt: u32, bytes: &[u8]) -> bool {
     if bytes.is_empty() {
-        return;
+        return false;
     }
-    if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
-        let ptr = GlobalLock(hg) as *mut u8;
-        if !ptr.is_null() {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-            let _ = GlobalUnlock(hg);
-            let _ = SetClipboardData(fmt, HANDLE(hg.0));
-        }
+    let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
+        return false;
+    };
+    let ptr = GlobalLock(hg) as *mut u8;
+    if ptr.is_null() {
+        let _ = GlobalFree(hg);
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+    let _ = GlobalUnlock(hg);
+    if SetClipboardData(fmt, HANDLE(hg.0)).is_ok() {
+        true // ownership transferred to the system
+    } else {
+        let _ = GlobalFree(hg); // ownership NOT transferred on failure
+        false
+    }
+}
+
+/// Write UTF-16 text as CF_UNICODETEXT. Returns whether `SetClipboardData` succeeded;
+/// frees the HGLOBAL on failure (ownership only transfers on success).
+unsafe fn set_text_utf16(text: &str) -> bool {
+    let w = wide(text);
+    let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) else {
+        return false;
+    };
+    let ptr = GlobalLock(hg) as *mut u16;
+    if ptr.is_null() {
+        let _ = GlobalFree(hg);
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(w.as_ptr(), ptr, w.len());
+    let _ = GlobalUnlock(hg);
+    if SetClipboardData(CF_UNICODETEXT, HANDLE(hg.0)).is_ok() {
+        true
+    } else {
+        let _ = GlobalFree(hg);
+        false
     }
 }
 
@@ -179,6 +214,9 @@ fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
 /// Decode PNG and build a 32bpp bottom-up BGRA CF_DIB so any Windows app (Paint,
 /// Word, ...) can paste a received image.
 fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
+    if !crate::model::png_within_limits(png) {
+        return None; // reject decompression bombs before the full decode + DIB allocation
+    }
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width(), rgba.height());
@@ -262,8 +300,12 @@ impl Clipboard for WindowsClipboard {
                     let hg = HGLOBAL(h.0);
                     let ptr = GlobalLock(hg) as *const u16;
                     if !ptr.is_null() {
+                        // Bound the NUL scan by the actual allocation (GlobalSize/2 u16 units),
+                        // not just MAX_CHARS: a malformed HGLOBAL with no NUL terminator inside
+                        // its size would otherwise be read past its end (out-of-bounds read).
+                        let cap = MAX_CHARS.min(GlobalSize(hg) / 2);
                         let mut len = 0usize;
-                        while len < MAX_CHARS && *ptr.add(len) != 0 {
+                        while len < cap && *ptr.add(len) != 0 {
                             len += 1;
                         }
                         let slice = std::slice::from_raw_parts(ptr, len);
@@ -285,11 +327,13 @@ impl Clipboard for WindowsClipboard {
                     let hg = HGLOBAL(h.0);
                     let size = GlobalSize(hg);
                     let ptr = GlobalLock(hg) as *const u8;
-                    if !ptr.is_null() && size >= 16 {
-                        let mut buf = [0u8; 16];
-                        std::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), 16);
-                        our_marker = Some(buf);
-                        let _ = GlobalUnlock(hg);
+                    if !ptr.is_null() {
+                        if size >= 16 {
+                            let mut buf = [0u8; 16];
+                            std::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), 16);
+                            our_marker = Some(buf);
+                        }
+                        let _ = GlobalUnlock(hg); // always unlock a successful lock (was skipped for size<16)
                     }
                 }
             }
@@ -321,91 +365,77 @@ impl Clipboard for WindowsClipboard {
         }
     }
 
-    fn write_rich(&self, text: &str, rtf: Option<&str>, write_token: [u8; 16], expected_change: i64) -> bool {
+    fn write_rich(&self, text: &str, rtf: Option<&str>, write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
         let Some(rtf) = rtf else {
             return self.write_text(text, write_token, expected_change);
         };
         unsafe {
             if !open_with_backoff() {
-                return false;
+                return WriteOutcome::Failed;
             }
             // CAS: the user may have copied something during the backoff — abandon rather
             // than EmptyClipboard over their fresh copy (the clip is already in history).
             if GetClipboardSequenceNumber() as i64 != expected_change {
                 let _ = CloseClipboard();
-                return false;
+                return WriteOutcome::Abandoned;
             }
             let _ = EmptyClipboard();
-            // CF_UNICODETEXT
-            let w = wide(text);
-            if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
-                let ptr = GlobalLock(hg) as *mut u16;
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(w.as_ptr(), ptr, w.len());
-                    let _ = GlobalUnlock(hg);
-                    let _ = SetClipboardData(CF_UNICODETEXT, HANDLE(hg.0));
-                }
-            }
+            let ok_text = set_text_utf16(text);
             // "Rich Text Format" is raw RTF bytes (ASCII)
-            set_global(rtf_fmt(), rtf.as_bytes());
-            set_global(marker_fmt(), &write_token);
+            let _ = set_global(rtf_fmt(), rtf.as_bytes());
+            let _ = set_global(marker_fmt(), &write_token);
+            // Read our own post-write sequence WHILE still holding the clipboard lock, before
+            // CloseClipboard — otherwise a user copy in the Close→read gap gets absorbed into
+            // last_change and that copy is never re-detected. Written only if the primary landed.
+            let seq = GetClipboardSequenceNumber() as i64;
             let _ = CloseClipboard();
-            true
+            if ok_text { WriteOutcome::Written(seq) } else { WriteOutcome::Failed }
         }
     }
 
-    fn write_text(&self, text: &str, write_token: [u8; 16], expected_change: i64) -> bool {
+    fn write_text(&self, text: &str, write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
         unsafe {
             if !open_with_backoff() {
-                return false;
+                return WriteOutcome::Failed;
             }
             if GetClipboardSequenceNumber() as i64 != expected_change {
                 let _ = CloseClipboard();
-                return false;
+                return WriteOutcome::Abandoned;
             }
             let _ = EmptyClipboard();
-
-            // CF_UNICODETEXT
-            let w = wide(text);
-            if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
-                let ptr = GlobalLock(hg) as *mut u16;
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(w.as_ptr(), ptr, w.len());
-                    let _ = GlobalUnlock(hg);
-                    let _ = SetClipboardData(CF_UNICODETEXT, HANDLE(hg.0));
-                }
-            }
-
-            // app-private write-token marker
-            set_global(marker_fmt(), &write_token);
-
+            let ok_text = set_text_utf16(text);
+            // app-private write-token marker (loop-guard fast path; non-fatal if it fails)
+            let _ = set_global(marker_fmt(), &write_token);
+            let seq = GetClipboardSequenceNumber() as i64; // read while still holding the lock
             let _ = CloseClipboard();
-            true
+            if ok_text { WriteOutcome::Written(seq) } else { WriteOutcome::Failed }
         }
     }
 
-    fn write_image(&self, png: &[u8], write_token: [u8; 16], expected_change: i64) -> bool {
+    fn write_image(&self, png: &[u8], write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
         // Build the CF_DIB before touching the clipboard (decode can fail) so we never
         // clear the clipboard for nothing.
         let Some(dib) = png_to_dib(png) else {
-            return false;
+            return WriteOutcome::Failed;
         };
         unsafe {
             if !open_with_backoff() {
-                return false;
+                return WriteOutcome::Failed;
             }
             if GetClipboardSequenceNumber() as i64 != expected_change {
                 let _ = CloseClipboard();
-                return false;
+                return WriteOutcome::Abandoned;
             }
             let _ = EmptyClipboard();
             // CF_DIB for universal paste; the registered "PNG" format for apps that
             // prefer lossless; plus our write-token marker (loop guard).
-            set_global(CF_DIB, &dib);
-            set_global(png_fmt(), png);
-            set_global(marker_fmt(), &write_token);
+            let ok_dib = set_global(CF_DIB, &dib);
+            let ok_png = set_global(png_fmt(), png);
+            let _ = set_global(marker_fmt(), &write_token);
+            let seq = GetClipboardSequenceNumber() as i64; // read while still holding the lock
             let _ = CloseClipboard();
-            true
+            // Written if either pasteable image format landed.
+            if ok_dib || ok_png { WriteOutcome::Written(seq) } else { WriteOutcome::Failed }
         }
     }
 }

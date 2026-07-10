@@ -3,7 +3,7 @@
 //! (clears our marker); `write_text` (trait) simulates the daemon applying a
 //! remote clip (sets our marker so the poll loop won't echo it back).
 
-use super::{ClipSnapshot, Clipboard};
+use super::{ClipSnapshot, Clipboard, WriteOutcome};
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -82,10 +82,10 @@ impl Clipboard for MockClipboard {
         }
     }
 
-    fn write_text(&self, text: &str, write_token: [u8; 16], expected_change: i64) -> bool {
+    fn write_text(&self, text: &str, write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
         let mut g = self.inner.lock().unwrap();
         if g.change != expected_change {
-            return false; // CAS: the clipboard changed since the caller decided to write
+            return WriteOutcome::Abandoned; // CAS: the clipboard changed since the caller decided to write
         }
         g.change += 1;
         g.text = Some(text.to_string());
@@ -93,13 +93,13 @@ impl Clipboard for MockClipboard {
         g.concealed = false;
         g.transient = false;
         g.marker = Some(write_token);
-        true
+        WriteOutcome::Written(g.change)
     }
 
-    fn write_image(&self, png: &[u8], write_token: [u8; 16], expected_change: i64) -> bool {
+    fn write_image(&self, png: &[u8], write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
         let mut g = self.inner.lock().unwrap();
         if g.change != expected_change {
-            return false;
+            return WriteOutcome::Abandoned;
         }
         g.change += 1;
         g.text = None;
@@ -107,6 +107,6 @@ impl Clipboard for MockClipboard {
         g.concealed = false;
         g.transient = false;
         g.marker = Some(write_token);
-        true
+        WriteOutcome::Written(g.change)
     }
 }

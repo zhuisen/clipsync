@@ -2,7 +2,7 @@
 //! Writes tag content with an app-private pasteboard type carrying our 16B
 //! write-token so the poll loop can recognise its own writes (loop guard).
 
-use super::{ClipSnapshot, Clipboard};
+use super::{ClipSnapshot, Clipboard, WriteOutcome};
 use objc::runtime::Object;
 use objc::{class, msg_send, sel, sel_impl};
 use std::ffi::{CStr, CString};
@@ -159,14 +159,14 @@ impl Clipboard for MacosClipboard {
         }
     }
 
-    fn write_image(&self, png: &[u8], write_token: [u8; 16], expected_change: i64) -> bool {
+    fn write_image(&self, png: &[u8], write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
         unsafe {
             let _pool: Id = msg_send![class!(NSAutoreleasePool), new];
             let pb = pasteboard();
             let cc: isize = msg_send![pb, changeCount];
             if cc as i64 != expected_change {
                 let _: () = msg_send![_pool, drain];
-                return false; // CAS: user copied since our decision — don't clobber
+                return WriteOutcome::Abandoned; // CAS: user copied since our decision — don't clobber
             }
             let _: isize = msg_send![pb, clearContents];
 
@@ -175,12 +175,15 @@ impl Clipboard for MacosClipboard {
             let arr: Id = msg_send![class!(NSMutableArray), array];
             let _: () = msg_send![arr, addObject: png_type];
             let _: () = msg_send![arr, addObject: marker_type];
-            let _: isize = msg_send![pb, declareTypes: arr owner: std::ptr::null_mut::<Object>()];
+            // declareTypes returns the new changeCount — our ownership generation, captured
+            // atomically at declaration (setString/setData below don't bump it further). Use
+            // it instead of a late changeCount read that could absorb a racing user copy.
+            let gen: isize = msg_send![pb, declareTypes: arr owner: std::ptr::null_mut::<Object>()];
 
             let img_data: Id = msg_send![class!(NSData),
                 dataWithBytes: png.as_ptr() as *const c_void
                 length: png.len()];
-            let _ok: bool = msg_send![pb, setData: img_data forType: png_type];
+            let ok: bool = msg_send![pb, setData: img_data forType: png_type];
 
             let mdata: Id = msg_send![class!(NSData),
                 dataWithBytes: write_token.as_ptr() as *const c_void
@@ -188,11 +191,12 @@ impl Clipboard for MacosClipboard {
             let _ok2: bool = msg_send![pb, setData: mdata forType: marker_type];
 
             let _: () = msg_send![_pool, drain];
-            true
+            // Report success only if the primary format actually landed.
+            if ok { WriteOutcome::Written(gen as i64) } else { WriteOutcome::Failed }
         }
     }
 
-    fn write_rich(&self, text: &str, rtf: Option<&str>, write_token: [u8; 16], expected_change: i64) -> bool {
+    fn write_rich(&self, text: &str, rtf: Option<&str>, write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
         let Some(rtf) = rtf else {
             return self.write_text(text, write_token, expected_change);
         };
@@ -202,7 +206,7 @@ impl Clipboard for MacosClipboard {
             let cc: isize = msg_send![pb, changeCount];
             if cc as i64 != expected_change {
                 let _: () = msg_send![_pool, drain];
-                return false;
+                return WriteOutcome::Abandoned;
             }
             let _: isize = msg_send![pb, clearContents];
 
@@ -213,10 +217,13 @@ impl Clipboard for MacosClipboard {
             let _: () = msg_send![arr, addObject: utf8];
             let _: () = msg_send![arr, addObject: rtf_type];
             let _: () = msg_send![arr, addObject: marker_type];
-            let _: isize = msg_send![pb, declareTypes: arr owner: std::ptr::null_mut::<Object>()];
+            // declareTypes returns the new changeCount — our ownership generation, captured
+            // atomically at declaration (setString/setData below don't bump it further). Use
+            // it instead of a late changeCount read that could absorb a racing user copy.
+            let gen: isize = msg_send![pb, declareTypes: arr owner: std::ptr::null_mut::<Object>()];
 
             let s = nsstring(text);
-            let _ok: bool = msg_send![pb, setString: s forType: utf8];
+            let ok: bool = msg_send![pb, setString: s forType: utf8];
 
             let rtf_bytes = rtf.as_bytes();
             let rdata: Id = msg_send![class!(NSData),
@@ -230,18 +237,19 @@ impl Clipboard for MacosClipboard {
             let _ok2: bool = msg_send![pb, setData: data forType: marker_type];
 
             let _: () = msg_send![_pool, drain];
-            true
+            // Report success only if the primary format actually landed.
+            if ok { WriteOutcome::Written(gen as i64) } else { WriteOutcome::Failed }
         }
     }
 
-    fn write_text(&self, text: &str, write_token: [u8; 16], expected_change: i64) -> bool {
+    fn write_text(&self, text: &str, write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
         unsafe {
             let _pool: Id = msg_send![class!(NSAutoreleasePool), new];
             let pb = pasteboard();
             let cc: isize = msg_send![pb, changeCount];
             if cc as i64 != expected_change {
                 let _: () = msg_send![_pool, drain];
-                return false;
+                return WriteOutcome::Abandoned;
             }
             let _: isize = msg_send![pb, clearContents];
 
@@ -252,10 +260,13 @@ impl Clipboard for MacosClipboard {
             let arr: Id = msg_send![class!(NSMutableArray), array];
             let _: () = msg_send![arr, addObject: utf8];
             let _: () = msg_send![arr, addObject: marker_type];
-            let _: isize = msg_send![pb, declareTypes: arr owner: std::ptr::null_mut::<Object>()];
+            // declareTypes returns the new changeCount — our ownership generation, captured
+            // atomically at declaration (setString/setData below don't bump it further). Use
+            // it instead of a late changeCount read that could absorb a racing user copy.
+            let gen: isize = msg_send![pb, declareTypes: arr owner: std::ptr::null_mut::<Object>()];
 
             let s = nsstring(text);
-            let _ok: bool = msg_send![pb, setString: s forType: utf8];
+            let ok: bool = msg_send![pb, setString: s forType: utf8];
 
             let data: Id = msg_send![class!(NSData),
                 dataWithBytes: write_token.as_ptr() as *const c_void
@@ -263,7 +274,8 @@ impl Clipboard for MacosClipboard {
             let _ok2: bool = msg_send![pb, setData: data forType: marker_type];
 
             let _: () = msg_send![_pool, drain];
-            true
+            // Report success only if the primary format actually landed.
+            if ok { WriteOutcome::Written(gen as i64) } else { WriteOutcome::Failed }
         }
     }
 }

@@ -4,7 +4,7 @@
 
 use crate::crypto::{self, SubKeys};
 use crate::model::*;
-use crate::platform::Clipboard;
+use crate::platform::{Clipboard, WriteOutcome};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -16,7 +16,13 @@ use tracing::{debug, info, warn};
 
 const RECENT_WRITES_CAP: usize = 8;
 const SEEN_CAP: usize = 1000;
-const MARKER_STRIP_SUPPRESS_MS: u64 = 3_000;
+/// How long after WE last put content on the clipboard a re-observation of that same
+/// content is treated as a bounce-back (OS re-copy that stripped our marker + re-encoded
+/// the image) and suppressed, rather than a fresh user copy. Bounded, NOT permanent: the
+/// spec requires that deliberately re-copying the same content later still syncs, so past
+/// this window `fp == current` no longer suppresses. Long enough to cover the ~1/s image
+/// bounce loop; a rare delayed bounce past it costs at most one extra broadcast, not a loop.
+const CURRENT_FP_WINDOW_MS: u64 = 5_000;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const HISTORY_CAP: usize = 200;
@@ -332,6 +338,14 @@ struct State {
     /// stays true until the user's content IS broadcast or clipsync itself writes the
     /// clipboard. Closes the "my copy silently disappears" class the grace window missed.
     clipboard_local_unsynced: bool,
+    /// Canonical fingerprint (pixel-level for images, canonical text hash for text) of the
+    /// content we last put on / observed on the live clipboard, plus the timestamp we did so.
+    /// The loop guard: a freshly-observed clip whose fingerprint equals this WITHIN
+    /// `CURRENT_FP_WINDOW_MS` is a bounce-back (the OS re-wrote the same content, stripping
+    /// our marker and re-encoding the image) and is not re-broadcast. A single current value
+    /// (not a set) so X→Y→X still broadcasts the second X (current is Y); time-bounded so a
+    /// deliberate re-copy of the same content later still syncs (spec requirement).
+    current_content_fp: Option<(String, u64)>,
     /// Inbound chunked-stash reassembly buffers, keyed by stash id.
     incoming_chunks: HashMap<String, ChunkAccum>,
 }
@@ -355,16 +369,36 @@ impl State {
         }
     }
 
-    fn is_own_write(&self, snap_marker: Option<[u8; 16]>, bundle_hash: &str) -> bool {
+    /// Should this freshly-observed clipboard content be suppressed (NOT broadcast)
+    /// because it's our own write / a bounce-back rather than a new user copy?
+    /// `fp` is the canonical content fingerprint (pixel-level for images).
+    ///
+    /// 1. Fast path: the app-private write-token marker survived and is one of ours.
+    /// 2. Robust path (marker-independent): the fingerprint equals what the clipboard
+    ///    already logically holds (`current_content_fp`). This breaks the loop once
+    ///    Windows strips the marker and re-encodes the image — the pixel fingerprint is
+    ///    stable where the old byte hash was not — and covers a second local instance's
+    ///    write because `current_content_fp` is set on every apply, not just our writes.
+    fn is_own_write(&self, snap_marker: Option<[u8; 16]>, fp: &str) -> bool {
         if let Some(m) = snap_marker {
             if self.recent_writes.iter().any(|(t, _, _)| *t == m) {
                 return true;
             }
         }
-        let now = now_ms();
-        self.recent_writes
-            .iter()
-            .any(|(_, h, ts)| h == bundle_hash && now.saturating_sub(*ts) <= MARKER_STRIP_SUPPRESS_MS)
+        self.is_current(fp)
+    }
+
+    /// Record that the live clipboard now (as far as we know) holds `fp`, stamping the time.
+    fn set_current(&mut self, fp: &str) {
+        self.current_content_fp = Some((fp.to_string(), now_ms()));
+    }
+
+    /// True if `fp` is what we last put on the clipboard AND that was recent enough
+    /// (`CURRENT_FP_WINDOW_MS`) to still count as a bounce-back rather than a fresh copy.
+    fn is_current(&self, fp: &str) -> bool {
+        self.current_content_fp
+            .as_ref()
+            .is_some_and(|(h, ts)| h == fp && now_ms().saturating_sub(*ts) <= CURRENT_FP_WINDOW_MS)
     }
 }
 
@@ -389,7 +423,13 @@ pub async fn run(
         keys: crypto::derive_subkeys(&config.group_key),
         epoch: config.epoch,
         hlc: HlcState::new(now_ms()),
-        seq: 0,
+        // Seed seq from the wall clock instead of 0. event_id = HMAC(epoch, origin, seq),
+        // and peers de-dup on event_id — so if seq reset to 0 every launch, the first clips
+        // after a restart/update would reuse event_ids the peers already saw and get silently
+        // dropped until seq passed its pre-restart value. Seeding from now_ms() makes each
+        // launch start strictly higher (barring a backwards clock jump), so no reuse. A fully
+        // durable persisted counter is the belt-and-suspenders follow-up.
+        seq: now_ms(),
         recent_writes: VecDeque::new(),
         seen: VecDeque::new(),
         seen_set: HashSet::new(),
@@ -399,6 +439,7 @@ pub async fn run(
         last_local_copy_at: 0,
         syncing: false,
         clipboard_local_unsynced: false,
+        current_content_fp: None,
         incoming_chunks: HashMap::new(),
     };
 
@@ -658,12 +699,15 @@ fn poll_clipboard(
 
     let allow_image = flag(flags, |f| f.image_sync.load(Ordering::Relaxed), true);
     // image takes precedence (a copied image often also carries a tiny text rep)
-    let (bundle, hash, hist) = if let (true, Some(png)) = (allow_image, snap.image) {
+    let (bundle, fp, hist) = if let (true, Some(png)) = (allow_image, snap.image) {
         if png.len() > MAX_IMAGE_BYTES {
             warn!("skip oversized image ({} bytes)", png.len());
             return None;
         }
-        let h = bundle_hash_bytes(&png);
+        // Canonical PIXEL fingerprint, not the raw-PNG-byte hash: a remote image we
+        // wrote comes back re-encoded (CF_DIB -> PNG) with different bytes, so a byte
+        // hash never matches and the clip is re-broadcast forever. See image_fp.
+        let h = image_fp(&png).unwrap_or_else(|| bundle_hash_bytes(&png));
         (
             Bundle::image_png(&png, now_ms()),
             h,
@@ -698,15 +742,17 @@ fn poll_clipboard(
         return None;
     };
 
-    if st.is_own_write(snap.our_marker, &hash) {
+    if st.is_own_write(snap.our_marker, &fp) {
         st.clipboard_local_unsynced = false; // our own write = synced remote content, not unsynced local
-        debug!("loop-guard: own write, not broadcasting");
+        st.set_current(&fp); // the clipboard shows a clip we already handled
+        debug!("loop-guard: own write / bounce-back, not broadcasting");
         return None;
     }
 
     let frame = make_event(st, &bundle)?;
     st.last_local_copy_at = now_ms(); // protect clipboard from remote overwrites for a grace window
     st.clipboard_local_unsynced = false; // successfully broadcast -> the local content is now synced
+    st.set_current(&fp); // the clipboard now holds this; a bounce-back must not re-broadcast
     push_history(history, hist, current_cap(flags), current_autoclean(flags));
     info!("broadcast local clip (seq={})", st.seq);
     Some(frame)
@@ -955,6 +1001,14 @@ fn apply_event(
     st.hlc.merge(ev.hlc);
     st.last_applied = Some(incoming);
 
+    // Canonical fingerprint of this remote content (pixel-level for images).
+    let fp = bundle.content_fp();
+    // Receiver no-op: if the live clipboard already holds exactly this content, writing
+    // it again is pointless and race-prone (it bumps the sequence number and invites a
+    // re-detect). Compared against the OLD current_content_fp (before we update it below),
+    // so X→Y→X still re-applies X (current is Y, not X) — this only skips true duplicates.
+    let already_current = st.is_current(&fp);
+
     // Grace-window: if the user copied something locally within the last
     // LOCAL_COPY_PROTECT_MS milliseconds, don't overwrite their clipboard with
     // remote content. The event is still recorded in history so they can paste
@@ -963,10 +1017,10 @@ fn apply_event(
     const LOCAL_COPY_PROTECT_MS: u64 = 3_000;
     let in_grace = st.last_local_copy_at > 0
         && now_ms().saturating_sub(st.last_local_copy_at) < LOCAL_COPY_PROTECT_MS;
-    // history-only (don't touch the live clipboard) when EITHER the user just copied
-    // (grace) OR we're replaying a reconnect snapshot (syncing) — a catch-up clip must
-    // never steal the clipboard the user is currently using.
-    let history_only = in_grace || st.syncing || st.clipboard_local_unsynced;
+    // history-only (don't touch the live clipboard) when the user just copied (grace),
+    // we're replaying a reconnect snapshot (syncing), we hold unbroadcast local content,
+    // or the clipboard already shows this exact content (already_current).
+    let history_only = in_grace || st.syncing || st.clipboard_local_unsynced || already_current;
 
     if bundle.is_image() {
         if let Some(png) = bundle.image_png_bytes() {
@@ -978,13 +1032,27 @@ fn apply_event(
                 debug!(from = %ev.origin, "remote image -> history only (grace/sync-barrier/image-off)");
             } else {
                 let token = crypto::random_bytes::<16>();
-                if clip.write_image(&png, token, st.last_change) {
-                    st.record_write(token, bundle_hash_bytes(&png));
-                    st.last_change = clip.change_count(); // our own write; don't re-detect it
-                    st.clipboard_local_unsynced = false;
-                    info!(from = %ev.origin, "applied remote image clip");
-                } else {
-                    debug!(from = %ev.origin, "image write abandoned (local copy landed first); kept in history");
+                match clip.write_image(&png, token, st.last_change) {
+                    WriteOutcome::Written(seq) => {
+                        st.record_write(token, fp.clone()); // marker fast-path
+                        st.last_change = seq; // exact post-write seq (no racy re-read TOCTOU)
+                        st.clipboard_local_unsynced = false;
+                        st.set_current(&fp);
+                        info!(from = %ev.origin, "applied remote image clip");
+                    }
+                    WriteOutcome::Abandoned => {
+                        // A user copy, or a second instance sharing this OS clipboard applying
+                        // the same clip, changed it under us. Track this content as current so
+                        // its bounce-back is not re-broadcast — the cross-instance fix — while
+                        // the next poll re-derives the actual clipboard state if it was a user copy.
+                        st.set_current(&fp);
+                        debug!(from = %ev.origin, "image write abandoned (clipboard changed under us); kept in history");
+                    }
+                    WriteOutcome::Failed => {
+                        // The clipboard was NOT updated — do NOT claim this as current, or a later
+                        // legitimate re-apply of the same content would be wrongly skipped.
+                        debug!(from = %ev.origin, "image write failed; kept in history");
+                    }
                 }
             }
         }
@@ -1002,13 +1070,21 @@ fn apply_event(
             debug!(from = %ev.origin, bytes = text.len(), "remote text -> history only (grace/sync-barrier)");
         } else {
             let token = crypto::random_bytes::<16>();
-            if clip.write_rich(text, rtf, token, st.last_change) {
-                st.record_write(token, bundle_hash(text));
-                st.last_change = clip.change_count(); // our own write; don't re-detect it
-                st.clipboard_local_unsynced = false;
-                info!(from = %ev.origin, bytes = text.len(), "applied remote text clip");
-            } else {
-                debug!(from = %ev.origin, "text write abandoned (local copy landed first); kept in history");
+            match clip.write_rich(text, rtf, token, st.last_change) {
+                WriteOutcome::Written(seq) => {
+                    st.record_write(token, fp.clone()); // marker fast-path
+                    st.last_change = seq; // exact post-write seq (no racy re-read TOCTOU)
+                    st.clipboard_local_unsynced = false;
+                    st.set_current(&fp);
+                    info!(from = %ev.origin, bytes = text.len(), "applied remote text clip");
+                }
+                WriteOutcome::Abandoned => {
+                    st.set_current(&fp); // see the image branch (cross-instance fix)
+                    debug!(from = %ev.origin, "text write abandoned (clipboard changed under us); kept in history");
+                }
+                WriteOutcome::Failed => {
+                    debug!(from = %ev.origin, "text write failed; kept in history");
+                }
             }
         }
     }
@@ -1064,6 +1140,7 @@ mod tests {
             last_local_copy_at: 0,
             syncing: false,
             clipboard_local_unsynced: false,
+            current_content_fp: None,
             incoming_chunks: HashMap::new(),
         }
     }
@@ -1119,5 +1196,140 @@ mod tests {
 
         assert_eq!(clip.current().as_deref(), Some("user's fresh copy"), "CAS must abandon the write; the fresh copy survives");
         assert_eq!(history.as_ref().unwrap().lock().unwrap().len(), 1, "the remote clip is still recorded in history");
+    }
+
+    fn make_png_rgba(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut img = image::RgbaImage::new(w, h);
+        for p in img.pixels_mut() {
+            *p = image::Rgba(rgba);
+        }
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    fn make_png_rgb(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let mut img = image::RgbImage::new(w, h);
+        for p in img.pixels_mut() {
+            *p = image::Rgb(rgb);
+        }
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    fn image_event(sender: &mut State, png: &[u8]) -> ClipEvent {
+        let json = make_event(sender, &Bundle::image_png(png, 1)).unwrap();
+        match serde_json::from_str::<ClientMsg>(&json).unwrap() {
+            ClientMsg::Event { event } => event,
+            _ => panic!("expected ClientMsg::Event"),
+        }
+    }
+
+    // The canonical image fingerprint is over decoded RGB pixels, so it is invariant to
+    // PNG encoding / color type and ignores alpha — exactly the transforms a clipboard
+    // round-trip (CF_DIB re-encode + alpha flatten) applies. A byte hash was not.
+    #[test]
+    fn image_fp_ignores_encoding_and_alpha() {
+        let f = |p: &[u8]| image_fp(p).unwrap();
+        let rgba_opaque = make_png_rgba(5, 5, [40, 50, 60, 255]);
+        let rgb_only = make_png_rgb(5, 5, [40, 50, 60]);
+        let rgba_transparent = make_png_rgba(5, 5, [40, 50, 60, 0]);
+        assert_ne!(rgba_opaque, rgb_only, "byte streams differ (else the test is vacuous)");
+        assert_eq!(f(&rgba_opaque), f(&rgb_only), "fingerprint invariant to encoding/color type");
+        assert_eq!(f(&rgba_opaque), f(&rgba_transparent), "alpha is ignored");
+        assert_ne!(f(&rgba_opaque), f(&make_png_rgba(5, 5, [41, 50, 60, 255])), "one changed pixel -> different");
+        assert_ne!(f(&rgba_opaque), f(&make_png_rgba(6, 5, [40, 50, 60, 255])), "different dimensions -> different");
+    }
+
+    // THE image-loop regression: a remote image we applied bounces back after an external
+    // agent rewrites the clipboard with the SAME pixels but DIFFERENT bytes (re-encoded,
+    // alpha flattened) and our private marker stripped. The old byte-hash guard missed it
+    // and re-broadcast forever; the pixel fingerprint recognises it and stays silent.
+    #[test]
+    fn applied_image_not_rebroadcast_after_marker_strip_and_reencode() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [11u8; 32];
+        let mut sender = test_state(gk, [1u8; 16]);
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut recv = test_state(gk, [2u8; 16]);
+
+        let png_orig = make_png_rgba(4, 4, [10, 20, 30, 255]);
+        apply_event(&mut recv, &clip, &history, &None, image_event(&mut sender, &png_orig)).unwrap();
+        assert!(clip.current_image().is_some(), "remote image applied to the clipboard");
+
+        // external rewrite: same pixels, different bytes, marker gone
+        let png_reencoded = make_png_rgb(4, 4, [10, 20, 30]);
+        assert_ne!(png_orig, png_reencoded, "byte streams must differ (else the test is vacuous)");
+        clip.user_copy_image(png_reencoded);
+
+        let out = poll_clipboard(&mut recv, &clip, &history, &None);
+        assert!(out.is_none(), "re-encoded, marker-stripped bounce-back must NOT be re-broadcast");
+    }
+
+    // The dual-instance / CAS-abandon fuel: a second instance already wrote the clip, so
+    // THIS instance's write CAS-abandons — but the fingerprint is registered on apply
+    // regardless of write success, so polling the foreign-written clipboard does not
+    // re-broadcast. This is the "record only on successful write" gap both reviews flagged.
+    #[test]
+    fn abandoned_write_still_suppresses_rebroadcast() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [13u8; 32];
+        let mut sender = test_state(gk, [1u8; 16]);
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut recv = test_state(gk, [2u8; 16]);
+
+        let png = make_png_rgba(3, 3, [7, 8, 9, 255]);
+        clip.user_copy_image(png.clone()); // another instance already wrote it (change -> 1, no marker)
+        recv.last_change = 0; // recv's CAS will abandon (stale expected)
+
+        apply_event(&mut recv, &clip, &history, &None, image_event(&mut sender, &png)).unwrap();
+        assert!(recv.is_current(&image_fp(&png).unwrap()), "fingerprint tracked despite the abandoned write");
+
+        let out = poll_clipboard(&mut recv, &clip, &history, &None);
+        assert!(out.is_none(), "applied-but-not-written content must still suppress re-broadcast");
+    }
+
+    // The current-content suppression is a bounded window, NOT permanent: re-copying the
+    // same content after the window must sync again (spec: "re-copying the same text still
+    // syncs"). We simulate the window elapsing by ageing the stamp past CURRENT_FP_WINDOW_MS.
+    #[test]
+    fn recopy_same_content_after_window_syncs_again() {
+        let mut st = test_state([31u8; 32], [1u8; 16]);
+        let fp = bundle_hash("hello");
+        st.set_current(&fp);
+        assert!(st.is_current(&fp), "within the window it is a bounce-back (suppressed)");
+        // age the stamp past the window
+        if let Some((_, ts)) = st.current_content_fp.as_mut() {
+            *ts = now_ms().saturating_sub(CURRENT_FP_WINDOW_MS + 1);
+        }
+        assert!(!st.is_current(&fp), "past the window the same content is a fresh copy (must sync)");
+        assert!(!st.is_own_write(None, &fp), "and is_own_write no longer suppresses it");
+    }
+
+    // A single current-content guard must NOT behave like a time-windowed "recently seen"
+    // set: re-copying X after an intervening Y (X→Y→X) has to broadcast the second X, or
+    // the other devices are stuck showing Y. This is the regression a suppression window
+    // would have introduced.
+    #[test]
+    fn recopy_after_intervening_change_still_broadcasts() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [21u8; 32];
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut st = test_state(gk, [1u8; 16]);
+
+        clip.user_copy("X", false, false);
+        assert!(poll_clipboard(&mut st, &clip, &history, &None).is_some(), "first X broadcasts");
+        clip.user_copy("Y", false, false);
+        assert!(poll_clipboard(&mut st, &clip, &history, &None).is_some(), "Y broadcasts");
+        clip.user_copy("X", false, false);
+        assert!(poll_clipboard(&mut st, &clip, &history, &None).is_some(), "second X must ALSO broadcast (current is Y, not X)");
     }
 }

@@ -701,6 +701,8 @@ async fn open_settings(app: tauri::AppHandle) {
     //    ✕ (see index.html .settings-bar) so keyboard/close reach the webview.
     //  - Windows: no such ⌘W issue, and a decorationless+transparent window renders BLANK
     //    (white) there — so keep the native title bar (opaque, decorated) like other apps.
+    // `mut` is only used on macOS (the cfg block below); allow it to stay unused elsewhere.
+    #[allow(unused_mut)]
     let mut b = tauri::WebviewWindowBuilder::new(&app, "settings", tauri::WebviewUrl::App("index.html".into()))
         .title("Clipsync 设置")
         .inner_size(520.0, 680.0)
@@ -940,6 +942,17 @@ fn main() {
     }
 
     let app = tauri::Builder::default()
+        // MUST be the first plugin registered. A second launch (e.g. a Windows update that
+        // left the old build running, or double-launching the exe) would otherwise start a
+        // second sync engine on the same OS clipboard — the two engines don't share a
+        // loop-guard and re-broadcast each other's writes forever. Instead, focus the
+        // existing instance and let the new process exit. Keyed on the app identifier
+        // (per-user), not the device label, so a config rename can't bypass it.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                show_panel(&w);
+            }
+        }))
         .manage(state)
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_positioner::init())

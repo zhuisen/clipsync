@@ -34,6 +34,9 @@ thiserror = "1"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Image decode for the canonical pixel-level content fingerprint (loop guard,
+# cross-platform) and for the Windows CF_DIB <-> PNG conversion.
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2"
@@ -44,9 +47,6 @@ windows = { version = "0.58", features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",
 ] }
-# DIB <-> PNG conversion for clipboard images (the Windows clipboard speaks CF_DIB;
-# the rest of clipsync speaks PNG, matching the macOS public.png path).
-image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
