@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! clipsync Tauri backend: runs the sync engine on a bg thread, exposes commands
-//! to the Liquid-Glass web front-end, applies window vibrancy + a tray icon.
+//! to the Frost-styled web front-end, applies window vibrancy + a tray icon.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clipsync_daemon::platform::Clipboard;

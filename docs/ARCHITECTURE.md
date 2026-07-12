@@ -68,7 +68,7 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 - **内嵌引擎**：`std::thread::spawn` 内跑 `sync::run()`；与 Tauri 命令通过 `Arc<Mutex<History/Stash/Flags/Devices>>` + `mpsc` 命令通道（`EngineCmd`）共享状态。
 - **命令**（节选）：`get_state` · `copy_item` / `copy_item_plain` · `toggle_pin` · `clear_history` · `add_stash` / `add_stash_path` / `download_stash` / `delete_stash` · `get_config` / `set_config`（`merge_save` 浅合并）· `set_panel_mode` · `set_always_on_top` · `set_hotkey` / `suspend_hotkey` · `generate_pair_code` / `import_pair_code` · `app_version` · `check_update`（spawn_blocking 调本机 `gh`）· `open_url` · `restart_app`。
 - **托盘/窗口**：macOS `ActivationPolicy::Accessory`（无 Dock），单色 template 托盘图标三态（idle/active/未读红点，仅远端触发），popover 失焦自动收起（置顶时抑制）；窗口 `transparent:true`（macOS vibrancy 需要），**Windows 画不透明背景**（`html.win`，避黑边 + 去 acrylic 修缩放卡顿）。
-- **前端**：单页（`index.html` / `app.js` / `style.css`），液态玻璃；剪贴板列表 + 收纳箱 + 就地全幅分版块配置（同步 / 设备 / 存储 / 外观 / 配对 / 关于）。
+- **前端**：单页（`index.html` / `app.js` / `style.css`），Frost 设计语言（青色 `#42E3CE` 强调色 + 深色磨砂面板，对齐 Snapslate 视觉家族）；剪贴板列表 + 收纳箱 + 就地全幅分版块配置（同步 / 设备 / 存储 / 外观 / 配对 / 关于）。
 
 ## 持久化 / 配置
 
