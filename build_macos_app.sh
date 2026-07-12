@@ -46,7 +46,18 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
-codesign --force --deep -s - "$APP" 2>&1 | tail -1
+# Sign with the stable self-signed identity if present, so macOS permission grants
+# (keyed on the code identity) survive rebuilds; else ad-hoc. Run ./setup-signing.sh once.
+# NOTE: `find-identity` WITHOUT -v — a self-signed cert is untrusted (CSSMERR_TP_NOT_TRUSTED)
+# so `-v` (valid-only) HIDES it and we'd wrongly fall back to ad-hoc, re-breaking grants.
+SIGN_IDENTITY="Clipsync Self-Signed"
+if security find-identity -p codesigning 2>/dev/null | grep -q "$SIGN_IDENTITY"; then
+  echo "== codesign with stable identity '$SIGN_IDENTITY' (grants persist across updates) =="
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP" 2>&1 | tail -1
+else
+  echo "== ad-hoc codesign — run ./setup-signing.sh ONCE so grants survive updates =="
+  codesign --force --deep -s - "$APP" 2>&1 | tail -1
+fi
 
 echo "== build $DMG =="
 STAGE="$(mktemp -d)/dmg"; mkdir -p "$STAGE"
