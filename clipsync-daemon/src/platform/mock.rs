@@ -14,6 +14,7 @@ struct Inner {
     concealed: bool,
     transient: bool,
     marker: Option<[u8; 16]>,
+    read_fail: bool, // simulate a transient snapshot read failure (Windows OpenClipboard loss)
 }
 
 pub struct MockClipboard {
@@ -56,6 +57,12 @@ impl MockClipboard {
     pub fn current_image(&self) -> Option<Vec<u8>> {
         self.inner.lock().unwrap().image.clone()
     }
+
+    /// Simulate a transient snapshot read failure (e.g. Windows OpenClipboard lock loss):
+    /// the next snapshot() reports read_ok=false while change_count still reflects the change.
+    pub fn set_read_fail(&self, fail: bool) {
+        self.inner.lock().unwrap().read_fail = fail;
+    }
 }
 
 impl Default for MockClipboard {
@@ -72,6 +79,7 @@ impl Clipboard for MockClipboard {
     fn snapshot(&self) -> ClipSnapshot {
         let g = self.inner.lock().unwrap();
         ClipSnapshot {
+            read_ok: !g.read_fail,
             change_count: g.change,
             text: g.text.clone(),
             image: g.image.clone(),

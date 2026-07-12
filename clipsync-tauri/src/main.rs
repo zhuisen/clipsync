@@ -889,40 +889,46 @@ fn main() {
     let devices: Devices = Arc::new(Mutex::new(Vec::new()));
     let own_device = model::device_id_hex(&device);
 
-    if configured {
-        if let (Some(account), Some(relay), Some(gk_hex)) =
-            (file.account.clone(), file.relay.clone(), file.group_key.clone())
-        {
-            if let Ok(gk_v) = model::from_hex(&gk_hex) {
-                if let Ok(group_key) = <[u8; 32]>::try_from(gk_v) {
-                    let eng = sync::EngineConfig {
-                        account,
-                        device_label: device.clone(),
-                        relay_url: relay,
-                        token: file.token.clone().unwrap_or_else(|| "testtoken".into()),
-                        group_key,
-                        epoch: file.epoch.unwrap_or(1),
-                    };
-                    let (h, s, fl, dv) =
-                        (history.clone(), stash.clone(), flags.clone(), devices.clone());
-                    let cb = backend();
-                    std::thread::spawn(move || {
-                        let rt = tokio::runtime::Builder::new_multi_thread()
-                            .enable_all()
-                            .build()
-                            .expect("rt");
-                        rt.block_on(async move {
-                            if let Err(e) =
-                                sync::run(eng, cb, Some(h), Some(s), Some(cmd_rx), Some(fl), Some(dv)).await
-                            {
-                                eprintln!("clipsync engine stopped: {e}");
-                            }
-                        });
-                    });
-                }
-            }
+    // Build the engine starter now, but DEFER the actual spawn into setup() below so it runs
+    // AFTER the single-instance plugin. A second instance is exited by that plugin before setup
+    // runs, so it never starts a second engine on the shared OS clipboard — previously the spawn
+    // happened here, before the Builder/plugin, briefly running a 2nd engine (the cross-instance
+    // loop's root). Deferring is at-worst-neutral for the primary instance.
+    let engine_starter: Option<Box<dyn FnOnce() + Send>> = (|| {
+        if !configured {
+            return None;
         }
-    }
+        let account = file.account.clone()?;
+        let relay = file.relay.clone()?;
+        let gk_hex = file.group_key.clone()?;
+        let gk_v = model::from_hex(&gk_hex).ok()?;
+        let group_key = <[u8; 32]>::try_from(gk_v).ok()?;
+        let eng = sync::EngineConfig {
+            account,
+            device_label: device.clone(),
+            relay_url: relay,
+            token: file.token.clone().unwrap_or_else(|| "testtoken".into()),
+            group_key,
+            epoch: file.epoch.unwrap_or(1),
+        };
+        let (h, s, fl, dv) = (history.clone(), stash.clone(), flags.clone(), devices.clone());
+        let cb = backend();
+        Some(Box::new(move || {
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("rt");
+                rt.block_on(async move {
+                    if let Err(e) =
+                        sync::run(eng, cb, Some(h), Some(s), Some(cmd_rx), Some(fl), Some(dv)).await
+                    {
+                        eprintln!("clipsync engine stopped: {e}");
+                    }
+                });
+            });
+        }) as Box<dyn FnOnce() + Send>)
+    })();
 
     let popover_init = file.panel_mode.as_deref().unwrap_or(config::default_panel_mode()) == "popover";
     let popover_mode = Arc::new(AtomicBool::new(popover_init));
@@ -1026,6 +1032,11 @@ fn main() {
             check_update,
         ])
         .setup(move |app| {
+            // Start the sync engine now — after the single-instance plugin has run, so a second
+            // instance (which the plugin exits before reaching setup) never starts an engine.
+            if let Some(start) = engine_starter {
+                start();
+            }
             let win = app.get_webview_window("main").expect("main window");
 
             #[cfg(target_os = "macos")]

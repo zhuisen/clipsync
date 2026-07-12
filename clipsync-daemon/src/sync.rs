@@ -676,6 +676,14 @@ fn poll_clipboard(
         return None;
     }
     let snap = clip.snapshot();
+    if !snap.read_ok {
+        // Transient read failure (couldn't open the OS clipboard — lock contention). Leave
+        // last_change UNTOUCHED so the cheap gate lets us retry on the next tick, and do NOT
+        // set clipboard_local_unsynced (which would send remote clips to history-only and stall
+        // sync). The real content is read once the clipboard lock frees. This is the fix for a
+        // transient OpenClipboard failure being mistaken for "read ok but unsyncable".
+        return None;
+    }
     if snap.change_count == st.last_change {
         return None;
     }
@@ -732,11 +740,10 @@ fn poll_clipboard(
         (bundle, h, item)
     } else {
         // A clipboard change whose sequence we saw but that yielded no syncable Bundle: image
-        // sync off, an unsupported format, a decode failure, OR a transient snapshot read
-        // failure (both platforms DO read PNG/CF_DIB now). Usually user-originated, so protect
-        // it from remote overwrite via the grace window rather than letting the next remote
-        // clip silently replace it. (A retryable read failure that also blocks re-read is a
-        // separate known issue — see the snapshot-validity follow-up.)
+        // sync off, an unsupported format, or a decode failure (both platforms DO read PNG/CF_DIB
+        // now; a transient read failure is caught earlier by the read_ok check and never reaches
+        // here). Usually user-originated, so protect it from remote overwrite via the grace window
+        // rather than letting the next remote clip silently replace it.
         st.last_local_copy_at = now_ms();
         return None;
     };
@@ -1355,5 +1362,26 @@ mod tests {
         assert_eq!(clip.current(), None, "LWW loser must not touch the clipboard");
         assert_eq!(history.as_ref().unwrap().lock().unwrap().len(), 1, "LWW loser must still be recorded in history");
         assert_eq!(recv.last_applied, pinned, "LWW loser must NOT advance last_applied (winner still holds)");
+    }
+
+    // A transient snapshot read failure (Windows OpenClipboard lock loss) must not be mistaken
+    // for "read ok but unsyncable": it must NOT advance last_change (so we retry) and must NOT
+    // set clipboard_local_unsynced (which would send remote clips to history-only and stall sync).
+    #[test]
+    fn transient_snapshot_read_failure_retries_not_stalls() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [51u8; 32];
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut st = test_state(gk, [1u8; 16]);
+
+        clip.user_copy("X", false, false); // change -> 1
+        clip.set_read_fail(true); // ...but the snapshot can't open the clipboard
+        assert!(poll_clipboard(&mut st, &clip, &history, &None).is_none(), "read failure yields no broadcast");
+        assert_eq!(st.last_change, 0, "a failed read must NOT advance last_change (so we retry next tick)");
+        assert!(!st.clipboard_local_unsynced, "a failed read must NOT mark unsynced (would block remote clips)");
+
+        clip.set_read_fail(false); // clipboard lock frees
+        assert!(poll_clipboard(&mut st, &clip, &history, &None).is_some(), "once readable, the change is broadcast, not stalled");
     }
 }

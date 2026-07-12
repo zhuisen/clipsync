@@ -148,6 +148,7 @@ impl Clipboard for MacosClipboard {
 
             let _: () = msg_send![_pool, drain];
             ClipSnapshot {
+                read_ok: true, // NSPasteboard reads never fail to "open"
                 change_count: cc as i64,
                 text,
                 image,

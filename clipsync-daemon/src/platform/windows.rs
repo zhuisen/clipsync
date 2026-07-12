@@ -283,7 +283,10 @@ impl Clipboard for WindowsClipboard {
         unsafe {
             let cc = GetClipboardSequenceNumber() as i64;
             if !open_with_backoff() {
+                // Couldn't open the clipboard (lock contention) — a TRANSIENT read failure, not
+                // "read ok but empty". read_ok=false tells poll to retry rather than swallow it.
                 return ClipSnapshot {
+                    read_ok: false,
                     change_count: cc,
                     text: None,
                     image: None,
@@ -354,6 +357,7 @@ impl Clipboard for WindowsClipboard {
 
             let _ = CloseClipboard();
             ClipSnapshot {
+                read_ok: true,
                 change_count: cc,
                 text,
                 image,

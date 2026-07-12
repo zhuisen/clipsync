@@ -10,6 +10,12 @@ pub mod windows;
 
 /// Snapshot of the OS clipboard at one instant.
 pub struct ClipSnapshot {
+    /// Whether we actually READ the clipboard. false = we couldn't even open it (e.g. Windows
+    /// `OpenClipboard` lost the lock race with another clipboard manager) — the content fields
+    /// are meaningless and the engine must NOT advance `last_change` or mark the clip unsynced,
+    /// or it would never retry AND would block remote clips (history-only) until the next change.
+    /// macOS/mock always read successfully, so they set true.
+    pub read_ok: bool,
     /// NSPasteboard.changeCount / Windows GetClipboardSequenceNumber.
     pub change_count: i64,
     pub text: Option<String>,
