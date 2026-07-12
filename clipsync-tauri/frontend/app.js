@@ -64,11 +64,18 @@ function ensureToolbar() {
 function renderConn(status) {
   const map = { 0: ["off", "离线"], 1: ["connecting", "连接中"], 2: ["online", "已同步"] };
   const s = map[status] || map[0];
+  // when online, carry the online-peer count in the chip (Snapslate-style informative sub-chip);
+  // falls back to the bare state word when the device roster isn't loaded yet.
+  let text = s[1];
+  if (status === 2) {
+    const n = (cfg.devices || []).filter((d) => d.online && !d.is_self).length;
+    if (n > 0) text += ` · ${n} 台设备`;
+  }
   for (const id of ["connStatus", "connStatus2"]) {   // popover pill + notesview sidebar pill
     const el = document.getElementById(id);
     if (!el) continue;
     el.className = "sync-pill " + s[0];
-    el.textContent = s[1];
+    el.textContent = text;
     el.title = "同步状态：" + s[1];
   }
 }
