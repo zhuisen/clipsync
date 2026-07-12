@@ -213,7 +213,43 @@ fn set_login_item(enable: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+// Windows: register under HKCU\...\Run (per-user, no admin) via the built-in reg.exe —
+// same "shell out to the OS tool" shape as the macOS launchctl path. Previously this was a
+// silent no-op that still returned Ok, so the settings toggle showed "on" while doing nothing.
+#[cfg(target_os = "windows")]
+fn set_login_item(enable: bool) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const NAME: &str = "Clipsync";
+    // We are windows_subsystem="windows"; without this reg.exe would flash a console window.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if enable {
+        // QUOTE the path: an unquoted Run value with a space (e.g. C:\Users\John Doe\...)
+        // is split by CreateProcess at the space (CWE-428). The literal quotes go into the
+        // registry value; Rust's Command escapes the arg correctly for reg.exe.
+        let exe = format!("\"{}\"", std::env::current_exe()?.display());
+        let ok = std::process::Command::new("reg")
+            .args(["add", KEY, "/v", NAME, "/t", "REG_SZ", "/d", &exe, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            // Report failure so the toggle doesn't lie (the whole point of replacing the no-op).
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "reg add (Run key) failed"));
+        }
+    } else {
+        // /f = don't prompt. A missing value makes reg delete exit 1 — that's "already off",
+        // so we don't treat a delete failure as an error.
+        let _ = std::process::Command::new("reg")
+            .args(["delete", KEY, "/v", NAME, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn set_login_item(_enable: bool) -> std::io::Result<()> {
     Ok(())
 }
@@ -611,6 +647,12 @@ async fn check_update() -> Result<UpdateInfo, String> {
 
 #[tauri::command]
 fn set_config(app: tauri::AppHandle, state: State<AppState>, patch: Value) -> Result<(), String> {
+    // Apply the login-item change BEFORE persisting: if the OS registration fails, surface the
+    // error and don't save launch_at_login=true — otherwise the toggle would show "on" while
+    // doing nothing, exactly the bug the old silent no-op had.
+    if let Some(v) = patch.get("launch_at_login").and_then(|v| v.as_bool()) {
+        set_login_item(v).map_err(|e| format!("设置开机启动失败: {e}"))?;
+    }
     config::merge_save(&state.cfg_path, &patch).map_err(|e| e.to_string())?;
     if let Some(v) = patch.get("sync_enabled").and_then(|v| v.as_bool()) {
         state.flags.paused.store(!v, Ordering::Relaxed);
@@ -623,9 +665,6 @@ fn set_config(app: tauri::AppHandle, state: State<AppState>, patch: Value) -> Re
     }
     if let Some(v) = patch.get("autoclean_7d").and_then(|v| v.as_bool()) {
         state.flags.autoclean_7d.store(v, Ordering::Relaxed);
-    }
-    if let Some(v) = patch.get("launch_at_login").and_then(|v| v.as_bool()) {
-        let _ = set_login_item(v);
     }
     // config now lives in a separate settings window — tell the main window to re-apply
     // theme / panel_mode (and refresh) live.
@@ -822,6 +861,11 @@ fn main() {
         .unwrap_or_else(config::default_path);
     let file = config::load(&cfg_path);
     let history_path = cfg_path.with_file_name("history.json");
+    // Harden existing files at startup, not only on write: a config.json created before this
+    // version stays 0644 (group_key + token world-readable) until the user next changes a
+    // setting. Do it every launch so existing installs are closed without a config edit.
+    config::restrict_perms(&cfg_path);
+    config::restrict_perms(&history_path);
     let configured =
         file.relay.is_some() && file.account.is_some() && file.group_key.is_some();
     if !configured && !cfg_path.exists() {

@@ -183,12 +183,25 @@ pub fn image_fp(png: &[u8]) -> Option<String> {
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width(), rgba.height());
+    if w == 0 || h == 0 {
+        return None; // 0-dim is unreachable (PNG IHDR forbids it) but chunks_exact(0) panics
+    }
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"clipsync:image-content:v1\0");
     hasher.update(&w.to_be_bytes());
     hasher.update(&h.to_be_bytes());
-    for p in rgba.pixels() {
-        hasher.update(&p.0[..3]); // R,G,B — ignore alpha
+    // Feed the RGB plane a ROW at a time instead of 3 bytes per pixel: an 8 MP screenshot
+    // is ~8M `update` calls the old way, which throws away BLAKE3's SIMD block advantage on
+    // a hot path (every local image copy + every remote image apply). Same byte stream
+    // (R,G,B,R,G,B,… in pixel order, alpha stripped) ⇒ identical fingerprint.
+    let raw = rgba.as_raw(); // tightly-packed RGBA, len = w*h*4
+    let mut rgb: Vec<u8> = Vec::with_capacity(w as usize * 3);
+    for row in raw.chunks_exact(w as usize * 4) {
+        rgb.clear();
+        for px in row.chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]); // R,G,B — ignore alpha
+        }
+        hasher.update(&rgb);
     }
     Some(to_hex(hasher.finalize().as_bytes()))
 }

@@ -41,6 +41,52 @@ pub fn load_value(path: &Path) -> serde_json::Value {
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
+/// Restrict a just-written file to owner-only (0600) on Unix. config.json holds the
+/// group_key + relay token and history.json holds the plaintext clipboard history — an
+/// E2EE pipeline that then leaves a world-readable copy at each end doesn't close its
+/// threat model. On Windows the file lives under the user's private profile
+/// (%USERPROFILE%\.config\clipsync, or %LOCALAPPDATA%\Programs\Clipsync when portable)
+/// where NTFS ACLs already restrict it, so this is a Unix-only hardening.
+pub fn restrict_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Atomically write `data` to `path`, owner-only (0600) FROM CREATION on Unix. A plain
+/// `fs::write` then chmod leaves a window where the new file is 0644 (umask) with the
+/// group_key / clipboard history world-readable, and a `?` early-exit or a swallowed chmod
+/// error can leave a loose file. This creates a same-dir temp with mode 0600, writes, then
+/// renames over `path` (atomic, no torn file on crash); errors propagate and the temp is
+/// cleaned up on failure.
+pub fn write_secure(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("f");
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 /// Shallow-merge `patch` object keys into the on-disk config and save.
 pub fn merge_save(path: &Path, patch: &serde_json::Value) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -52,7 +98,7 @@ pub fn merge_save(path: &Path, patch: &serde_json::Value) -> std::io::Result<()>
             b.insert(k.clone(), v.clone());
         }
     }
-    std::fs::write(path, serde_json::to_string_pretty(&base).unwrap())
+    write_secure(path, serde_json::to_string_pretty(&base).unwrap().as_bytes())
 }
 
 pub fn default_path() -> PathBuf {
@@ -97,7 +143,7 @@ pub fn write_template(path: &Path) -> std::io::Result<()> {
         auto_update_check: Some(false),
         hidden_devices: None,
     };
-    std::fs::write(path, serde_json::to_string_pretty(&tmpl).unwrap())
+    write_secure(path, serde_json::to_string_pretty(&tmpl).unwrap().as_bytes())
 }
 
 /// Default floating mode. macOS menu-bar utilities feel native as a tray popover;
@@ -132,5 +178,34 @@ pub fn default_backend() -> &'static str {
         "windows"
     } else {
         "mock"
+    }
+}
+
+#[cfg(all(test, unix))]
+mod perm_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn restrict_perms_sets_owner_only() {
+        let p = std::env::temp_dir().join(format!("clipsync_perm_{}.json", std::process::id()));
+        std::fs::write(&p, b"{}").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap(); // loosen first
+        restrict_perms(&p);
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(mode, 0o600, "config/history must be owner-only after restrict_perms");
+    }
+
+    #[test]
+    fn write_secure_creates_owner_only_atomically() {
+        let p = std::env::temp_dir().join(format!("clipsync_ws_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        write_secure(&p, b"{\"k\":1}").unwrap(); // brand-new file — never 0644, even briefly
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        let content = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(mode, 0o600, "write_secure must create the file 0600 from the start");
+        assert_eq!(content, b"{\"k\":1}", "content round-trips through the atomic rename");
     }
 }

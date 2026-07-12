@@ -1,6 +1,6 @@
 # Clipsync 架构
 
-> 当前状态文档（v0.1.2）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
+> 当前状态文档（v0.2.10）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
 > 设计/研究的历史记录见 `docs/` 下其它时点性文件（`architecture_decision_3way_*` 等）。
 
 ## 总体形态
@@ -34,7 +34,7 @@ workspace 成员：`["clipsync-daemon", "clipsync-tauri"]`（`clipsync-app`、`s
 
 | 模块 | 作用 |
 |---|---|
-| `sync.rs` | 状态机：连 relay、`hello`、收发 event、HLC LWW 全序、防回环（write-token + 3s 本地复制保护）、断线重连、`Devices` 名册（relay 广播驱动）、`EngineFlags.conn_status`（0 离线 / 1 连接中 / 2 在线）|
+| `sync.rs` | 状态机：连 relay、`hello`、收发 event、HLC LWW 全序、防回环（**像素级 `image_fp` + `current_content_fp` 5s 窗 + `WriteOutcome` 三态**，v0.2.9）、断线重连、`Devices` 名册（relay 广播驱动）、`EngineFlags.conn_status`（0 离线 / 1 连接中 / 2 在线）|
 | `crypto.rs` | GroupKey→HKDF 子密钥（`K_clip` / `K_event_id`）；XChaCha20-Poly1305 内容加密；`event_id = HMAC(K_event_id, …)`（不含明文哈希）；定长二进制 AAD 绑进 AEAD；X25519 配对握手 |
 | `model.rs` | `Bundle`（多格式：text/plain · image/png · text/rtf）、`DeviceInfo`、WS 消息类型、HLC |
 | `platform/` | `Clipboard` trait + 3 后端：`macos`(NSPasteboard/objc)、`windows`(Win32，`CF_DIB`↔PNG)、`mock`(内存，测试) |
@@ -53,7 +53,11 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 - **传输**：`tokio-tungstenite`，`MaybeTlsStream`（即 `ws://` 或 `wss://` 皆可，TLS 走 native-tls）。带退避重连。
 - **消息**（节选）：上行 `hello` / `event`（带 cursor）/ stash 增删 / `ping`；下行 `Devices` / `Event` / `Ack` / `SyncBegin` / `SyncComplete` / `StashItem` / `StashSnapshot` / `StashRemoved` / `Pong` / `Error`。
 - **冲突解决**：HLC（混合逻辑时钟，抗时钟回拨）+ LWW 全序 `(wall, logical, origin)`。
-- **防回环**：写本地剪贴板时打 app-private write-token marker + 最近写入 LRU 抑制；远端事件落地前有 **3s 本地复制保护**（grace window），避免覆盖用户刚复制的内容。
+- **防回环**（v0.2.9 重构，取代旧 write-token+3s LRU）：
+  - **像素级指纹 `image_fp`**：图片按解码后 RGB 像素（忽略 α）哈希，对 PNG↔CF_DIB 重编码不变——旧的原始 PNG 字节哈希在 Windows round-trip 后必失配，是图片无限回环的根因。
+  - **`current_content_fp`（5s 窗）**：一份"剪贴板当前逻辑内容"的指纹+时间戳；新观测内容若在窗内等于它即判为 bounce-back 不再广播；单值非集合故 X→Y→X 仍广播，时间窗非永久故过窗再复制同内容仍同步（spec 要求）。在 apply 时无条件登记（不管写成败），覆盖同机第二实例。
+  - **`WriteOutcome` 三态**（`Written(seq)` / `Abandoned` / `Failed`）：写剪贴板返回真实成败 + 写后序列号（持锁期读，收紧 TOCTOU）；写成或被抢先（`Abandoned`）都登记 `current_content_fp`（覆盖同机第二实例），`Failed` 不登记、绝不谎报 current。
+  - app-private write-token marker 保留为快路提示；远端事件落地仍有 **3s 本地复制 grace**，避免覆盖用户刚复制的内容。
 - **设备名册**：relay **权威**。relay 在 `Devices` 消息里广播某 account 的设备在线状态，客户端**整体替换**本地名册；离线设备保留（带 `last_seen`）直到 relay 进程重启。
 
 ## 加密（E2EE）
@@ -88,15 +92,15 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 复制 → poll_clipboard(change_count 闸) → Bundle(text/png/rtf)
    → 加密(XChaCha20) + HLC 时间戳 + event_id → WS 上行 relay
    → relay 广播同 account 其它设备（含发送者，relay 不解密）
-   → 对端 apply_event: LWW 比较 → write_rich 写本地剪贴板
-      ↳ 3s grace 保护本机刚复制内容不被覆盖；write-token 防回环
+   → 对端 apply_event: LWW 比较（输家进 history 不写剪贴板）→ write_rich 写本地剪贴板
+      ↳ current_content_fp + image_fp 防回环；3s grace 保护本机刚复制内容；WriteOutcome 三态
 ```
 
 ## 构建 / 部署拓扑
 
 | 目标 | 方式 |
 |---|---|
-| macOS `.app` + `.dmg` | `build_macos_app.sh`（系统工具链 sips/iconutil/hdiutil，ad-hoc 签名，`LSUIElement=true`）|
+| macOS `.app` + `.dmg` | `build_macos_app.sh`（系统工具链 sips/iconutil/hdiutil，**稳定自签**「Clipsync Self-Signed」若存在否则 ad-hoc，`LSUIElement=true`）；一次性 `setup-signing.sh` 建证书使权限授权跨重建保留 |
 | Windows `.exe` | `build_windows_installer.sh`（**cargo-xwin** 交叉编译 MSVC + **makensis** NSIS per-user，`$LOCALAPPDATA\Programs\Clipsync`）|
 | relay | `go build` → VPS systemd 常驻，`ws://…:9099` |
 | 发布 | GitHub 私库 `zhuisen/clipsync` Release（dmg + setup.exe，版本号文件名）|
@@ -105,4 +109,4 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 
 ## 已知边界 / 未做
 
-代码签名 / 公证 · relay TLS(wss)（当前 ws，内容已 E2EE，明文仅元数据）· 大文件分块 · stash TTL · OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对（当前短码文本）· 设备移除为本地隐藏（非 relay 级 forget，跨设备不同步）· 早期 `docs/` 提到的 tusd / SQLite / Caddy 是规划项，当前 relay 是单一内存 WS hub。
+macOS 公证（notarization；本地稳定自签已做，见构建表）· Windows 签名 / SmartScreen · relay TLS(wss)（当前 ws；**hello 帧含 relay token 明文上行**，内容 E2EE 但 token/完整性/元数据未保护）· relay token 硬编码默认 `testtoken`（部署应换随机值）· config.json/history.json 落盘（Unix 创建即 0600 原子写；history.json 仍明文，静态加密未做）· 通用文件/虚拟文件剪贴板（stash 已按 256KB chunk 分块传输，普通文件粘贴未做）· stash TTL / 配额（当前 relay 内存无界）· OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对（当前短码文本）· 设备移除为本地隐藏（非 relay 级 forget）· 引擎宿主 API（无 stop/reconfigure，状态靠轮询；抽成 Snapslate helper 的前置）· 早期 `docs/` 提到的 tusd / SQLite / Caddy 是规划项，当前 relay 是单一内存 WS hub。

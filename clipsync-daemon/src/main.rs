@@ -51,6 +51,7 @@ async fn main() -> anyhow::Result<()> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(config::default_path);
     let file = config::load(&cfg_path);
+    config::restrict_perms(&cfg_path); // tighten an existing 0644 config (group_key+token) at startup
 
     let pick = |cli: Option<String>, f: Option<String>| cli.or(f);
     let account = pick(args.account, file.account);

@@ -287,10 +287,7 @@ pub fn save_history(path: &std::path::Path, items: &[HistoryItem]) {
         })
         .collect();
     if let Ok(json) = serde_json::to_vec(&persisted) {
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+        let _ = crate::config::write_secure(path, &json); // atomic, 0600 from creation
     }
 }
 
@@ -734,10 +731,12 @@ fn poll_clipboard(
         let item = HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: Some(lf.clone()), image: None, pinned: false, rtf: snap.rtf };
         (bundle, h, item)
     } else {
-        // A user clipboard change we can't read/broadcast (e.g. a Windows screenshot image —
-        // image reading isn't implemented there). clipsync never WRITES unreadable content,
-        // so this is always user-originated: protect it from remote overwrite via the grace
-        // window, otherwise the next remote clip silently replaces the user's screenshot.
+        // A clipboard change whose sequence we saw but that yielded no syncable Bundle: image
+        // sync off, an unsupported format, a decode failure, OR a transient snapshot read
+        // failure (both platforms DO read PNG/CF_DIB now). Usually user-originated, so protect
+        // it from remote overwrite via the grace window rather than letting the next remote
+        // clip silently replace it. (A retryable read failure that also blocks re-read is a
+        // separate known issue — see the snapshot-validity follow-up.)
         st.last_local_copy_at = now_ms();
         return None;
     };
@@ -992,14 +991,18 @@ fn apply_event(
     let bundle = Bundle::from_plaintext_bytes(&pt)?;
 
     let incoming = (ev.hlc.order_key(), origin);
-    if let Some(last) = st.last_applied {
-        if incoming <= last {
-            debug!("LWW: dropping stale/concurrent-loser event");
-            return Ok(());
-        }
+    // LWW loser = an event that is not newer than what we last applied (stale, or the
+    // losing side of two near-simultaneous copies). It must NOT touch the live clipboard,
+    // but it IS real content from another device — record it in history (forced history_only
+    // below) instead of dropping it, so a near-tie doesn't make the loser's clip vanish
+    // entirely on the receiver. It does not advance the HLC / last_applied (the winner stays).
+    let lww_loser = matches!(st.last_applied, Some(last) if incoming <= last);
+    if lww_loser {
+        debug!("LWW: loser -> history only (not applied to clipboard)");
+    } else {
+        st.hlc.merge(ev.hlc);
+        st.last_applied = Some(incoming);
     }
-    st.hlc.merge(ev.hlc);
-    st.last_applied = Some(incoming);
 
     // Canonical fingerprint of this remote content (pixel-level for images).
     let fp = bundle.content_fp();
@@ -1020,7 +1023,7 @@ fn apply_event(
     // history-only (don't touch the live clipboard) when the user just copied (grace),
     // we're replaying a reconnect snapshot (syncing), we hold unbroadcast local content,
     // or the clipboard already shows this exact content (already_current).
-    let history_only = in_grace || st.syncing || st.clipboard_local_unsynced || already_current;
+    let history_only = in_grace || st.syncing || st.clipboard_local_unsynced || already_current || lww_loser;
 
     if bundle.is_image() {
         if let Some(png) = bundle.image_png_bytes() {
@@ -1331,5 +1334,26 @@ mod tests {
         assert!(poll_clipboard(&mut st, &clip, &history, &None).is_some(), "Y broadcasts");
         clip.user_copy("X", false, false);
         assert!(poll_clipboard(&mut st, &clip, &history, &None).is_some(), "second X must ALSO broadcast (current is Y, not X)");
+    }
+
+    // An LWW loser (an event not newer than what we last applied) must NOT overwrite the
+    // clipboard, but it IS real content from another device and must still land in history
+    // — otherwise a near-simultaneous copy on the losing side vanishes on the receiver.
+    #[test]
+    fn lww_loser_goes_to_history_not_clipboard() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [41u8; 32];
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut recv = test_state(gk, [9u8; 16]);
+        let mut sender = test_state(gk, [1u8; 16]);
+        // Pin last_applied to the maximum order key so any incoming event loses LWW.
+        let pinned = Some(((u64::MAX, u32::MAX), [0u8; 16]));
+        recv.last_applied = pinned;
+
+        apply_event(&mut recv, &clip, &history, &None, clip_event(&mut sender, "loser")).unwrap();
+        assert_eq!(clip.current(), None, "LWW loser must not touch the clipboard");
+        assert_eq!(history.as_ref().unwrap().lock().unwrap().len(), 1, "LWW loser must still be recorded in history");
+        assert_eq!(recv.last_applied, pinned, "LWW loser must NOT advance last_applied (winner still holds)");
     }
 }
