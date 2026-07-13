@@ -706,10 +706,12 @@ dependencies = [
 
 [[package]]
 name = "clipsync-tauri"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "base64 0.22.1",
+ "block2",
  "clipsync-daemon",
+ "objc2-app-kit",
  "open",
  "rfd",
  "serde",

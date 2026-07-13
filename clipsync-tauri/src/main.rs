@@ -21,6 +21,13 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 /// so one accelerator covers both platforms.
 const DEFAULT_HOTKEY: &str = "CommandOrControl+Shift+V";
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 struct AppState {
     history: History,
     stash: Stash,
@@ -34,6 +41,13 @@ struct AppState {
     pinned: Arc<AtomicBool>,
     devices: Devices,
     own_device: String,
+    /// True while the left mouse button is held anywhere on the system (set by a macOS global
+    /// monitor). The popover's blur auto-hide is suppressed while it's true, so a file drag from
+    /// another app can reach the still-visible popover instead of it collapsing on focus loss.
+    pointer_down: Arc<AtomicBool>,
+    /// now_ms() of the last file dropped into the stash — the drag re-arm keeps the popover open
+    /// (and focuses it) if a drop just landed, rather than hiding right after.
+    last_drop_at: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Apply window chrome/size for the two floating modes.
@@ -254,6 +268,66 @@ fn set_login_item(_enable: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+// Keep the menu-bar popover open while the user drags a file in from another app. A file drag
+// requires clicking the source app, which blurs clipsync and would auto-hide the popover before
+// the drag arrives. We watch the LEFT MOUSE BUTTON globally (mouse events only → no Accessibility
+// / Input-Monitoring TCC permission) and suppress the blur-hide while it's held; on release we
+// re-arm: keep the panel up (+focus) if a file just dropped, else hide if still unfocused.
+#[cfg(target_os = "macos")]
+fn install_drag_monitor(
+    app: tauri::AppHandle,
+    pointer_down: Arc<AtomicBool>,
+    popover: Arc<AtomicBool>,
+    pinned: Arc<AtomicBool>,
+    last_drop_at: Arc<std::sync::atomic::AtomicU64>,
+) {
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
+    use std::ptr::NonNull;
+    let handler = block2::RcBlock::new(move |event: NonNull<NSEvent>| {
+        let ty = unsafe { event.as_ref() }.r#type();
+        if ty == NSEventType::LeftMouseDown {
+            pointer_down.store(true, Ordering::Relaxed);
+        } else if ty == NSEventType::LeftMouseUp {
+            pointer_down.store(false, Ordering::Relaxed);
+            if !popover.load(Ordering::Relaxed) || pinned.load(Ordering::Relaxed) {
+                return;
+            }
+            // Re-arm after a short delay so a drop landing on us settles first (add_stash_path
+            // stamps last_drop_at). Just dropped → keep the panel up + focus it; otherwise if the
+            // drag/click went elsewhere (still unfocused), collapse as usual.
+            let (app2, pop2, pin2, drop2, pd2) = (
+                app.clone(),
+                popover.clone(),
+                pinned.clone(),
+                last_drop_at.clone(),
+                pointer_down.clone(),
+            );
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if !pop2.load(Ordering::Relaxed) || pin2.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(w) = app2.get_webview_window("main") else {
+                    return;
+                };
+                if now_ms().saturating_sub(drop2.load(Ordering::Relaxed)) < 800 {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                } else if !pd2.load(Ordering::Relaxed) && !w.is_focused().unwrap_or(false) {
+                    // Re-check pointer_down: a NEW drag may have started during the 200ms wait
+                    // ("click to activate Finder, then grab a file") — don't hide the drop target.
+                    let _ = w.hide();
+                }
+            });
+        }
+    });
+    let mask = NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp;
+    // The returned monitor object must stay alive for the monitor to keep firing; it lives for
+    // the whole app, so leak it.
+    let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &handler);
+    std::mem::forget(monitor);
+}
+
 // ---------- commands ----------
 
 #[tauri::command]
@@ -442,6 +516,10 @@ async fn add_stash(state: State<'_, AppState>) -> Result<usize, String> {
 
 #[tauri::command]
 fn add_stash_path(state: State<AppState>, path: String) -> Result<(), String> {
+    // Stamp the drop time FIRST — before the (possibly slow, up to 50MB) file read — so the drag
+    // re-arm sees "a drop landed" even when the read runs past its 200ms wait. Intent is the drop
+    // happening, not the read succeeding.
+    state.last_drop_at.store(now_ms(), Ordering::Relaxed);
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     if bytes.len() > sync::MAX_STASH_BYTES {
         return Err(format!("文件过大(>{}MB)", sync::MAX_STASH_BYTES / (1024 * 1024)));
@@ -933,6 +1011,8 @@ fn main() {
     let popover_init = file.panel_mode.as_deref().unwrap_or(config::default_panel_mode()) == "popover";
     let popover_mode = Arc::new(AtomicBool::new(popover_init));
     let pinned = Arc::new(AtomicBool::new(false));
+    let pointer_down = Arc::new(AtomicBool::new(false));
+    let last_drop_at = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let initial_hotkey = file.hotkey.clone().unwrap_or_else(|| DEFAULT_HOTKEY.to_string());
     let saved_size = file.win_w.zip(file.win_h);
     let cfg_path_save = cfg_path.clone();
@@ -953,12 +1033,17 @@ fn main() {
         pinned: pinned.clone(),
         devices,
         own_device,
+        pointer_down: pointer_down.clone(),
+        last_drop_at: last_drop_at.clone(),
     };
 
     let exiting = Arc::new(AtomicBool::new(false));
     let exiting_setup = exiting.clone();
     let popover_setup = popover_mode.clone();
     let pinned_setup = pinned.clone();
+    let pointer_down_setup = pointer_down.clone();
+    #[cfg(target_os = "macos")]
+    let last_drop_setup = last_drop_at.clone();
 
     // periodic background saver: persist history (incl. pins) every few seconds so a
     // restart/crash doesn't lose it. A cheap signature check skips no-op writes.
@@ -1037,6 +1122,16 @@ fn main() {
             if let Some(start) = engine_starter {
                 start();
             }
+            // macOS: global mouse monitor so a file drag from another app can reach the popover
+            // instead of it auto-hiding on blur (see install_drag_monitor).
+            #[cfg(target_os = "macos")]
+            install_drag_monitor(
+                app.handle().clone(),
+                pointer_down_setup.clone(),
+                popover_setup.clone(),
+                pinned_setup.clone(),
+                last_drop_setup.clone(),
+            );
             let win = app.get_webview_window("main").expect("main window");
 
             #[cfg(target_os = "macos")]
@@ -1159,6 +1254,7 @@ fn main() {
             let ex = exiting_setup.clone();
             let pm_blur = popover_setup.clone();
             let pinned_blur = pinned_setup.clone();
+            let pointer_down_blur = pointer_down_setup.clone();
             win.on_window_event(move |ev| match ev {
                 WindowEvent::CloseRequested { api, .. } => {
                     if !ex.load(Ordering::SeqCst) {
@@ -1183,11 +1279,22 @@ fn main() {
                             }
                         }
                     }
-                    // popover auto-collapses on blur — UNLESS pinned (置顶), in which
-                    // case the user asked it to stay open and on top.
-                    if pm_blur.load(Ordering::Relaxed) && !pinned_blur.load(Ordering::Relaxed) {
+                    // popover auto-collapses on blur — UNLESS pinned (置顶), OR the mouse button
+                    // is currently held (the user is grabbing/dragging a file from another app;
+                    // hiding now would kill the drop target before the drag reaches it). When the
+                    // button is released, the global monitor re-arms the hide (see setup()).
+                    if pm_blur.load(Ordering::Relaxed)
+                        && !pinned_blur.load(Ordering::Relaxed)
+                        && !pointer_down_blur.load(Ordering::Relaxed)
+                    {
                         let _ = win2.hide();
                     }
+                }
+                WindowEvent::Focused(true) => {
+                    // Self-heal: if a mouse-up was ever swallowed (e.g. by a drag session) and left
+                    // pointer_down stuck true, clear it whenever the panel regains focus so the
+                    // blur auto-hide can never get permanently disabled.
+                    pointer_down_blur.store(false, Ordering::Relaxed);
                 }
                 _ => {}
             });

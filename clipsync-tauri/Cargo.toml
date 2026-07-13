@@ -1,6 +1,6 @@
 [package]
 name = "clipsync-tauri"
-version = "0.2.11"
+version = "0.2.12"
 edition = "2021"
 description = "clipsync Tauri front-end (Liquid Glass UI) over the clipsync sync engine"
 
@@ -25,6 +25,15 @@ base64 = "0.22"
 # The update check shells out to the user's local `gh` CLI (their existing GitHub
 # login) — no token, no HTTP client dependency.
 open = "5"
+
+# macOS-only: a global NSEvent monitor for left mouse down/up (mouse events, NOT keys — so
+# NO Accessibility/Input-Monitoring TCC permission is required) lets the menu-bar popover stay
+# open while the user drags a file in from another app, instead of auto-hiding on blur before
+# the drag can reach it. objc2-app-kit is already in the tree (via tauri); we just enable NSEvent.
+[target.'cfg(target_os = "macos")'.dependencies]
+# default-features off so we don't compile every AppKit module — just NSEvent + block2 support.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "block2"] }
+block2 = "0.6"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
