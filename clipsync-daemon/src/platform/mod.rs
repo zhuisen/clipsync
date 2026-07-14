@@ -3,6 +3,8 @@
 //! "devices" on one machine (one system clipboard can't represent two devices).
 
 pub mod mock;
+// Portable (not cfg-gated) so the byte-level DIB layout is unit-testable everywhere.
+pub mod dib;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "windows")]

@@ -7,6 +7,7 @@
 //! skip. `::windows::` paths are used so the `windows` crate is unambiguous
 //! relative to this module's name.
 
+use super::dib;
 use super::{ClipSnapshot, Clipboard, WriteOutcome};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -36,7 +37,6 @@ const CAN_UPLOAD_FMT_NAME: &str = "CanUploadToCloudClipboard";
 const PNG_FMT_NAME: &str = "PNG";
 const RTF_FMT_NAME: &str = "Rich Text Format";
 const MAX_CHARS: usize = 256 * 1024; // bound the NUL scan
-const BI_BITFIELDS: u32 = 3;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -171,83 +171,6 @@ unsafe fn set_text_utf16(text: &str) -> bool {
     }
 }
 
-/// Offset of the pixel array inside a packed DIB (CF_DIB/CF_DIBV5): header bytes +
-/// any BI_BITFIELDS masks (only present for the bare 40-byte header; V4/V5 carry
-/// masks inside the header) + palette (<=8bpp). Used to synthesize a BITMAPFILEHEADER.
-fn dib_pixel_offset(dib: &[u8]) -> Option<usize> {
-    if dib.len() < 40 {
-        return None;
-    }
-    let bi_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
-    let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?) as usize;
-    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
-    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
-    let palette = if bit_count <= 8 {
-        let n = if clr_used != 0 { clr_used } else { 1usize << bit_count };
-        n * 4
-    } else {
-        0
-    };
-    let masks = if compression == BI_BITFIELDS && bi_size == 40 { 12 } else { 0 };
-    Some(bi_size + masks + palette)
-}
-
-/// Wrap a packed DIB into a BMP file (prepend a BITMAPFILEHEADER) and re-encode as
-/// PNG so it flows through the same path as macOS public.png images.
-fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
-    let pix_off = dib_pixel_offset(dib)?;
-    let file_size = 14 + dib.len();
-    let mut bmp = Vec::with_capacity(file_size);
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
-    bmp.extend_from_slice(&0u16.to_le_bytes()); // bfReserved1
-    bmp.extend_from_slice(&0u16.to_le_bytes()); // bfReserved2
-    bmp.extend_from_slice(&((14 + pix_off) as u32).to_le_bytes()); // bfOffBits
-    bmp.extend_from_slice(dib);
-    let img = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp).ok()?;
-    let mut out = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .ok()?;
-    Some(out)
-}
-
-/// Decode PNG and build a 32bpp bottom-up BGRA CF_DIB so any Windows app (Paint,
-/// Word, ...) can paste a received image.
-fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
-    if !crate::model::png_within_limits(png) {
-        return None; // reject decompression bombs before the full decode + DIB allocation
-    }
-    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
-    let rgba = img.to_rgba8();
-    let (w, h) = (rgba.width(), rgba.height());
-    if w == 0 || h == 0 || w > i32::MAX as u32 || h > i32::MAX as u32 {
-        return None;
-    }
-    let row_bytes = w as usize * 4;
-    let mut out = Vec::with_capacity(40 + row_bytes * h as usize);
-    out.extend_from_slice(&40u32.to_le_bytes()); // biSize (BITMAPINFOHEADER)
-    out.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
-    out.extend_from_slice(&(h as i32).to_le_bytes()); // biHeight (+ = bottom-up)
-    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
-    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
-    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
-    out.extend_from_slice(&((row_bytes * h as usize) as u32).to_le_bytes()); // biSizeImage
-    out.extend_from_slice(&2835i32.to_le_bytes()); // biXPelsPerMeter (~72dpi)
-    out.extend_from_slice(&2835i32.to_le_bytes()); // biYPelsPerMeter
-    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
-    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
-    for y in (0..h).rev() {
-        for x in 0..w {
-            let p = rgba.get_pixel(x, y).0; // [R, G, B, A]
-            out.push(p[2]);
-            out.push(p[1]);
-            out.push(p[0]);
-            out.push(p[3]);
-        }
-    }
-    Some(out)
-}
-
 pub struct WindowsClipboard;
 
 impl WindowsClipboard {
@@ -347,8 +270,8 @@ impl Clipboard for WindowsClipboard {
             // poll_clipboard gives the image precedence.
             let mut image = read_global(png_fmt()).filter(|b| b.len() > 8);
             if image.is_none() {
-                if let Some(dib) = read_global(CF_DIBV5).or_else(|| read_global(CF_DIB)) {
-                    image = dib_to_png(&dib);
+                if let Some(raw) = read_global(CF_DIBV5).or_else(|| read_global(CF_DIB)) {
+                    image = dib::dib_to_png(&raw);
                 }
             }
 
@@ -417,9 +340,12 @@ impl Clipboard for WindowsClipboard {
     }
 
     fn write_image(&self, png: &[u8], write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
-        // Build the CF_DIB before touching the clipboard (decode can fail) so we never
-        // clear the clipboard for nothing.
-        let Some(dib) = png_to_dib(png) else {
+        // Build both DIBs before touching the clipboard (decode can fail) so we never
+        // clear the clipboard for nothing. CF_DIBV5 defines the alpha channel so
+        // alpha-aware apps render transparency; the opaque CF_DIB is a visible fallback
+        // for apps that read CF_DIB and honor its "undefined" 4th byte (which used to
+        // make transparent images paste as blank).
+        let Some((dibv5, dib)) = dib::png_to_clipboard_dibs(png) else {
             return WriteOutcome::Failed;
         };
         unsafe {
@@ -431,15 +357,17 @@ impl Clipboard for WindowsClipboard {
                 return WriteOutcome::Abandoned;
             }
             let _ = EmptyClipboard();
-            // CF_DIB for universal paste; the registered "PNG" format for apps that
-            // prefer lossless; plus our write-token marker (loop guard).
+            // CF_DIBV5 (alpha-defined) first, then an opaque CF_DIB fallback, plus the
+            // registered "PNG" format for apps that prefer lossless; plus our write-token
+            // marker (loop guard).
+            let ok_v5 = set_global(CF_DIBV5, &dibv5);
             let ok_dib = set_global(CF_DIB, &dib);
             let ok_png = set_global(png_fmt(), png);
             let _ = set_global(marker_fmt(), &write_token);
             let seq = GetClipboardSequenceNumber() as i64; // read while still holding the lock
             let _ = CloseClipboard();
-            // Written if either pasteable image format landed.
-            if ok_dib || ok_png { WriteOutcome::Written(seq) } else { WriteOutcome::Failed }
+            // Written if any pasteable image format landed.
+            if ok_v5 || ok_dib || ok_png { WriteOutcome::Written(seq) } else { WriteOutcome::Failed }
         }
     }
 }
