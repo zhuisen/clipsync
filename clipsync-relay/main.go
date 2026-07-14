@@ -7,6 +7,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"log"
@@ -411,13 +412,184 @@ func (h *hub) handleStashDel(acc *account, accName string, id string) {
 	}
 }
 
+// ---------- pairing rendezvous (pre-auth, content-confidential mailbox) ----------
+//
+// Fresh devices have no account/group_key yet, so pairing runs on a SEPARATE pre-auth
+// endpoint (/pair) that only shuttles OPAQUE handshake payloads between the two parties
+// sharing a nameplate. The relay never sees the pairing secret (the out-of-band short code)
+// nor the transferred config (X25519-handshake-encrypted, readable only by the guest).
+// Guarded by a per-conn 2-min read deadline (idle conns auto-expire), a mailbox cap, and a
+// tiny read limit. Reuses the proven `conn`/`deliver` done-channel pattern (never close send).
+const (
+	pairTTL       = 2 * time.Minute
+	maxMailboxes  = 4096
+	pairReadLimit = 64 * 1024
+	nameplateLen  = 5
+	// unambiguous alphabet (no 0/O/1/I/L) so a code survives being read aloud / retyped.
+	nameplateAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+)
+
+type mailbox struct {
+	host  *conn
+	guest *conn
+}
+
+type pairHub struct {
+	mu    sync.Mutex
+	boxes map[string]*mailbox
+}
+
+func newPairHub() *pairHub { return &pairHub{boxes: map[string]*mailbox{}} }
+
+// Cryptographically-random nameplate — unpredictable so an attacker can't pre-join active
+// mailboxes to block a pairing. Caller holds ph.mu; retries on the astronomically rare clash.
+func (ph *pairHub) allocNameplate() string {
+	buf := make([]byte, nameplateLen)
+	for try := 0; try < 50; try++ {
+		if _, err := rand.Read(buf); err != nil {
+			return ""
+		}
+		np := make([]byte, nameplateLen)
+		for i, b := range buf {
+			np[i] = nameplateAlphabet[int(b)%len(nameplateAlphabet)]
+		}
+		s := string(np)
+		if _, exists := ph.boxes[s]; !exists {
+			return s
+		}
+	}
+	return ""
+}
+
+func (ph *pairHub) servePair(w http.ResponseWriter, r *http.Request) {
+	ws, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer ws.Close()
+	ws.SetReadLimit(pairReadLimit)
+	_ = ws.SetReadDeadline(time.Now().Add(pairTTL)) // total pairing budget
+
+	c := &conn{ws: ws, send: make(chan []byte, 8), done: make(chan struct{})}
+	go func() {
+		for {
+			select {
+			case msg := <-c.send:
+				if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+					return
+				}
+			case <-c.done:
+				return
+			}
+		}
+	}()
+
+	var myNameplate string
+	var iAmHost bool
+	defer func() {
+		close(c.done) // never close(c.send)
+		if myNameplate == "" {
+			return
+		}
+		ph.mu.Lock()
+		if mb := ph.boxes[myNameplate]; mb != nil {
+			other := mb.guest
+			if !iAmHost {
+				other = mb.host
+			}
+			delete(ph.boxes, myNameplate)
+			if other != nil {
+				deliverLossy(other, mustJSON(map[string]any{"type": "pair_closed"}))
+			}
+		}
+		ph.mu.Unlock()
+	}()
+
+	for {
+		_, raw, err := ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		var m struct {
+			Type      string          `json:"type"`
+			Nameplate string          `json:"nameplate"`
+			Payload   json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(raw, &m) != nil {
+			continue
+		}
+		switch m.Type {
+		case "pair_open":
+			if myNameplate != "" {
+				continue
+			}
+			ph.mu.Lock()
+			if len(ph.boxes) >= maxMailboxes {
+				ph.mu.Unlock()
+				deliver(c, mustJSON(map[string]any{"type": "error", "message": "relay pairing busy"}))
+				return
+			}
+			np := ph.allocNameplate()
+			if np == "" {
+				ph.mu.Unlock()
+				deliver(c, mustJSON(map[string]any{"type": "error", "message": "nameplate alloc failed"}))
+				return
+			}
+			ph.boxes[np] = &mailbox{host: c}
+			ph.mu.Unlock()
+			myNameplate = np
+			iAmHost = true
+			deliver(c, mustJSON(map[string]any{"type": "pair_opened", "nameplate": np}))
+		case "pair_join":
+			if myNameplate != "" {
+				continue
+			}
+			ph.mu.Lock()
+			mb := ph.boxes[m.Nameplate]
+			if mb == nil || mb.host == nil || mb.guest != nil {
+				ph.mu.Unlock()
+				deliver(c, mustJSON(map[string]any{"type": "error", "message": "无效或已被占用的配对码"}))
+				return
+			}
+			mb.guest = c
+			host := mb.host
+			ph.mu.Unlock()
+			myNameplate = m.Nameplate
+			iAmHost = false
+			deliver(host, mustJSON(map[string]any{"type": "pair_joined"}))
+			deliver(c, mustJSON(map[string]any{"type": "pair_joined"}))
+		case "pair_msg":
+			if myNameplate == "" {
+				continue
+			}
+			ph.mu.Lock()
+			var other *conn
+			if mb := ph.boxes[myNameplate]; mb != nil {
+				if iAmHost {
+					other = mb.guest
+				} else {
+					other = mb.host
+				}
+			}
+			ph.mu.Unlock()
+			if other != nil {
+				deliver(other, mustJSON(map[string]any{"type": "pair_msg", "payload": m.Payload}))
+			}
+		case "pair_close":
+			return
+		}
+	}
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:9099", "listen address")
 	token := flag.String("token", "testtoken", "shared device token (empty = accept any)")
 	flag.Parse()
 
 	h := newHub(*token)
+	ph := newPairHub()
 	http.HandleFunc("/ws", h.serve)
+	http.HandleFunc("/pair", ph.servePair)
 	log.Printf("clipsync-relay listening on %s (content-confidential)", *addr)
 	if err := http.ListenAndServe(*addr, nil); err != nil {
 		log.Fatal(err)

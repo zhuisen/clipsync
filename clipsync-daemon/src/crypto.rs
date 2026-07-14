@@ -2,8 +2,9 @@
 //! - GK -> HKDF -> K_clip / K_event_id (no multi-purpose use of GK)
 //! - content AEAD = XChaCha20-Poly1305 with fixed-width binary AAD
 //! - event_id = HMAC(K_event_id, epoch||origin||seq)[..16]  (NO plaintext hash)
-//! - pairing = ephemeral X25519 + pair_secret folded into the key schedule
-//!   (Noise_NNpsk0-style), all-zero DH rejected, key confirmation both ways.
+//! - pairing = SPAKE2 balanced PAKE over the short code (see `pairing.rs`); the
+//!   primitives here (lp/confirm_tag/ct_eq) only build the transcript + key
+//!   confirmation on top of the SPAKE2 session key.
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
@@ -12,7 +13,7 @@ use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
-use x25519_dalek::{PublicKey, StaticSecret};
+use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -62,18 +63,7 @@ pub fn decrypt(k_clip: &[u8; 32], nonce: &[u8; 24], aad: &[u8], ct: &[u8]) -> Re
         .map_err(|_| "decrypt/auth failed".to_string())
 }
 
-// ---------- pairing ----------
-
-pub struct Ephemeral {
-    secret: StaticSecret,
-    pub public: [u8; 32],
-}
-
-pub fn gen_ephemeral() -> Ephemeral {
-    let secret = StaticSecret::random_from_rng(OsRng);
-    let public = PublicKey::from(&secret).to_bytes();
-    Ephemeral { secret, public }
-}
+// ---------- pairing transcript / key-confirmation helpers ----------
 
 /// length-prefixed append (u32 BE len || bytes) for unambiguous transcripts.
 pub fn lp(buf: &mut Vec<u8>, x: &[u8]) {
@@ -81,23 +71,19 @@ pub fn lp(buf: &mut Vec<u8>, x: &[u8]) {
     buf.extend_from_slice(x);
 }
 
-/// k_pair = HKDF-Expand(HKDF-Extract(salt=pair_secret, ikm=DH), info=transcript).
-/// Rejects all-zero / low-order DH (RFC 7748).
-pub fn derive_pair_key(
-    pair_secret: &[u8; 32],
-    mine: &Ephemeral,
-    their_pub: &[u8; 32],
-    transcript: &[u8],
-) -> Result<[u8; 32], String> {
-    let their = PublicKey::from(*their_pub);
-    let shared = mine.secret.diffie_hellman(&their);
-    if !shared.was_contributory() {
-        return Err("all-zero/low-order DH rejected".to_string());
-    }
-    let (_prk, hk) = Hkdf::<Sha256>::extract(Some(pair_secret), shared.as_bytes());
-    let mut k = [0u8; 32];
-    hk.expand(transcript, &mut k).map_err(|_| "hkdf expand".to_string())?;
-    Ok(k)
+/// Expand the raw SPAKE2 output into *independent* confirm + seal subkeys, each bound to the
+/// full pairing transcript. Key separation: the confirm HMAC key and the AEAD key are never the
+/// same value, so revealing a confirm tag cannot interact with the sealed-bundle cipher.
+pub fn pair_subkeys(spake_key: &[u8], transcript: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let hk = Hkdf::<Sha256>::new(Some(b"clipsync-pair-v2"), spake_key);
+    let (mut confirm, mut seal) = ([0u8; 32], [0u8; 32]);
+    let mut info_confirm = transcript.to_vec();
+    info_confirm.extend_from_slice(b"|confirm");
+    let mut info_seal = transcript.to_vec();
+    info_seal.extend_from_slice(b"|seal");
+    hk.expand(&info_confirm, &mut confirm).expect("hkdf pair confirm key");
+    hk.expand(&info_seal, &mut seal).expect("hkdf pair seal key");
+    (confirm, seal)
 }
 
 pub fn confirm_tag(k_pair: &[u8; 32], label: &[u8], transcript: &[u8]) -> [u8; 32] {
@@ -107,15 +93,10 @@ pub fn confirm_tag(k_pair: &[u8; 32], label: &[u8], transcript: &[u8]) -> [u8; 3
     mac.finalize().into_bytes().into()
 }
 
+/// Constant-time equality (subtle) — used to compare confirm tags without a
+/// timing side channel the compiler could reintroduce on a hand-rolled loop.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    a.ct_eq(b).into()
 }
 
 #[cfg(test)]
@@ -164,59 +145,28 @@ mod tests {
         assert!(decrypt(&keys.k_clip, &nonce, &bad_aad, &ct).is_err());
     }
 
-    fn build_transcript(ek_a: &[u8; 32], ek_b: &[u8; 32], pair_id: &[u8]) -> Vec<u8> {
-        let mut t = Vec::new();
-        lp(&mut t, b"1");
-        lp(&mut t, b"X25519-HKDFSHA256-XChaCha20");
-        lp(&mut t, b"A");
-        lp(&mut t, b"B");
-        lp(&mut t, pair_id);
-        lp(&mut t, ek_a);
-        lp(&mut t, ek_b);
-        t
-    }
-
     #[test]
-    fn pairing_both_sides_agree_and_transfer_gk() {
-        let gk = [42u8; 32]; // A holds this
-        let pair_secret = random_bytes::<32>(); // in QR, both sides have it
-        let pair_id = b"pair-0001";
+    fn pair_subkeys_separated_transcript_bound_and_confirm_matches() {
+        let spake = [5u8; 32]; // stand-in for a raw SPAKE2 output
+        let mut t1 = Vec::new();
+        lp(&mut t1, b"clipsync-pair-2");
+        lp(&mut t1, b"msg-a");
+        lp(&mut t1, b"msg-b");
+        let mut t2 = t1.clone();
+        lp(&mut t2, b"extra"); // a different transcript
 
-        let ek_a = gen_ephemeral();
-        let ek_b = gen_ephemeral();
-        let transcript = build_transcript(&ek_a.public, &ek_b.public, pair_id);
+        let (c1, s1) = pair_subkeys(&spake, &t1);
+        let (c1b, s1b) = pair_subkeys(&spake, &t1);
+        let (c2, _s2) = pair_subkeys(&spake, &t2);
+        assert_eq!((c1, s1), (c1b, s1b), "deterministic for same inputs");
+        assert_ne!(c1, s1, "confirm and seal keys must be independent");
+        assert_ne!(c1, c2, "different transcript -> different confirm key");
 
-        // A derives, encrypts GK, makes confirm_A
-        let k_a = derive_pair_key(&pair_secret, &ek_a, &ek_b.public, &transcript).unwrap();
-        let nonce = random_bytes::<24>();
-        let ct = encrypt(&k_a, &nonce, b"pair-deliver", &gk).unwrap();
-        let confirm_a = confirm_tag(&k_a, b"A-confirm", &transcript);
-
-        // B derives same key, verifies confirm_A, decrypts GK, makes confirm_B
-        let k_b = derive_pair_key(&pair_secret, &ek_b, &ek_a.public, &transcript).unwrap();
-        assert_eq!(k_a, k_b, "both sides derive identical pair key");
-        let confirm_a_b = confirm_tag(&k_b, b"A-confirm", &transcript);
-        assert!(ct_eq(&confirm_a, &confirm_a_b), "B verifies A's confirmation");
-        let gk_recovered = decrypt(&k_b, &nonce, b"pair-deliver", &ct).unwrap();
-        assert_eq!(gk_recovered, gk, "GK transferred securely");
-    }
-
-    #[test]
-    fn pairing_wrong_pair_secret_fails() {
-        let gk = [42u8; 32];
-        let pair_secret = random_bytes::<32>();
-        let wrong = random_bytes::<32>();
-        let ek_a = gen_ephemeral();
-        let ek_b = gen_ephemeral();
-        let transcript = build_transcript(&ek_a.public, &ek_b.public, b"pid");
-
-        let k_a = derive_pair_key(&pair_secret, &ek_a, &ek_b.public, &transcript).unwrap();
-        let nonce = random_bytes::<24>();
-        let ct = encrypt(&k_a, &nonce, b"pair-deliver", &gk).unwrap();
-
-        // attacker/B with wrong pair_secret derives a different key
-        let k_bad = derive_pair_key(&wrong, &ek_b, &ek_a.public, &transcript).unwrap();
-        assert_ne!(k_a, k_bad);
-        assert!(decrypt(&k_bad, &nonce, b"pair-deliver", &ct).is_err());
+        // confirm tags: same key+label+transcript agree in constant time; a
+        // tampered transcript or the wrong role label diverges.
+        let tag = confirm_tag(&c1, b"host-confirm", &t1);
+        assert!(ct_eq(&tag, &confirm_tag(&c1, b"host-confirm", &t1)));
+        assert!(!ct_eq(&tag, &confirm_tag(&c1, b"guest-confirm", &t1)));
+        assert!(!ct_eq(&tag, &confirm_tag(&c1, b"host-confirm", &t2)));
     }
 }

@@ -31,3 +31,4 @@ scratch/
 # OS
 .DS_Store
 .omc/
+.omx/

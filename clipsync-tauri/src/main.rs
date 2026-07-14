@@ -6,7 +6,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clipsync_daemon::platform::Clipboard;
 use clipsync_daemon::sync::{self, CmdTx, Devices, EngineCmd, EngineFlags, Flags, History, Stash, StashStatus};
-use clipsync_daemon::{config, crypto, model};
+use clipsync_daemon::{config, crypto, model, pairing_ws};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -907,6 +907,78 @@ fn import_pair_code(state: State<AppState>, code: String, device: Option<String>
     config::merge_save(&state.cfg_path, &patch).map_err(|e| e.to_string())
 }
 
+// Well-known relay rendezvous endpoint for the short-code pairing handshake. Goes through the
+// same Caddy vhost the sync WS uses (wss, TLS) — the raw :9099 port is not exposed externally.
+// This is only the relay ADDRESS (public), NOT a secret: the pre-auth /pair mailbox needs no
+// token, and the real relay token is transferred inside the encrypted handshake.
+const DEFAULT_PAIR_URL: &str = "wss://clip.43-160-245-214.sslip.io/pair";
+
+/// HOST: an already-configured device shows a one-time short code and, when a guest enters it,
+/// transfers its config (relay/account/token/group_key) over an X25519-handshake-encrypted
+/// channel. Returns immediately; progress is delivered via events: `pair-code` (the code to
+/// display) then `pair-result` ({ok:true} linked / {ok:false,error}).
+#[tauri::command]
+fn pair_host_start(app: tauri::AppHandle, state: State<AppState>) -> Result<(), String> {
+    let f = config::load(&state.cfg_path);
+    let token = f
+        .token
+        .filter(|t| !t.is_empty() && !t.starts_with('<'))
+        .ok_or("本机尚未配置 token")?;
+    let group_key = f
+        .group_key
+        .filter(|g| !g.is_empty() && !g.starts_with('<'))
+        .ok_or("本机尚未配置 group_key")?;
+    let relay = f.relay.ok_or("缺少 relay")?;
+    let bundle = clipsync_daemon::pairing::PairBundle {
+        relay,
+        account: f.account.unwrap_or_else(|| "me".into()),
+        token,
+        group_key,
+        epoch: f.epoch.unwrap_or(1),
+    };
+    let app_code = app.clone();
+    let app_done = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let res = pairing_ws::host_link(DEFAULT_PAIR_URL, bundle, move |code| {
+            let _ = app_code.emit("pair-code", code);
+        })
+        .await;
+        match res {
+            Ok(()) => {
+                let _ = app_done.emit("pair-result", json!({ "ok": true }));
+            }
+            Err(e) => {
+                let _ = app_done.emit("pair-result", json!({ "ok": false, "error": e }));
+            }
+        }
+    });
+    Ok(())
+}
+
+/// GUEST: a fresh device enters the short code, runs the handshake through the relay, decrypts
+/// the transferred config, and writes it. The caller restarts to apply it.
+#[tauri::command]
+async fn pair_guest_join(
+    app: tauri::AppHandle,
+    code: String,
+    device: Option<String>,
+) -> Result<(), String> {
+    // Grab the config path in a scope so the State guard is dropped before the await.
+    let cfg_path = { app.state::<AppState>().cfg_path.clone() };
+    let bundle = pairing_ws::guest_link(DEFAULT_PAIR_URL, &code).await?;
+    if bundle.group_key.len() != 64 || !bundle.group_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("收到的 group_key 非法".into());
+    }
+    let dev = device
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(config::hostname);
+    let patch = json!({
+        "relay": bundle.relay, "account": bundle.account, "token": bundle.token,
+        "group_key": bundle.group_key, "epoch": bundle.epoch, "device": dev, "sync_enabled": true,
+    });
+    config::merge_save(&cfg_path, &patch).map_err(|e| e.to_string())
+}
+
 /// Relaunch the app so a freshly-imported config takes effect (the engine reads
 /// config only at startup).
 #[tauri::command]
@@ -1111,6 +1183,8 @@ fn main() {
             suspend_hotkey,
             generate_pair_code,
             import_pair_code,
+            pair_host_start,
+            pair_guest_join,
             restart_app,
             app_version,
             open_url,

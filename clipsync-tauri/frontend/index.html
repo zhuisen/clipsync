@@ -178,21 +178,43 @@
             <div class="group">
               <div class="row">
                 <div class="row-main">
-                  <div class="row-label">本机配对码</div>
-                  <div class="row-sub">点击选中复制，到新设备粘贴导入（含密钥，勿外传）</div>
+                  <div class="row-label">链接新设备</div>
+                  <div class="row-sub">在这台已配置的设备上生成一次性配对码，到新设备输入即可自动加入同步组（密钥经加密握手传输，配对码本身不含明文密钥）</div>
+                  <div class="mini" id="pairHostBtn" style="margin-top:8px;">生成配对码</div>
+                  <div class="paircode" id="pairShortCode" style="display:none;margin-top:10px;font-size:22px;letter-spacing:3px;text-align:center;"></div>
+                  <div class="row-sub" id="pairHostStatus" style="margin-top:6px;"></div>
+                </div>
+              </div>
+            </div>
+            <div class="group">
+              <div class="row">
+                <div class="row-main">
+                  <div class="row-label">输入配对码（新设备）</div>
+                  <div class="row-sub">在新设备粘贴/输入上面的配对码，自动获取配置并重启生效；设备名需与其它设备不同</div>
+                  <input id="pairJoinInput" class="pair-input" placeholder="XXXXX-YYYYYY" style="text-transform:uppercase;" />
+                  <input id="pairJoinDevice" class="pair-input" placeholder="本机名称（留空用主机名）" />
+                  <div class="mini" id="pairJoinBtn" style="margin-top:8px;">链接并重启</div>
+                  <div class="row-sub" id="pairJoinStatus" style="margin-top:6px;"></div>
+                </div>
+              </div>
+            </div>
+            <details class="group">
+              <summary class="row-label" style="cursor:pointer;padding:2px 0;">高级：离线配对码（含明文密钥，勿外传）</summary>
+              <div class="row">
+                <div class="row-main">
+                  <div class="row-sub">本机配对码 — 点击选中复制，到新设备粘贴导入</div>
                   <div class="paircode" id="pairCode" title="点击选中后 ⌘C 复制">…</div>
                 </div>
               </div>
               <div class="row">
                 <div class="row-main">
-                  <div class="row-label">导入配对码</div>
-                  <div class="row-sub">在新设备粘贴上面的码，写入配置并重启生效；设备名需与其它设备不同</div>
+                  <div class="row-sub">导入离线配对码 — 粘贴上面的码，写入配置并重启</div>
                   <input id="pairInput" class="pair-input" placeholder="clipsync1:…" />
                   <input id="pairDevice" class="pair-input" placeholder="本机名称（留空用主机名）" />
                   <div class="mini" id="pairImport" style="margin-top:8px;">导入并重启</div>
                 </div>
               </div>
-            </div>
+            </details>
           </div>
 
           <div class="cfg-sec" data-sec="about">

@@ -2,13 +2,13 @@
 
 跨设备端到端加密剪贴板同步 App（macOS + Windows）。菜单栏/托盘常驻、纯 VPS relay、强制 E2EE、文本 + 图片 + 共享文件。
 
-状态：**可用**（最新 **v0.2.9**）。Tauri 2 GUI + Rust 同步引擎；macOS `.dmg` / Windows NSIS 安装器见 [Releases](https://github.com/zhuisen/clipsync/releases)。
+状态：**可用**（最新 **v0.3.0**）。Tauri 2 GUI + Rust 同步引擎；macOS `.dmg` / Windows NSIS 安装器见 [Releases](https://github.com/zhuisen/clipsync/releases)。
 
 ## 功能
 - **剪贴板历史**：文本 + 图片；置顶（豁免保留上限 + 自动清理）、搜索、移到顶去重、重启持久化、RTF 富文本保留、键盘导航（↑↓ 选择 / Enter 复制 / Shift+Enter 纯文本 / ⌘·Ctrl+1–9 / Esc 收起）。
 - **收纳箱（stash）**：跨设备共享文件/图片 inbox，拖拽加入 + 下载。
 - **多设备 E2EE 同步**：XChaCha20-Poly1305 + HKDF 子密钥；HLC 末位写入冲突解决 + 3s 本地复制保护（防抢占）；relay 只见密文（content-confidential）。
-- **配对短码**：已配置设备生成 `clipsync1:…` 码，新设备粘贴导入即配，免手改 config.json。
+- **设备配对**：已配置设备「链接新设备」生成一次性短码 `nameplate-secret`（2min 有效），新设备输入即经 relay 撮合 + **SPAKE2 平衡 PAKE** 拿到同步配置，免手改 config.json、免拷 64-hex 密钥；短码*盲化*密钥协商，恶意 relay 也只能每次一次在线猜测，relay 全程只见不透明 payload。离线 base64 配对码作为「高级」回退。
 - **设备列表**：同账号设备自动出现（在线/离线 + 最近可见）；**可移除离线设备**（本地隐藏，该设备再次上线自动恢复）。
 - **全局热键**：⌘⇧V / Ctrl+Shift+V 唤起面板（配置面板内按键捕捉可自定义）。
 - **菜单栏/托盘**：macOS 单色 template 图标 + 三态（Idle / Active / 未读红点，红点仅在**收到其他设备的新条目**时亮）；Accessory agent（无 Dock 图标、不抢焦点）；置顶可保持 popover 展开不自动收起。Windows 通知区图标 + per-user 安装。

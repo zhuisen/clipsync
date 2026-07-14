@@ -21,7 +21,11 @@ serde_json = "1"
 base64 = "0.22"
 # crypto
 chacha20poly1305 = "0.10"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+# Balanced PAKE for device pairing: the short code blinds the DH, so an active
+# MITM (incl. a malicious relay) is reduced to one online guess per attempt
+# instead of an offline brute force of the code. Same design as magic-wormhole.
+spake2 = "0.4"
+subtle = "2"
 hkdf = "0.12"
 sha2 = "0.10"
 hmac = "0.12"

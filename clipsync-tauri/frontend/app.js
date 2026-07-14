@@ -438,6 +438,43 @@ async function renderPairCode() {
   };
 }
 
+// ---- device pairing (short code + relay rendezvous X25519 handshake) ----
+{
+  const hostBtn = document.getElementById("pairHostBtn");
+  const codeEl = document.getElementById("pairShortCode");
+  const hostStatus = document.getElementById("pairHostStatus");
+  if (hostBtn) hostBtn.onclick = async () => {
+    if (codeEl) { codeEl.style.display = "none"; codeEl.textContent = ""; }
+    if (hostStatus) hostStatus.textContent = "正在生成配对码…";
+    try { await invoke("pair_host_start"); }
+    catch (e) { if (hostStatus) hostStatus.textContent = "失败：" + e; }
+  };
+  const joinBtn = document.getElementById("pairJoinBtn");
+  const joinStatus = document.getElementById("pairJoinStatus");
+  if (joinBtn) joinBtn.onclick = async () => {
+    const code = (document.getElementById("pairJoinInput").value || "").trim();
+    const dev = (document.getElementById("pairJoinDevice").value || "").trim();
+    if (!code) { if (joinStatus) joinStatus.textContent = "请先输入配对码"; return; }
+    if (joinStatus) joinStatus.textContent = "正在链接…（须在另一台点‘生成配对码’后 2 分钟内）";
+    try {
+      await invoke("pair_guest_join", { code, device: dev || null });
+      if (joinStatus) joinStatus.textContent = "已链接，正在重启…";
+      setTimeout(() => { invoke("restart_app").catch(() => {}); }, 700);
+    } catch (e) { if (joinStatus) joinStatus.textContent = "失败：" + e; }
+  };
+  if (T && T.event) {
+    T.event.listen("pair-code", (e) => {
+      if (codeEl) { codeEl.textContent = e.payload || ""; codeEl.style.display = "block"; }
+      if (hostStatus) hostStatus.textContent = "把这个码输入到新设备（2 分钟内有效）";
+    });
+    T.event.listen("pair-result", (e) => {
+      const ok = e.payload && e.payload.ok;
+      if (hostStatus) hostStatus.textContent = ok ? "✓ 新设备已链接" : ("失败：" + ((e.payload && e.payload.error) || ""));
+      if (!ok && codeEl) codeEl.style.display = "none";
+    });
+  }
+}
+
 // ---- about / update check (queries the private GitHub repo's latest release) ----
 const HOMEPAGE = "https://github.com/zhuisen/clipsync";
 (async () => {
