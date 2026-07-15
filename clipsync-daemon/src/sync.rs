@@ -24,7 +24,13 @@ const SEEN_CAP: usize = 1000;
 /// bounce loop; a rare delayed bounce past it costs at most one extra broadcast, not a loop.
 const CURRENT_FP_WINDOW_MS: u64 = 5_000;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
-const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// A clipboard image syncs as a SINGLE clip frame, so this ceiling is bounded by the relay's
+/// per-connection WS read limit: a PNG inflates ~1.8x on the wire (base64 -> encrypt -> base64),
+/// so 30 MB -> ~54 MB, which fits the relay's 64 MiB read limit (`ws.SetReadLimit` in the relay)
+/// with headroom. Raising this REQUIRES raising that relay limit in lockstep, or an oversized
+/// frame trips the read limit and drops the whole connection. (Bigger-than-this images are not
+/// synced — chunked transient transport is a separate, larger piece of work.)
+const MAX_IMAGE_BYTES: usize = 30 * 1024 * 1024;
 const HISTORY_CAP: usize = 200;
 
 /// One item shown in the UI history panel.

@@ -168,10 +168,11 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.Close()
-	// DoS guard: the largest legit inbound frame is an image clip event (~11MB for an
-	// 8MB image base64+AEAD); chunks are ~0.7MB. 16MB caps that comfortably while
-	// rejecting a hostile client trying to OOM the relay with one giant frame.
-	ws.SetReadLimit(16 << 20)
+	// DoS guard: the largest legit inbound frame is an image clip event (~54MB for a
+	// 30MB image base64+AEAD, MAX_IMAGE_BYTES in the client); chunks are ~0.7MB. 64MB
+	// caps that with headroom while rejecting a hostile client trying to OOM the relay
+	// with one giant frame. Must stay >= client MAX_IMAGE_BYTES * ~1.8.
+	ws.SetReadLimit(64 << 20)
 
 	// first frame must be hello
 	_, raw, err := ws.ReadMessage()

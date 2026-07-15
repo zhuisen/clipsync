@@ -493,8 +493,15 @@ fn toggle_pin(state: State<AppState>, key: u64) {
     }
 }
 
+/// Shown when a stash action is invoked before the device is configured — the engine isn't
+/// running yet, so a raw `cmd_tx.send` would surface an opaque "sending on a closed channel".
+const NOT_CONFIGURED_MSG: &str = "尚未配置设备，请先在配置面板填写或用配对码链接后再使用收纳箱";
+
 #[tauri::command]
 async fn add_stash(state: State<'_, AppState>) -> Result<usize, String> {
+    if !state.configured {
+        return Err(NOT_CONFIGURED_MSG.into());
+    }
     let files = rfd::AsyncFileDialog::new().pick_files().await;
     let Some(files) = files else { return Ok(0) };
     let mut n = 0usize;
@@ -508,7 +515,7 @@ async fn add_stash(state: State<'_, AppState>) -> Result<usize, String> {
         state
             .cmd_tx
             .send(EngineCmd::AddStash { name, mime, bytes })
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| NOT_CONFIGURED_MSG.to_string())?; // engine not running (also covers a present-but-malformed group_key that the `configured` flag misses)
         n += 1;
     }
     Ok(n)
@@ -520,6 +527,9 @@ fn add_stash_path(state: State<AppState>, path: String) -> Result<(), String> {
     // re-arm sees "a drop landed" even when the read runs past its 200ms wait. Intent is the drop
     // happening, not the read succeeding.
     state.last_drop_at.store(now_ms(), Ordering::Relaxed);
+    if !state.configured {
+        return Err(NOT_CONFIGURED_MSG.into());
+    }
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     if bytes.len() > sync::MAX_STASH_BYTES {
         return Err(format!("文件过大(>{}MB)", sync::MAX_STASH_BYTES / (1024 * 1024)));
@@ -533,7 +543,7 @@ fn add_stash_path(state: State<AppState>, path: String) -> Result<(), String> {
     state
         .cmd_tx
         .send(EngineCmd::AddStash { name, mime, bytes })
-        .map_err(|e| e.to_string())
+        .map_err(|_| NOT_CONFIGURED_MSG.to_string()) // engine not running (also covers a present-but-malformed group_key)
 }
 
 #[tauri::command]
