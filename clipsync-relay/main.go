@@ -123,6 +123,18 @@ func deliverLossy(c *conn, frame []byte) {
 	}
 }
 
+// deliverLossyBin is deliverLossy for a v2 BINARY stash-chunk frame. A stash chunk forward is
+// NON-blocking: the relay stores every chunk and replays partial sets on (re)connect, so a
+// consumer whose buffer is full catches up later WITHOUT gating the uploader — a single slow
+// online device must not pace everyone else's upload to a crawl.
+func deliverLossyBin(c *conn, frame []byte) {
+	select {
+	case c.send <- outMsg{binary: true, data: frame}:
+	case <-c.done:
+	default:
+	}
+}
+
 // deliverCritical blocks (bounded) for buffer space — used for stash chunks and the
 // stash_ack, where a dropped frame is unrecoverable. Returns whether it was delivered.
 func deliverCritical(c *conn, frame []byte) bool {
@@ -484,10 +496,10 @@ func (h *hub) handleStashChunk(acc *account, sender *conn, accName string, itemR
 	}
 	acc.mu.Unlock()
 	log.Printf("stash_chunk account=%s id=%s seq=%d/%d ct_len=%d", accName, meta.Id, meta.Seq, meta.Total, len(meta.Ct))
-	// Unlike clips (small, lossy-OK), a dropped chunk makes the whole item un-reassemblable, so
-	// block (bounded) for buffer space instead of dropping.
+	// Non-blocking forward: the relay stored the chunk and replays partial sets on reconnect, so
+	// a slow consumer catches up later instead of pacing the uploader (see deliverLossyBin).
 	for _, cc := range conns {
-		deliverCritical(cc, frame)
+		deliverLossy(cc, frame)
 	}
 	// ACK only once EVERY unique seq has arrived — a duplicated / out-of-order last chunk must
 	// not confirm an upload that is still missing pieces.
@@ -530,8 +542,9 @@ func (h *hub) handleStashChunkBinary(acc *account, sender *conn, accName string,
 	}
 	acc.mu.Unlock()
 	log.Printf("stash_chunk_bin account=%s id=%s seq=%d/%d len=%d", accName, id, seq, total, len(frame))
+	// Non-blocking: don't let one slow online consumer pace the whole upload (see deliverLossyBin).
 	for _, cc := range conns {
-		deliverCriticalBin(cc, buf) // a dropped chunk makes the item un-reassemblable
+		deliverLossyBin(cc, buf)
 	}
 	// ACK only once every unique seq has arrived (see the JSON path).
 	if complete {

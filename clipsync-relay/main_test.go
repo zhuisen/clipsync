@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"testing"
+	"time"
 )
 
 // build a v2 binary stash-chunk frame with a zeroed nonce/origin and a ctLen-byte ct.
@@ -128,6 +129,33 @@ func TestChunkSet_TTLEvictsOnlyIncomplete(t *testing.T) {
 	}
 	if acc.chunkItems[partHex] != nil {
 		t.Fatalf("an INCOMPLETE stale set must be evicted")
+	}
+}
+
+// The root cause of the "6-minute upload": a slow/stuck consumer must NOT block the uploader.
+// A consumer whose send buffer is full is skipped (lossy), the chunk is still stored, and the
+// sender still gets its ack — so the upload runs at the sender's speed, not the slowest device's.
+func TestHandleStashChunkBinary_StuckConsumerDoesNotBlockUpload(t *testing.T) {
+	h := newHub("")
+	acc := h.account("acct")
+	sender := newTestConn(64)
+	stuck := &conn{send: make(chan outMsg, 1), done: make(chan struct{})}
+	stuck.send <- outMsg{} // fill its buffer; nothing ever drains it
+	acc.conns[sender] = true
+	acc.conns[stuck] = true
+
+	start := time.Now()
+	h.handleStashChunkBinary(acc, sender, "acct", testChunkFrame([16]byte{5}, 0, 1, 8))
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("a stuck consumer must NOT block the upload; took %v", elapsed)
+	}
+	select {
+	case m := <-sender.send:
+		if m.binary {
+			t.Fatalf("stash_ack must be a text frame")
+		}
+	default:
+		t.Fatalf("sender must still get its stash_ack despite the stuck consumer")
 	}
 }
 
