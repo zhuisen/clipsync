@@ -8,6 +8,8 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"log"
@@ -18,6 +20,28 @@ import (
 
 	"github.com/gorilla/websocket"
 )
+
+// v2 binary stash-chunk frame: ver(1) id(16) seq(4 BE) total(4 BE) origin(16) nonce(24) ct(...).
+// The relay reads only the routing header; nonce+ct stay opaque (content-confidential).
+const stashChunkBinVer = 2
+const stashChunkHdrLen = 1 + 16 + 4 + 4 + 16 + 24
+
+// Per-chunk + per-item caps (DoS): a legit chunk is <= 256 KiB slice + AEAD/header overhead,
+// and an item is <= 50 MiB (client MAX_STASH_BYTES) => <= ~264 chunks. Reject anything bigger
+// BEFORE copying/storing it, so a single 64 MiB frame (the WS read limit) can't be parked in
+// the unbounded stashChunksBin map.
+const stashChunkMaxFrame = stashChunkHdrLen + 256*1024 + 4096
+
+// The legacy JSON chunk envelope base64s the data twice (~1.8x) + JSON overhead, so a legit
+// 256 KiB slice is ~0.5 MiB on the wire. Cap it higher than that but far below the 64 MiB WS
+// read limit, so an old/hostile client can't park a giant JSON chunk in memory either.
+const stashChunkMaxJSONFrame = 3 * (stashChunkHdrLen + 256*1024 + 4096)
+const stashChunkMaxTotal = 50*1024*1024/(256*1024) + 64
+
+// A chunk set that receives NO new chunk within this window (inactivity, not total age) is
+// evicted — an abandoned upload (uploader died, or a chunk dropped and never retried). A slow
+// but continuously-progressing large upload keeps its lastMs fresh, so it is NOT evicted.
+const chunkSetTTLMs = 5 * 60 * 1000
 
 func nowMs() int64 { return time.Now().UnixMilli() }
 
@@ -57,9 +81,16 @@ type eventMeta struct {
 	Ct      string `json:"ct"`
 }
 
+// outMsg is one queued WS frame + whether it must be written as a BINARY frame (v2 stash
+// chunks) rather than the default TEXT (all JSON control/clip frames).
+type outMsg struct {
+	binary bool
+	data   []byte
+}
+
 type conn struct {
 	ws       *websocket.Conn
-	send     chan []byte
+	send     chan outMsg
 	done     chan struct{} // closed when the conn is torn down; senders select on it
 	deviceID string
 }
@@ -69,7 +100,15 @@ type conn struct {
 // process dies). Instead the reader closes c.done and every sender selects on it.
 func deliver(c *conn, frame []byte) {
 	select {
-	case c.send <- frame:
+	case c.send <- outMsg{data: frame}:
+	case <-c.done:
+	}
+}
+
+// deliverBin is deliver for a v2 BINARY frame (snapshot replay of stored chunks).
+func deliverBin(c *conn, frame []byte) {
+	select {
+	case c.send <- outMsg{binary: true, data: frame}:
 	case <-c.done:
 	}
 }
@@ -78,7 +117,7 @@ func deliver(c *conn, frame []byte) {
 // frames) or the conn is gone. Non-blocking.
 func deliverLossy(c *conn, frame []byte) {
 	select {
-	case c.send <- frame:
+	case c.send <- outMsg{data: frame}:
 	case <-c.done:
 	default:
 	}
@@ -87,8 +126,17 @@ func deliverLossy(c *conn, frame []byte) {
 // deliverCritical blocks (bounded) for buffer space — used for stash chunks and the
 // stash_ack, where a dropped frame is unrecoverable. Returns whether it was delivered.
 func deliverCritical(c *conn, frame []byte) bool {
+	return deliverCriticalMsg(c, outMsg{data: frame})
+}
+
+// deliverCriticalBin is deliverCritical for a v2 BINARY stash-chunk frame.
+func deliverCriticalBin(c *conn, frame []byte) bool {
+	return deliverCriticalMsg(c, outMsg{binary: true, data: frame})
+}
+
+func deliverCriticalMsg(c *conn, m outMsg) bool {
 	select {
-	case c.send <- frame:
+	case c.send <- m:
 		return true
 	case <-c.done:
 		return false
@@ -97,15 +145,58 @@ func deliverCritical(c *conn, frame []byte) bool {
 	}
 }
 
+// chunkSet is one in-flight/stored stash item, indexed BY seq (not append order) so a duplicate
+// or out-of-order chunk can't fake completeness, and a partial set can be replayed to a device
+// that joined mid-upload. `binary` picks the replay wire format (v2 Binary vs legacy JSON).
+type chunkSet struct {
+	total  uint32
+	binary bool
+	parts  [][]byte // by seq; nil = not yet received
+	have   uint32
+	lastMs int64 // last chunk arrival — TTL evicts on INACTIVITY, so a slow-but-active upload survives
+}
+
 type account struct {
-	mu          sync.Mutex
-	cursor      uint64
-	lastClip    []byte // a full server "event" frame, for snapshot
-	lastCursor  uint64
-	conns       map[*conn]bool
-	stash       map[string]json.RawMessage   // id -> encrypted StashEnvelope (whole-item, legacy)
-	stashChunks map[string][]json.RawMessage // id -> ordered encrypted chunk frames (protocol-v2)
-	devices     map[string]*deviceInfo       // device_id -> presence
+	mu         sync.Mutex
+	cursor     uint64
+	lastClip   []byte // a full server "event" frame, for snapshot
+	lastCursor uint64
+	conns      map[*conn]bool
+	stash      map[string]json.RawMessage // id -> encrypted StashEnvelope (whole-item, legacy)
+	chunkItems map[string]*chunkSet       // id -> seq-indexed chunk set (JSON or v2 binary)
+	devices    map[string]*deviceInfo     // device_id -> presence
+}
+
+// storeChunk records one chunk (deduped by seq) and reports whether the item is now COMPLETE
+// (every unique seq present). A mismatched total / wire-format for an existing id is rejected
+// (ok=false). Lazily evicts sets older than the TTL so an abandoned upload can't pin memory or
+// be replayed forever. Caller must pass an owned `payload` (already copied off the read buffer).
+func (acc *account) storeChunk(id string, seq, total uint32, isBinary bool, payload []byte) (complete, ok bool) {
+	acc.mu.Lock()
+	defer acc.mu.Unlock()
+	now := nowMs()
+	for k, cs := range acc.chunkItems {
+		// Only evict INCOMPLETE (abandoned) sets. A COMPLETE set is the stored stash item — it
+		// must persist until an explicit stash_del (like acc.stash), or a device reconnecting
+		// after the TTL would silently miss the file in its snapshot.
+		if cs.have < cs.total && now-cs.lastMs > chunkSetTTLMs {
+			delete(acc.chunkItems, k)
+		}
+	}
+	cs := acc.chunkItems[id]
+	if cs == nil {
+		cs = &chunkSet{total: total, binary: isBinary, parts: make([][]byte, total), lastMs: now}
+		acc.chunkItems[id] = cs
+	}
+	if cs.total != total || cs.binary != isBinary || int(seq) >= len(cs.parts) {
+		return false, false // inconsistent metadata for this id
+	}
+	cs.lastMs = now // activity keeps a slow-but-progressing upload alive past the TTL
+	if cs.parts[seq] == nil {
+		cs.parts[seq] = payload
+		cs.have++
+	}
+	return cs.have == cs.total, true
 }
 
 type hub struct {
@@ -123,7 +214,7 @@ func (h *hub) account(name string) *account {
 	defer h.mu.Unlock()
 	a := h.accounts[name]
 	if a == nil {
-		a = &account{conns: map[*conn]bool{}, stash: map[string]json.RawMessage{}, stashChunks: map[string][]json.RawMessage{}, devices: map[string]*deviceInfo{}}
+		a = &account{conns: map[*conn]bool{}, stash: map[string]json.RawMessage{}, chunkItems: map[string]*chunkSet{}, devices: map[string]*deviceInfo{}}
 		h.accounts[name] = a
 	}
 	return a
@@ -190,7 +281,7 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	acc := h.account(hl.Account)
-	c := &conn{ws: ws, send: make(chan []byte, 64), done: make(chan struct{}), deviceID: hl.DeviceID}
+	c := &conn{ws: ws, send: make(chan outMsg, 64), done: make(chan struct{}), deviceID: hl.DeviceID}
 
 	acc.mu.Lock()
 	acc.conns[c] = true
@@ -201,11 +292,18 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	for _, v := range acc.stash {
 		stashItems = append(stashItems, v)
 	}
-	chunkSets := make([][]json.RawMessage, 0, len(acc.stashChunks))
-	for _, ch := range acc.stashChunks {
-		cp := make([]json.RawMessage, len(ch))
-		copy(cp, ch)
-		chunkSets = append(chunkSets, cp)
+	// Snapshot the chunk sets (shallow-copy the parts slice; the frames themselves are immutable).
+	// Both COMPLETE and PARTIAL sets are captured so a device joining mid-upload gets the chunks so
+	// far and the live forward delivers the rest — otherwise it would miss every earlier chunk.
+	type chunkSnap struct {
+		binary bool
+		parts  [][]byte
+	}
+	chunkSnaps := make([]chunkSnap, 0, len(acc.chunkItems))
+	for _, cs := range acc.chunkItems {
+		cp := make([][]byte, len(cs.parts))
+		copy(cp, cs.parts)
+		chunkSnaps = append(chunkSnaps, chunkSnap{binary: cs.binary, parts: cp})
 	}
 	di := acc.devices[hl.DeviceID]
 	if di == nil {
@@ -225,7 +323,11 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		for {
 			select {
 			case msg := <-c.send:
-				if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+				mt := websocket.TextMessage
+				if msg.binary {
+					mt = websocket.BinaryMessage
+				}
+				if err := ws.WriteMessage(mt, msg.data); err != nil {
 					return
 				}
 			case <-c.done:
@@ -243,24 +345,22 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	if len(stashItems) > 0 {
 		deliver(c, mustJSON(map[string]any{"type": "stash_snapshot", "items": stashItems}))
 	}
-	// replay stored chunked items (protocol-v2) — only COMPLETE sets, so a new
-	// joiner is not flooded with partial uploads it can never reassemble.
-	for _, chunks := range chunkSets {
-		if len(chunks) == 0 {
-			continue
-		}
-		var m struct {
-			Total int `json:"total"`
-		}
-		_ = json.Unmarshal(chunks[0], &m)
-		if m.Total <= 0 || len(chunks) < m.Total {
-			continue
-		}
-		for _, ch := range chunks {
-			deliver(c, mustJSON(map[string]any{"type": "stash_chunk", "item": ch}))
+	// replay stored chunk sets — every chunk we HAVE (complete or partial), so a device that
+	// joined mid-upload gets the earlier chunks and the live forward completes it. Missing seqs
+	// are simply skipped; the receiver reassembles once it has all `total` of them.
+	for _, cs := range chunkSnaps {
+		for _, ch := range cs.parts {
+			if ch == nil {
+				continue // seq not yet received
+			}
+			if cs.binary {
+				deliverBin(c, ch)
+			} else {
+				deliver(c, mustJSON(map[string]any{"type": "stash_chunk", "item": json.RawMessage(ch)}))
+			}
 		}
 	}
-	log.Printf("connect account=%s device=%s base_cursor=%d stash=%d chunks=%d", hl.Account, hl.DeviceID, base, len(stashItems), len(chunkSets))
+	log.Printf("connect account=%s device=%s base_cursor=%d stash=%d chunk_sets=%d", hl.Account, hl.DeviceID, base, len(stashItems), len(chunkSnaps))
 	broadcastDevices(acc)
 
 	defer func() {
@@ -280,9 +380,13 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	for {
-		_, raw, err := ws.ReadMessage()
+		mt, raw, err := ws.ReadMessage()
 		if err != nil {
 			return
+		}
+		if mt == websocket.BinaryMessage {
+			h.handleStashChunkBinary(acc, c, hl.Account, raw) // v2 stash chunk (no JSON)
+			continue
 		}
 		var cm clientMsg
 		if err := json.Unmarshal(raw, &cm); err != nil {
@@ -360,12 +464,18 @@ func (h *hub) handleStashChunk(acc *account, sender *conn, accName string, itemR
 		Total uint32 `json:"total"`
 		Ct    string `json:"ct"`
 	}
-	if err := json.Unmarshal(itemRaw, &meta); err != nil || meta.Id == "" || meta.Total == 0 || meta.Seq >= meta.Total {
+	if err := json.Unmarshal(itemRaw, &meta); err != nil || meta.Id == "" || meta.Total == 0 || meta.Total > stashChunkMaxTotal || meta.Seq >= meta.Total || len(itemRaw) > stashChunkMaxJSONFrame {
 		return
 	}
-	frame := mustJSON(map[string]any{"type": "stash_chunk", "item": itemRaw})
+	// itemRaw is a sub-slice of the reused read buffer; copy before storing/forwarding.
+	buf := make([]byte, len(itemRaw))
+	copy(buf, itemRaw)
+	complete, ok := acc.storeChunk(meta.Id, meta.Seq, meta.Total, false, buf)
+	if !ok {
+		return // metadata inconsistent with an existing set for this id
+	}
+	frame := mustJSON(map[string]any{"type": "stash_chunk", "item": json.RawMessage(buf)})
 	acc.mu.Lock()
-	acc.stashChunks[meta.Id] = append(acc.stashChunks[meta.Id], itemRaw)
 	conns := make([]*conn, 0, len(acc.conns))
 	for cc := range acc.conns {
 		if cc != sender { // no_echo
@@ -374,22 +484,61 @@ func (h *hub) handleStashChunk(acc *account, sender *conn, accName string, itemR
 	}
 	acc.mu.Unlock()
 	log.Printf("stash_chunk account=%s id=%s seq=%d/%d ct_len=%d", accName, meta.Id, meta.Seq, meta.Total, len(meta.Ct))
-	// Unlike clips (small, lossy-OK), a dropped chunk makes the whole item
-	// un-reassemblable. Block (bounded by a timeout) instead of dropping on a full
-	// buffer — this also paces the uploader to the slowest consumer (backpressure).
-	// The timeout only fires if a consumer is genuinely stuck, so we never stall the
-	// uploader forever on a dead connection.
+	// Unlike clips (small, lossy-OK), a dropped chunk makes the whole item un-reassemblable, so
+	// block (bounded) for buffer space instead of dropping.
 	for _, cc := range conns {
-		deliverCritical(cc, frame) // a dropped chunk makes the item un-reassemblable
+		deliverCritical(cc, frame)
 	}
-	if meta.Seq == meta.Total-1 {
-		// The stash_ack is the ONLY upload confirmation (no_echo) and is NOT recoverable:
-		// a dropped ack strands the sender at "uploading" forever even though every chunk
-		// arrived. So block (bounded) for buffer space instead of dropping like clips do.
+	// ACK only once EVERY unique seq has arrived — a duplicated / out-of-order last chunk must
+	// not confirm an upload that is still missing pieces.
+	if complete {
 		if deliverCritical(sender, mustJSON(map[string]any{"type": "stash_ack", "id": meta.Id})) {
 			log.Printf("stash_ack account=%s id=%s total=%d (upload complete)", accName, meta.Id, meta.Total)
 		} else {
 			log.Printf("stash_ack DROPPED (send timeout/gone) account=%s id=%s", accName, meta.Id)
+		}
+	}
+}
+
+// handleStashChunkBinary stores + forwards one v2 BINARY stash-chunk frame (no JSON/base64).
+// Mirrors handleStashChunk's reliability (deliverCritical, no_echo, stash_ack on the last chunk)
+// but the payload is a raw frame the relay never decrypts — it reads only the routing header.
+func (h *hub) handleStashChunkBinary(acc *account, sender *conn, accName string, frame []byte) {
+	if len(frame) < stashChunkHdrLen || len(frame) > stashChunkMaxFrame || frame[0] != stashChunkBinVer {
+		return
+	}
+	id := hex.EncodeToString(frame[1:17])
+	seq := binary.BigEndian.Uint32(frame[17:21])
+	total := binary.BigEndian.Uint32(frame[21:25])
+	if total == 0 || total > stashChunkMaxTotal || seq >= total {
+		return
+	}
+	// The gorilla read slice is only valid until the next ReadMessage; copy before we hand it
+	// to the async writer goroutines / store it for snapshot replay.
+	buf := make([]byte, len(frame))
+	copy(buf, frame)
+	complete, ok := acc.storeChunk(id, seq, total, true, buf)
+	if !ok {
+		return // metadata inconsistent with an existing set for this id
+	}
+	acc.mu.Lock()
+	conns := make([]*conn, 0, len(acc.conns))
+	for cc := range acc.conns {
+		if cc != sender { // no_echo
+			conns = append(conns, cc)
+		}
+	}
+	acc.mu.Unlock()
+	log.Printf("stash_chunk_bin account=%s id=%s seq=%d/%d len=%d", accName, id, seq, total, len(frame))
+	for _, cc := range conns {
+		deliverCriticalBin(cc, buf) // a dropped chunk makes the item un-reassemblable
+	}
+	// ACK only once every unique seq has arrived (see the JSON path).
+	if complete {
+		if deliverCritical(sender, mustJSON(map[string]any{"type": "stash_ack", "id": id})) {
+			log.Printf("stash_ack account=%s id=%s total=%d (upload complete, bin)", accName, id, total)
+		} else {
+			log.Printf("stash_ack DROPPED (bin) account=%s id=%s", accName, id)
 		}
 	}
 }
@@ -401,7 +550,7 @@ func (h *hub) handleStashDel(acc *account, accName string, id string) {
 	frame := mustJSON(map[string]any{"type": "stash_removed", "id": id})
 	acc.mu.Lock()
 	delete(acc.stash, id)
-	delete(acc.stashChunks, id)
+	delete(acc.chunkItems, id)
 	conns := make([]*conn, 0, len(acc.conns))
 	for cc := range acc.conns {
 		conns = append(conns, cc)
@@ -471,12 +620,16 @@ func (ph *pairHub) servePair(w http.ResponseWriter, r *http.Request) {
 	ws.SetReadLimit(pairReadLimit)
 	_ = ws.SetReadDeadline(time.Now().Add(pairTTL)) // total pairing budget
 
-	c := &conn{ws: ws, send: make(chan []byte, 8), done: make(chan struct{})}
+	c := &conn{ws: ws, send: make(chan outMsg, 8), done: make(chan struct{})}
 	go func() {
 		for {
 			select {
 			case msg := <-c.send:
-				if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+				mt := websocket.TextMessage
+				if msg.binary {
+					mt = websocket.BinaryMessage
+				}
+				if err := ws.WriteMessage(mt, msg.data); err != nil {
 					return
 				}
 			case <-c.done:

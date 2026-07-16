@@ -76,6 +76,8 @@ struct ChunkAccum {
     total: u32,
     name: String,
     mime: String,
+    ts_ms: u64,   // the item's created timestamp (survives snapshot replay)
+    last_ms: u64, // last chunk arrival — TTL evicts on INACTIVITY so a slow upload survives
     parts: Vec<Option<Vec<u8>>>,
     have: u32,
 }
@@ -136,6 +138,9 @@ fn set_conn(flags: &Option<Flags>, v: u32) {
 /// Max size of a single stash (收纳箱) item. Single source of truth — the Tauri
 /// UI references this same constant so the pre-send check can't drift.
 pub const MAX_STASH_BYTES: usize = 50 * 1024 * 1024;
+/// If the relay's stash_ack hasn't flipped an upload to Synced within this window, the sender
+/// stops showing "Uploading" and marks it Failed (retriable) instead of hanging forever.
+const UPLOAD_ACK_TIMEOUT_SECS: u64 = 90;
 /// Plaintext bytes per stash chunk (protocol-v2). Small frames let clip/ping
 /// interleave between chunks in the writer task — no head-of-line stall, no PONG
 /// starvation, and no big single-frame CPU spike.
@@ -173,6 +178,20 @@ fn set_stash_status(stash: &Option<Stash>, id: &str, status: StashStatus) {
         if let Ok(mut v) = s.lock() {
             if let Some(e) = v.iter_mut().find(|e| e.id == id) {
                 e.status = status;
+            }
+        }
+    }
+}
+
+/// Mark an item Failed ONLY if it is still Uploading, in a single lock so a concurrent
+/// stash_ack (Synced) can't be clobbered by a check-then-set race (upload-timeout TOCTOU).
+fn fail_if_uploading(stash: &Option<Stash>, id: &str) {
+    if let Some(s) = stash {
+        if let Ok(mut v) = s.lock() {
+            if let Some(e) = v.iter_mut().find(|e| e.id == id) {
+                if e.status == StashStatus::Uploading {
+                    e.status = StashStatus::Failed;
+                }
             }
         }
     }
@@ -501,7 +520,26 @@ pub async fn run(
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Message>(16);
         let writer = tokio::spawn(async move {
             while let Some(m) = out_rx.recv().await {
-                if write.send(m).await.is_err() {
+                // Feed this frame, then greedily drain any others already queued and feed them
+                // too, flushing ONCE at the end. `SinkExt::send` flushes per message, which over
+                // wss (a TLS record + write syscall each) serializes a chunked stash upload — a
+                // 12 MB docx is ~48 frames = ~48 flushes back-to-back. Batching the flush lets a
+                // burst stream out at wire speed; a lone frame (a normal clip/ping) still flushes
+                // immediately since try_recv finds the queue empty.
+                if write.feed(m).await.is_err() {
+                    break;
+                }
+                loop {
+                    match out_rx.try_recv() {
+                        Ok(next) => {
+                            if write.feed(next).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(_) => break, // queue drained (or sender gone -> outer recv ends next)
+                    }
+                }
+                if write.flush().await.is_err() {
                     break;
                 }
             }
@@ -522,6 +560,7 @@ pub async fn run(
                                 warn!("server msg error: {e}");
                             }
                         }
+                        Some(Ok(Message::Binary(b))) => accept_chunk_bin(&mut st, &stash, &b), // v2 stash chunk
                         Some(Ok(Message::Close(_))) | None => { warn!("relay closed connection"); break; }
                         Some(Ok(_)) => {}
                         Some(Err(e)) => { warn!("ws error: {e}"); break; }
@@ -555,16 +594,17 @@ pub async fn run(
                                 // concurrently and clip/ping interleave between them (no HOL,
                                 // no PONG starvation, no big single-frame CPU spike).
                                 let producer = out_tx.clone();
-                                let (k_clip, dev_id, dev_hex) = (st.keys.k_clip, st.device_id, st.device_hex.clone());
+                                let (k_clip, dev_id) = (st.keys.k_clip, st.device_id);
                                 let stash_h = stash.clone();
+                                let created_ms = now_ms(); // one timestamp for the whole item, on every chunk
                                 tokio::spawn(async move {
                                     let total = ((bytes.len() + STASH_CHUNK_BYTES - 1) / STASH_CHUNK_BYTES).max(1) as u32;
                                     for seq in 0..total {
                                         let lo = seq as usize * STASH_CHUNK_BYTES;
                                         let hi = ((seq as usize + 1) * STASH_CHUNK_BYTES).min(bytes.len());
-                                        match build_stash_chunk(&dev_id, &dev_hex, &k_clip, &id, seq, total, &name, &mime, &bytes[lo..hi]) {
+                                        match build_stash_chunk(&dev_id, &k_clip, &id, seq, total, &name, &mime, created_ms, &bytes[lo..hi]) {
                                             Some(f) => {
-                                                if producer.send(Message::Text(f)).await.is_err() {
+                                                if producer.send(Message::Binary(f)).await.is_err() {
                                                     set_stash_status(&stash_h, &id_hex, StashStatus::Failed);
                                                     return;
                                                 }
@@ -572,6 +612,12 @@ pub async fn run(
                                             None => { set_stash_status(&stash_h, &id_hex, StashStatus::Failed); return; }
                                         }
                                     }
+                                    // Upload ACK timeout: the relay's stash_ack (via the read loop) flips us to
+                                    // Synced once all chunks land. If it never arrives — a dropped chunk, a dead
+                                    // link, or an old relay that ignores binary frames — don't sit at "Uploading"
+                                    // forever; flag Failed so the item is visibly retriable.
+                                    tokio::time::sleep(Duration::from_secs(UPLOAD_ACK_TIMEOUT_SECS)).await;
+                                    fail_if_uploading(&stash_h, &id_hex); // no-op if a stash_ack already flipped it Synced
                                 });
                             }
                         }
@@ -812,90 +858,68 @@ fn handle_server(
                 }
             }
         }
-        ServerMsg::StashRemoved { id } => remove_stash(stash, &id),
-        ServerMsg::StashChunk { item } => accept_chunk(st, stash, &item),
+        ServerMsg::StashRemoved { id } => {
+            remove_stash(stash, &id);
+            st.incoming_chunks.remove(&id); // drop any partial reassembly for a deleted item
+        }
+        ServerMsg::StashChunk { item } => accept_chunk_json(st, stash, &item),
         ServerMsg::StashAck { id } => set_stash_status(stash, &id, StashStatus::Synced),
     }
     Ok(())
 }
 
-/// Build one encrypted stash chunk frame (protocol-v2). Standalone (no &State) so
-/// it can run inside the detached chunker task. name/mime ride on every chunk.
+/// Build one encrypted stash chunk as a v2 BINARY WS frame (raw bytes, no base64 -> ~1x wire vs
+/// the old JSON path's ~1.8x). Standalone (no &State) so it runs in the detached chunker task;
+/// name/mime ride every chunk so reassembly needs no particular chunk to arrive first.
+#[allow(clippy::too_many_arguments)]
 fn build_stash_chunk(
     device_id: &[u8; 16],
-    device_hex: &str,
     k_clip: &[u8; 32],
     id: &[u8; 16],
     seq: u32,
     total: u32,
     name: &str,
     mime: &str,
+    created_ms: u64,
     slice: &[u8],
-) -> Option<String> {
-    let aad = stash_chunk_aad(1, device_id, id, seq, total);
-    let plain = ChunkPlain {
-        name: name.to_string(),
-        mime: mime.to_string(),
-        data: STANDARD.encode(slice),
-    };
-    let pt = serde_json::to_vec(&plain).ok()?;
+) -> Option<Vec<u8>> {
+    let aad = stash_chunk_aad(STASH_CHUNK_BIN_VER, device_id, id, seq, total);
+    let pt = build_chunk_plaintext(name, mime, created_ms, slice);
     let nonce = crypto::random_bytes::<24>();
     let ct = crypto::encrypt(k_clip, &nonce, &aad, &pt).ok()?;
-    let env = ChunkEnvelope {
-        v: 1,
-        id: to_hex(id),
-        origin: device_hex.to_string(),
-        seq,
-        total,
-        ts: now_ms(),
-        nonce: STANDARD.encode(nonce),
-        ct: STANDARD.encode(ct),
-    };
-    serde_json::to_string(&ClientMsg::StashChunk { item: env }).ok()
+    Some(build_chunk_frame(id, seq, total, device_id, &nonce, &ct))
 }
 
-/// Decrypt one inbound chunk -> (seq, total, name, mime, slice bytes).
-fn decrypt_chunk(st: &State, env: &ChunkEnvelope) -> Option<(u32, u32, String, String, Vec<u8>)> {
-    if env.total == 0 || env.seq >= env.total {
-        return None;
-    }
-    let origin = from_hex16(&env.origin).ok()?;
-    let id = from_hex16(&env.id).ok()?;
-    let aad = stash_chunk_aad(env.v, &origin, &id, env.seq, env.total);
-    let nonce_v = STANDARD.decode(&env.nonce).ok()?;
-    let nonce: [u8; 24] = nonce_v.try_into().ok()?;
-    if env.ct.len() > (STASH_CHUNK_BYTES + 4096) * 2 {
-        return None; // base64 of an oversized chunk — reject before decode (DoS guard)
-    }
-    let ct = STANDARD.decode(&env.ct).ok()?;
-    let pt = crypto::decrypt(&st.keys.k_clip, &nonce, &aad, &ct).ok()?;
-    let plain: ChunkPlain = serde_json::from_slice(&pt).ok()?;
-    let bytes = STANDARD.decode(&plain.data).ok()?;
-    Some((env.seq, env.total, safe_name(&plain.name), safe_mime(&plain.mime), bytes))
-}
+/// Buffer one decrypted chunk; on the final chunk, reassemble -> StashEntry(Synced). Shared by
+/// the binary (v2) and legacy-JSON receive paths. ts is the receiver's clock (no wire ts in v2).
+/// TTL for a partial reassembly buffer — evict abandoned uploads (uploader died, or a chunk was
+/// dropped and never resent) so their plaintext doesn't sit in memory forever.
+const INCOMING_CHUNK_TTL_MS: u64 = 5 * 60 * 1000;
 
-/// Buffer an inbound chunk; on the final chunk, reassemble -> StashEntry(Synced).
-fn accept_chunk(st: &mut State, stash: &Option<Stash>, env: &ChunkEnvelope) {
-    let Some((seq, total, name, mime, bytes)) = decrypt_chunk(st, env) else {
-        warn!("stash chunk decrypt/reject id={} seq={} total={} ct_len={}", env.id, env.seq, env.total, env.ct.len());
-        return;
-    };
-    debug!("recv stash chunk id={} seq={}/{} bytes={}", env.id, seq, total, bytes.len());
+#[allow(clippy::too_many_arguments)]
+fn buffer_chunk(st: &mut State, stash: &Option<Stash>, id_hex: String, origin_hex: String, seq: u32, total: u32, name: String, mime: String, ts_ms: u64, bytes: Vec<u8>) {
     // cap chunk count so a malicious `total` can't pre-allocate a giant Vec
-    if total as usize > (MAX_STASH_BYTES / STASH_CHUNK_BYTES) + 64 {
+    if total == 0 || seq >= total || total as usize > (MAX_STASH_BYTES / STASH_CHUNK_BYTES) + 64 {
         return;
     }
+    // evict INACTIVE partial buffers (also bounds the number of live accumulators). Keyed on
+    // last activity, not age, so a slow-but-progressing large upload isn't dropped mid-flight.
+    let now = now_ms();
+    st.incoming_chunks.retain(|_, a| now.saturating_sub(a.last_ms) <= INCOMING_CHUNK_TTL_MS);
     let complete = {
-        let acc = st.incoming_chunks.entry(env.id.clone()).or_insert_with(|| ChunkAccum {
+        let acc = st.incoming_chunks.entry(id_hex.clone()).or_insert_with(|| ChunkAccum {
             total,
             name,
             mime,
+            ts_ms,
+            last_ms: now,
             parts: (0..total).map(|_| None).collect(),
             have: 0,
         });
         if acc.total != total || (seq as usize) >= acc.parts.len() {
             return; // inconsistent total / out-of-range seq for this id
         }
+        acc.last_ms = now; // activity keeps a slow upload alive past the TTL
         if acc.parts[seq as usize].is_none() {
             acc.parts[seq as usize] = Some(bytes);
             acc.have += 1;
@@ -903,7 +927,7 @@ fn accept_chunk(st: &mut State, stash: &Option<Stash>, env: &ChunkEnvelope) {
         acc.have == acc.total
     };
     if complete {
-        if let Some(acc) = st.incoming_chunks.remove(&env.id) {
+        if let Some(acc) = st.incoming_chunks.remove(&id_hex) {
             let mut data = Vec::new();
             for p in acc.parts {
                 match p {
@@ -912,13 +936,69 @@ fn accept_chunk(st: &mut State, stash: &Option<Stash>, env: &ChunkEnvelope) {
                 }
             }
             if data.len() <= MAX_STASH_BYTES {
-                info!("stash reassembled id={} chunks={} bytes={}", env.id, total, data.len());
-                put_stash(stash, StashEntry { id: env.id.clone(), name: acc.name, mime: acc.mime, bytes: data, origin: env.origin.clone(), ts_ms: env.ts, status: StashStatus::Synced });
+                info!("stash reassembled id={} chunks={} bytes={}", id_hex, total, data.len());
+                put_stash(stash, StashEntry { id: id_hex, name: acc.name, mime: acc.mime, bytes: data, origin: origin_hex, ts_ms: acc.ts_ms, status: StashStatus::Synced });
             } else {
-                warn!("stash reassembled too large id={} bytes={}", env.id, data.len());
+                warn!("stash reassembled too large id={} bytes={}", id_hex, data.len());
             }
         }
     }
+}
+
+/// Receive path for a v2 BINARY stash-chunk WS frame.
+fn accept_chunk_bin(st: &mut State, stash: &Option<Stash>, frame: &[u8]) {
+    let Some(h) = parse_chunk_frame(frame) else {
+        return;
+    };
+    // raw ct has no base64 inflation, so the per-chunk bound is tighter than the JSON path's.
+    if h.total == 0 || h.seq >= h.total || h.ct.len() > STASH_CHUNK_BYTES + 4096 {
+        return;
+    }
+    let aad = stash_chunk_aad(STASH_CHUNK_BIN_VER, &h.origin, &h.id, h.seq, h.total);
+    let Ok(pt) = crypto::decrypt(&st.keys.k_clip, &h.nonce, &aad, h.ct) else {
+        warn!("stash chunk decrypt/reject (binary) id={} seq={}/{}", to_hex(&h.id), h.seq, h.total);
+        return;
+    };
+    let Some((name, mime, created_ms, bytes)) = parse_chunk_plaintext(&pt) else {
+        return;
+    };
+    debug!("recv stash chunk (bin) id={} seq={}/{} bytes={}", to_hex(&h.id), h.seq, h.total, bytes.len());
+    buffer_chunk(st, stash, to_hex(&h.id), to_hex(&h.origin), h.seq, h.total, safe_name(&name), safe_mime(&mime), created_ms, bytes);
+}
+
+/// Legacy receive path for a JSON stash-chunk (a peer still on the pre-v2 build). Kept so a
+/// mixed-version rollout still delivers files; new clients only SEND the binary frame.
+fn accept_chunk_json(st: &mut State, stash: &Option<Stash>, env: &ChunkEnvelope) {
+    if env.total == 0 || env.seq >= env.total || env.ct.len() > (STASH_CHUNK_BYTES + 4096) * 2 {
+        return;
+    }
+    let Ok(origin) = from_hex16(&env.origin) else {
+        return;
+    };
+    let Ok(id) = from_hex16(&env.id) else {
+        return;
+    };
+    let aad = stash_chunk_aad(env.v, &origin, &id, env.seq, env.total);
+    let Ok(nonce_v) = STANDARD.decode(&env.nonce) else {
+        return;
+    };
+    let Ok(nonce) = <[u8; 24]>::try_from(nonce_v) else {
+        return;
+    };
+    let Ok(ct) = STANDARD.decode(&env.ct) else {
+        return;
+    };
+    let Ok(pt) = crypto::decrypt(&st.keys.k_clip, &nonce, &aad, &ct) else {
+        warn!("stash chunk decrypt/reject (json) id={} seq={}/{}", env.id, env.seq, env.total);
+        return;
+    };
+    let Ok(plain) = serde_json::from_slice::<ChunkPlain>(&pt) else {
+        return;
+    };
+    let Ok(bytes) = STANDARD.decode(&plain.data) else {
+        return;
+    };
+    buffer_chunk(st, stash, env.id.clone(), env.origin.clone(), env.seq, env.total, safe_name(&plain.name), safe_mime(&plain.mime), env.ts, bytes);
 }
 
 /// Restrict a remote-supplied MIME to a safe charset (defends downstream
@@ -1137,6 +1217,79 @@ mod tests {
         // updating a missing id is a no-op (doesn't panic / insert)
         set_stash_status(&s, "missing", StashStatus::Synced);
         assert_eq!(s.as_ref().unwrap().lock().unwrap().len(), 1);
+    }
+
+    // v2 BINARY chunk path, full AEAD round-trip: build_stash_chunk -> accept_chunk_bin, multi
+    // chunk reassembly, and the AAD-tamper invariant (relay flipping a header field breaks it).
+    #[test]
+    fn binary_chunk_roundtrip_and_aad_tamper_rejected() {
+        let gk = [11u8; 32];
+        let sender = test_state(gk, [1u8; 16]);
+        let mut recv = test_state(gk, [2u8; 16]);
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        let id = [42u8; 16];
+        let created_ms = 1_700_111_222_333u64;
+        let data: &[u8] = b"a small docx-ish payload \x00\xff\x01 with binary";
+        let f0 = build_stash_chunk(&sender.device_id, &sender.keys.k_clip, &id, 0, 2, "f.bin", "application/octet-stream", created_ms, &data[..10]).unwrap();
+        let f1 = build_stash_chunk(&sender.device_id, &sender.keys.k_clip, &id, 1, 2, "f.bin", "application/octet-stream", created_ms, &data[10..]).unwrap();
+        // out-of-order delivery (seq 1 first) still reassembles — storage is by seq, not arrival.
+        accept_chunk_bin(&mut recv, &stash, &f1);
+        assert!(stash.as_ref().unwrap().lock().unwrap().is_empty(), "not complete after 1/2 chunks");
+        accept_chunk_bin(&mut recv, &stash, &f0);
+        {
+            let v = stash.as_ref().unwrap().lock().unwrap();
+            assert_eq!(v.len(), 1, "reassembled after both chunks");
+            assert_eq!(v[0].bytes, data, "bytes intact across chunk boundary");
+            assert_eq!(v[0].origin, to_hex(&[1u8; 16]), "origin from the frame header");
+            assert_eq!(v[0].ts_ms, created_ms, "created_ms preserved through the plaintext");
+        }
+
+        // AAD tamper: flip an origin byte (bound in the AAD) -> AEAD auth fails -> dropped, no panic.
+        let mut recv2 = test_state(gk, [3u8; 16]);
+        let stash2: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut bad = build_stash_chunk(&sender.device_id, &sender.keys.k_clip, &[43u8; 16], 0, 1, "f", "m", 0, b"hello").unwrap();
+        bad[25] ^= 0xFF; // first origin byte
+        accept_chunk_bin(&mut recv2, &stash2, &bad);
+        assert!(stash2.as_ref().unwrap().lock().unwrap().is_empty(), "AAD-tampered chunk must not reassemble");
+        // malformed frames must never panic
+        accept_chunk_bin(&mut recv2, &stash2, &[]);
+        accept_chunk_bin(&mut recv2, &stash2, &[STASH_CHUNK_BIN_VER; 64]); // one short of the header
+    }
+
+    // Legacy JSON (v1) receive path still reassembles, so a mixed-version fleet keeps working.
+    #[test]
+    fn legacy_json_chunk_still_reassembles() {
+        let gk = [12u8; 32];
+        let sender = test_state(gk, [1u8; 16]);
+        let mut recv = test_state(gk, [2u8; 16]);
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        let (id, origin) = ([7u8; 16], [1u8; 16]);
+        let data: &[u8] = b"legacy json payload";
+        let plain = ChunkPlain { name: "f.txt".into(), mime: "text/plain".into(), data: STANDARD.encode(data) };
+        let pt = serde_json::to_vec(&plain).unwrap();
+        let aad = stash_chunk_aad(1, &origin, &id, 0, 1);
+        let nonce = crypto::random_bytes::<24>();
+        let ct = crypto::encrypt(&sender.keys.k_clip, &nonce, &aad, &pt).unwrap();
+        let env = ChunkEnvelope { v: 1, id: to_hex(&id), origin: to_hex(&origin), seq: 0, total: 1, ts: 0, nonce: STANDARD.encode(nonce), ct: STANDARD.encode(ct) };
+        accept_chunk_json(&mut recv, &stash, &env);
+        let v = stash.as_ref().unwrap().lock().unwrap();
+        assert_eq!(v.len(), 1, "legacy JSON chunk reassembles");
+        assert_eq!(v[0].bytes, data);
+    }
+
+    // The upload-timeout path must NOT clobber an item a stash_ack already flipped to Synced
+    // (the TOCTOU that fail_if_uploading's single-lock check-and-set closes).
+    #[test]
+    fn fail_if_uploading_never_clobbers_synced() {
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mk = |id: &str, s: StashStatus| StashEntry { id: id.into(), name: "f".into(), mime: "m".into(), bytes: vec![], origin: "o".into(), ts_ms: 0, status: s };
+        put_stash(&stash, mk("up", StashStatus::Uploading));
+        put_stash(&stash, mk("done", StashStatus::Synced));
+        fail_if_uploading(&stash, "up"); // Uploading -> Failed
+        fail_if_uploading(&stash, "done"); // Synced -> unchanged (ack won the race)
+        let v = stash.as_ref().unwrap().lock().unwrap();
+        assert_eq!(v.iter().find(|e| e.id == "up").unwrap().status, StashStatus::Failed);
+        assert_eq!(v.iter().find(|e| e.id == "done").unwrap().status, StashStatus::Synced);
     }
 
     fn test_state(gk: [u8; 32], id: [u8; 16]) -> State {

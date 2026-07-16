@@ -383,6 +383,93 @@ pub struct ChunkPlain {
     pub data: String, // base64 of this chunk's file-byte slice
 }
 
+// ---------- binary stash chunk (v2 wire, no base64) ----------
+//
+// The JSON `ChunkEnvelope` above base64-encodes the data TWICE (once as `data`, once
+// as the whole `ct`), inflating a stash upload ~1.8x on the wire. v2 sends each chunk
+// as a raw WS BINARY frame instead: a fixed routing header the relay reads + the AEAD
+// ciphertext of a binary plaintext, so a file goes over the wire at ~1x. The relay only
+// reads the header (id/seq/total/origin); nonce+ct stay opaque (content-confidential).
+
+/// v2 binary stash-chunk frame version byte (frame[0]); distinguishes it from the JSON path.
+pub const STASH_CHUNK_BIN_VER: u8 = 2;
+/// Fixed header length: ver(1) + id(16) + seq(4) + total(4) + origin(16) + nonce(24).
+pub const STASH_CHUNK_HDR_LEN: usize = 1 + 16 + 4 + 4 + 16 + 24;
+
+/// Routing header of a binary stash-chunk frame (what the relay parses; ct is opaque).
+pub struct ChunkHeader<'a> {
+    pub id: [u8; 16],
+    pub seq: u32,
+    pub total: u32,
+    pub origin: [u8; 16],
+    pub nonce: [u8; 24],
+    pub ct: &'a [u8],
+}
+
+/// Build a v2 binary stash-chunk frame: header || nonce || ct.
+pub fn build_chunk_frame(id: &[u8; 16], seq: u32, total: u32, origin: &[u8; 16], nonce: &[u8; 24], ct: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(STASH_CHUNK_HDR_LEN + ct.len());
+    f.push(STASH_CHUNK_BIN_VER);
+    f.extend_from_slice(id);
+    f.extend_from_slice(&seq.to_be_bytes());
+    f.extend_from_slice(&total.to_be_bytes());
+    f.extend_from_slice(origin);
+    f.extend_from_slice(nonce);
+    f.extend_from_slice(ct);
+    f
+}
+
+/// Parse a v2 binary stash-chunk frame's header (bounds-checked). None if not a v2 frame.
+pub fn parse_chunk_frame(frame: &[u8]) -> Option<ChunkHeader<'_>> {
+    if frame.len() < STASH_CHUNK_HDR_LEN || frame[0] != STASH_CHUNK_BIN_VER {
+        return None;
+    }
+    Some(ChunkHeader {
+        id: frame[1..17].try_into().ok()?,
+        seq: u32::from_be_bytes(frame[17..21].try_into().ok()?),
+        total: u32::from_be_bytes(frame[21..25].try_into().ok()?),
+        origin: frame[25..41].try_into().ok()?,
+        nonce: frame[41..65].try_into().ok()?,
+        ct: &frame[STASH_CHUNK_HDR_LEN..],
+    })
+}
+
+/// Binary chunk plaintext: name/mime length-prefixed (u16 BE), the item's created_ms (u64 BE,
+/// same on every chunk — preserves the original timestamp through a snapshot replay), then the
+/// RAW data (no base64). created_ms lives in the ENCRYPTED plaintext, so the relay never sees it.
+pub fn build_chunk_plaintext(name: &str, mime: &str, created_ms: u64, data: &[u8]) -> Vec<u8> {
+    let nb = &name.as_bytes()[..name.len().min(u16::MAX as usize)];
+    let mb = &mime.as_bytes()[..mime.len().min(u16::MAX as usize)];
+    let mut pt = Vec::with_capacity(4 + 8 + nb.len() + mb.len() + data.len());
+    pt.extend_from_slice(&(nb.len() as u16).to_be_bytes());
+    pt.extend_from_slice(nb);
+    pt.extend_from_slice(&(mb.len() as u16).to_be_bytes());
+    pt.extend_from_slice(mb);
+    pt.extend_from_slice(&created_ms.to_be_bytes());
+    pt.extend_from_slice(data);
+    pt
+}
+
+/// Parse the binary chunk plaintext -> (name, mime, created_ms, data). None on malformed prefixes.
+pub fn parse_chunk_plaintext(pt: &[u8]) -> Option<(String, String, u64, Vec<u8>)> {
+    let mut o = 0usize;
+    let nl = read_u16_len(pt, &mut o)?;
+    let name = String::from_utf8_lossy(pt.get(o..o + nl)?).into_owned();
+    o += nl;
+    let ml = read_u16_len(pt, &mut o)?;
+    let mime = String::from_utf8_lossy(pt.get(o..o + ml)?).into_owned();
+    o += ml;
+    let created_ms = u64::from_be_bytes(pt.get(o..o + 8)?.try_into().ok()?);
+    o += 8;
+    Some((name, mime, created_ms, pt.get(o..)?.to_vec()))
+}
+
+fn read_u16_len(pt: &[u8], o: &mut usize) -> Option<usize> {
+    let n = u16::from_be_bytes(pt.get(*o..*o + 2)?.try_into().ok()?) as usize;
+    *o += 2;
+    Some(n)
+}
+
 // ---------- clip-event (wire) ----------
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -471,6 +558,36 @@ mod tests {
         let h = to_hex(&b);
         assert_eq!(h.len(), 32);
         assert_eq!(from_hex16(&h).unwrap(), b);
+    }
+
+    #[test]
+    fn binary_chunk_frame_and_plaintext_roundtrip() {
+        let id = [7u8; 16];
+        let origin = [9u8; 16];
+        let nonce = [3u8; 24];
+        let ct = vec![0xABu8; 300];
+        let frame = build_chunk_frame(&id, 5, 12, &origin, &nonce, &ct);
+        assert_eq!(frame[0], STASH_CHUNK_BIN_VER);
+        let h = parse_chunk_frame(&frame).expect("parse header");
+        assert_eq!(h.id, id);
+        assert_eq!((h.seq, h.total), (5, 12));
+        assert_eq!(h.origin, origin);
+        assert_eq!(h.nonce, nonce);
+        assert_eq!(h.ct, &ct[..]);
+        // a JSON/text frame (wrong version byte) is not mistaken for a v2 chunk
+        assert!(parse_chunk_frame(b"{\"type\":\"ping\"}").is_none());
+        assert!(parse_chunk_frame(&[STASH_CHUNK_BIN_VER; 10]).is_none(), "too short -> None");
+
+        // plaintext with a non-ASCII name + empty mime + created_ms + raw binary data (NUL/0xFF)
+        let data = vec![0u8, 255, 1, 254, 0, 128];
+        let pt = build_chunk_plaintext("图 file.docx", "", 1_700_000_000_123, &data);
+        let (name, mime, created_ms, got) = parse_chunk_plaintext(&pt).expect("parse plaintext");
+        assert_eq!(name, "图 file.docx");
+        assert_eq!(mime, "");
+        assert_eq!(created_ms, 1_700_000_000_123);
+        assert_eq!(got, data);
+        // truncated plaintext -> None, never a panic
+        assert!(parse_chunk_plaintext(&pt[..3]).is_none());
     }
 
     #[test]
