@@ -306,13 +306,88 @@ impl Bundle {
     }
 
     pub fn to_plaintext_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("bundle serializes")
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        // Binary v1 (was serde_json): the JSON form base64s the image bytes INSIDE the
+        // plaintext, and the ws frame then base64s the ciphertext again — 1.78x wire
+        // inflation for image clips. Binary carries the image raw: ~1.33x. COMPAT: a
+        // peer on an older build parses this as JSON, fails, and drops the clip
+        // (post-auth) — roll out to all devices together.
+        let mut out = Vec::with_capacity(64);
+        out.push(BUNDLE_BIN_V1);
+        out.extend_from_slice(&self.created_ms.to_be_bytes());
+        let hash = self.bundle_hash.as_bytes();
+        out.push(hash.len().min(255) as u8);
+        out.extend_from_slice(&hash[..hash.len().min(255)]);
+        out.push(self.formats.len().min(255) as u8);
+        for (k, v) in &self.formats {
+            let kb = k.as_bytes();
+            out.push(kb.len().min(255) as u8);
+            out.extend_from_slice(&kb[..kb.len().min(255)]);
+            // binary-flag the image payload: raw PNG bytes instead of base64 text
+            if k == "image/png" {
+                let raw = STANDARD.decode(v).unwrap_or_default();
+                out.push(BUNDLE_FMT_BINARY);
+                out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+                out.extend_from_slice(&raw);
+            } else {
+                let vb = v.as_bytes();
+                out.push(0u8);
+                out.extend_from_slice(&(vb.len() as u32).to_be_bytes());
+                out.extend_from_slice(vb);
+            }
+        }
+        out
     }
 
     pub fn from_plaintext_bytes(b: &[u8]) -> Result<Self, String> {
-        serde_json::from_slice(b).map_err(|e| e.to_string())
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        if b.first() != Some(&BUNDLE_BIN_V1) {
+            // legacy JSON bundle (pre-binary peers) — parse unchanged
+            return serde_json::from_slice(b).map_err(|e| e.to_string());
+        }
+        fn take<'a>(b: &'a [u8], n: usize, p: &mut usize) -> Result<&'a [u8], String> {
+            if b.len() - *p < n {
+                return Err("truncated binary bundle".into());
+            }
+            let s = &b[*p..*p + n];
+            *p += n;
+            Ok(s)
+        }
+        let mut p = 1usize;
+        let created_ms = u64::from_be_bytes(take(b, 8, &mut p)?.try_into().map_err(|_| "created_ms".to_string())?);
+        let hl = take(b, 1, &mut p)?[0] as usize;
+        let bundle_hash = String::from_utf8(take(b, hl, &mut p)?.to_vec()).map_err(|_| "bad bundle_hash utf8".to_string())?;
+        let nfmt = take(b, 1, &mut p)?[0] as usize;
+        let mut formats = BTreeMap::new();
+        for _ in 0..nfmt {
+            let kl = take(b, 1, &mut p)?[0] as usize;
+            let key = String::from_utf8(take(b, kl, &mut p)?.to_vec()).map_err(|_| "bad fmt key utf8".to_string())?;
+            let flags = take(b, 1, &mut p)?[0];
+            if flags & !BUNDLE_FMT_BINARY != 0 {
+                return Err("unknown fmt flags".into());
+            }
+            let vl = u32::from_be_bytes(take(b, 4, &mut p)?.try_into().map_err(|_| "val len".to_string())?) as usize;
+            let val = take(b, vl, &mut p)?;
+            let s = if flags & BUNDLE_FMT_BINARY != 0 {
+                STANDARD.encode(val) // restore the base64-string shape the struct expects
+            } else {
+                String::from_utf8(val.to_vec()).map_err(|_| "bad fmt val utf8".to_string())?
+            };
+            formats.insert(key, s);
+        }
+        if p != b.len() {
+            return Err("trailing bytes in binary bundle".into());
+        }
+        Ok(Self { formats, bundle_hash, created_ms })
     }
 }
+
+/// First byte of the binary bundle plaintext (JSON bundles start with '{', no collision).
+const BUNDLE_BIN_V1: u8 = 0xC1;
+/// fmt entry flag: value is raw binary (base64-encoded into the struct on parse).
+const BUNDLE_FMT_BINARY: u8 = 0x01;
 
 // ---------- fixed-width binary AAD ----------
 
@@ -665,6 +740,57 @@ mod tests {
         let b2 = Bundle::from_plaintext_bytes(&bytes).unwrap();
         assert_eq!(b2.image_png_bytes().unwrap(), png);
         assert_eq!(b.bundle_hash, bundle_hash_bytes(png));
+    }
+
+    // The binary bundle is the wire-size fix: image bytes ride RAW inside the encrypted
+    // payload instead of base64-in-JSON, cutting the total wire inflation from ~1.78x
+    // (b64 * b64) to ~1.33x (frame b64 only) of the PNG size.
+    #[test]
+    fn binary_bundle_is_much_smaller_than_json_for_images() {
+        let png: Vec<u8> = (0..3000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let b = Bundle::image_png(&png, 7);
+        let bin = b.to_plaintext_bytes();
+        let json = serde_json::to_vec(&b).unwrap();
+        assert_eq!(bin[0], 0xC1, "binary bundle magic");
+        assert!(bin.len() <= png.len() + 100, "binary ~= raw png + small header, got {}", bin.len());
+        assert!(json.len() >= png.len() * 13 / 10, "json carries base64 (+33%), got {}", json.len());
+        // roundtrip still exact
+        let b2 = Bundle::from_plaintext_bytes(&bin).unwrap();
+        assert_eq!(b2, b);
+        assert_eq!(b2.image_png_bytes().unwrap(), png);
+    }
+
+    // Mixed-fleet: a legacy JSON bundle (pre-binary peer, or replayed old event) must
+    // still parse; the sniff key is the first byte ('{' JSON vs 0xC1 binary).
+    #[test]
+    fn legacy_json_bundle_still_parses() {
+        let b = Bundle::image_png(b"\x89PNG legacy", 5);
+        let json = serde_json::to_vec(&b).unwrap();
+        assert_eq!(json[0], b'{');
+        let b2 = Bundle::from_plaintext_bytes(&json).unwrap();
+        assert_eq!(b2, b);
+    }
+
+    // Malformed binary bundles fail closed, never panic.
+    #[test]
+    fn binary_bundle_rejects_garbage() {
+        let b = Bundle::image_png(b"\x89PNG abc", 5);
+        let bin = b.to_plaintext_bytes();
+        // truncation at every boundary prefix must not panic
+        for n in 0..bin.len() {
+            assert!(Bundle::from_plaintext_bytes(&bin[..n]).is_err(), "truncated at {n} must error");
+        }
+        // trailing garbage
+        let mut t = bin.clone();
+        t.push(0);
+        assert!(Bundle::from_plaintext_bytes(&t).is_err(), "trailing bytes must error");
+        // unknown fmt flags
+        let mut f = bin.clone();
+        // layout: magic(1) created_ms(8) hashlen(1) hash fmtcount(1) keylen(1) key flags(1)...
+        let hl = f[9] as usize;
+        let flag_off = 10 + hl + 1 + 1 + f[10 + hl + 1] as usize;
+        f[flag_off] = 0x40;
+        assert!(Bundle::from_plaintext_bytes(&f).is_err(), "unknown flags must error");
     }
 
     #[test]

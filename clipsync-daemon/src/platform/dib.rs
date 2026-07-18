@@ -228,4 +228,47 @@ mod tests {
     fn rejects_degenerate_and_nonimage() {
         assert!(png_to_clipboard_dibs(b"not a png").is_none());
     }
+
+    // Perf harness (not a correctness test): measures PNG encode/decode cost at 4K for the
+    // transfer-speed investigation. Run: cargo test -p clipsync-daemon bench_png -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_png_encode_decode_4k() {
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        use image::{ExtendedColorType, ImageEncoder};
+        let (w, h) = (3840u32, 2160u32);
+        // screenshot-like: flat bands + mild gradients (typical desktop capture)
+        let mut shot = image::RgbaImage::new(w, h);
+        for (x, y, p) in shot.enumerate_pixels_mut() {
+            let band = (y / 270) as u8;
+            let g = ((x + y) % 256) as u8;
+            *p = if y % 270 < 26 {
+                image::Rgba([g.wrapping_mul(3), g, 180u8.wrapping_sub(band.wrapping_mul(9)), 255])
+            } else {
+                image::Rgba([band.wrapping_mul(17), band.wrapping_mul(17).wrapping_add(g / 9), 96, 255])
+            };
+        }
+        // noise: worst case for deflate
+        let mut noise = image::RgbaImage::new(w, h);
+        let mut s = 0x1234_5678u32;
+        for p in noise.pixels_mut() {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *p = image::Rgba([(s >> 24) as u8, (s >> 16) as u8, (s >> 8) as u8, 255]);
+        }
+        for (name, img) in [("screenshot", &shot), ("noise", &noise)] {
+            for (label, ct) in [("default", CompressionType::Default), ("fast", CompressionType::Fast), ("best", CompressionType::Best)] {
+                let t = std::time::Instant::now();
+                let mut out = Vec::new();
+                PngEncoder::new_with_quality(&mut out, ct, FilterType::Adaptive)
+                    .write_image(img.as_raw(), w, h, ExtendedColorType::Rgba8)
+                    .unwrap();
+                let enc_ms = t.elapsed().as_millis();
+                let t = std::time::Instant::now();
+                let dec = image::load_from_memory_with_format(&out, image::ImageFormat::Png).unwrap().to_rgba8();
+                let dec_ms = t.elapsed().as_millis();
+                assert_eq!(dec.dimensions(), (w, h));
+                eprintln!("{name:>10} {label:>7}: encode {enc_ms:>5}ms  decode {dec_ms:>4}ms  size {:.2}MB", out.len() as f64 / 1048576.0);
+            }
+        }
+    }
 }
