@@ -132,7 +132,9 @@ pub fn bundle_hash(text_lf: &str) -> String {
     bundle_hash_bytes(text_lf.as_bytes())
 }
 
-/// The 16-byte device id (hex) derived from a device label — matches the engine.
+/// The 16-byte device id (hex) derived from a device label. LEGACY helper kept for
+/// reference/tests — the engine's identity is now the persisted random device_uuid
+/// (config.device_uuid), NOT this label hash.
 pub fn device_id_hex(label: &str) -> String {
     to_hex(&blake3::hash(label.as_bytes()).as_bytes()[..16])
 }
@@ -161,6 +163,34 @@ pub fn png_within_limits(png: &[u8]) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Downscale a clipboard PNG to fit a `max_dim`×`max_dim` box and return it as a data URL
+/// for UI list payloads. The full image never travels to the renderer in list views — a
+/// 200-item history of MB-scale screenshots otherwise re-encodes + ships hundreds of MB
+/// through IPC on every refresh (I-15/C1). Aspect + alpha preserved; decompression-bomb
+/// guarded via png_within_limits before any full decode.
+pub fn thumbnail_data_url(png: &[u8], max_dim: u32) -> Option<String> {
+    if !png_within_limits(png) {
+        return None;
+    }
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+    // imageops::thumbnail STRETCHES to the exact box; compute the aspect-preserving target
+    // ourselves and resize to it (a 2:1 screenshot must stay 2:1, not become a square).
+    let (w, h) = (img.width().max(1), img.height().max(1));
+    let scale = (max_dim as f64 / w.max(h) as f64).min(1.0);
+    let (tw, th) = (
+        ((w as f64 * scale).round() as u32).max(1),
+        ((h as f64 * scale).round() as u32).max(1),
+    );
+    let thumb = image::imageops::resize(&img, tw, th, image::imageops::FilterType::Triangle);
+    let mut out = Vec::new();
+    thumb
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    Some(format!("data:image/png;base64,{}", STANDARD.encode(out)))
 }
 
 /// Canonical *pixel-level* fingerprint of a PNG image: BLAKE3 over a version tag,
@@ -498,6 +528,12 @@ pub enum ClientMsg {
         token: String,
         epoch: u32,
         last_cursor: u64,
+        /// Previous identities of THIS device, most notably the legacy blake3(label) id
+        /// from before device_uuid existed. The relay accepts any of them as equivalent
+        /// owner for stash add/delete — otherwise items uploaded pre-upgrade would become
+        /// undeletable after the identity switch to the random UUID.
+        #[serde(default)]
+        prev_ids: Vec<String>,
     },
     #[serde(rename = "event")]
     Event { event: ClipEvent },
@@ -641,5 +677,52 @@ mod tests {
         let c = h.tick();
         assert!(c.order_key() > a.order_key());
         assert!(c.wall_ms >= 9_999_999_999);
+    }
+
+    // ---- S9: thumbnail pipeline ----
+
+    fn test_png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x % 251) as u8, (y % 251) as u8, 7, 255]));
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        out
+    }
+
+    #[test]
+    fn thumbnail_data_url_downscales_and_stays_png() {
+        let png = test_png(640, 320);
+        let url = thumbnail_data_url(&png, 96).expect("a valid PNG must thumbnail");
+        assert!(url.starts_with("data:image/png;base64,"));
+        // decode the thumbnail back: it must fit the box and keep aspect
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        let raw = STANDARD.decode(url.trim_start_matches("data:image/png;base64,")).unwrap();
+        let img = image::load_from_memory_with_format(&raw, image::ImageFormat::Png).unwrap().to_rgba8();
+        assert_eq!((img.width(), img.height()), (96, 48), "aspect preserved within the box");
+    }
+
+    #[test]
+    fn thumbnail_data_url_rejects_bombs_and_garbage() {
+        // pixel-bomb: forge a small PNG's IHDR to claim 9999x9999 (> MAX_IMAGE_PIXELS) with a
+        // CORRECT chunk CRC, so the refusal provably comes from the pixel-limit branch —
+        // not from a CRC parse error. (No real 81MP image is ever allocated.)
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        }
+        let mut fake = test_png(4, 4);
+        fake[16..20].copy_from_slice(&9999u32.to_be_bytes()); // IHDR width
+        fake[20..24].copy_from_slice(&9999u32.to_be_bytes()); // IHDR height
+        let crc = crc32(&fake[12..29]); // CRC covers "IHDR" + data
+        fake[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(png_within_limits(&test_png(4, 4)), "sanity: the unpatched PNG is within limits");
+        assert!(thumbnail_data_url(&fake, 96).is_none(), "an oversized IHDR must be refused at the pixel-limit branch");
+        assert!(thumbnail_data_url(b"definitely not a png", 96).is_none(), "garbage must be refused");
     }
 }

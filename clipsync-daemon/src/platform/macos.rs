@@ -279,4 +279,37 @@ impl Clipboard for MacosClipboard {
             if ok { WriteOutcome::Written(gen as i64) } else { WriteOutcome::Failed }
         }
     }
+
+    // Password-manager-style private write (offline pair code): Concealed + Transient UTIs
+    // so our own engine's snapshot marks it concealed and skips it (no history, no sync),
+    // and third-party clipboard managers honoring the same UTIs ignore it. No write-token:
+    // the concealed flag alone takes it out of the sync path.
+    fn write_concealed_text(&self, text: &str) -> WriteOutcome {
+        unsafe {
+            let _pool: Id = msg_send![class!(NSAutoreleasePool), new];
+            let pb = pasteboard();
+            let _: isize = msg_send![pb, clearContents];
+
+            let utf8 = nsstring(UTF8_TYPE);
+            let concealed = nsstring(CONCEALED_TYPE);
+            let transient = nsstring(TRANSIENT_TYPE);
+
+            let arr: Id = msg_send![class!(NSMutableArray), array];
+            let _: () = msg_send![arr, addObject: utf8];
+            let _: () = msg_send![arr, addObject: concealed];
+            let _: () = msg_send![arr, addObject: transient];
+            // declareTypes returns the new changeCount (see write_text).
+            let gen: isize = msg_send![pb, declareTypes: arr owner: std::ptr::null_mut::<Object>()];
+
+            let s = nsstring(text);
+            let ok: bool = msg_send![pb, setString: s forType: utf8];
+            // Presence is the signal — empty payloads for both marker types.
+            let empty: Id = msg_send![class!(NSData), new];
+            let _: bool = msg_send![pb, setData: empty forType: concealed];
+            let _: bool = msg_send![pb, setData: empty forType: transient];
+
+            let _: () = msg_send![_pool, drain];
+            if ok { WriteOutcome::Written(gen as i64) } else { WriteOutcome::Failed }
+        }
+    }
 }

@@ -48,6 +48,14 @@ struct AppState {
     /// now_ms() of the last file dropped into the stash — the drag re-arm keeps the popover open
     /// (and focuses it) if a drop just landed, rather than hiding right after.
     last_drop_at: Arc<std::sync::atomic::AtomicU64>,
+    /// Thumbnail data URLs for history/stash images, keyed by item key (ts_ms / stash id).
+    /// The expensive decode+downscale+encode happens ONCE per image; the 300ms poll path
+    /// then ships only cached ~10 KB thumbnails instead of re-encoding full screenshots
+    /// (I-15/C1). Bounded by a simple reset (entries are tiny and cheap to rebuild).
+    thumb_cache: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// Why the engine isn't running despite a configured account (e.g. the device identity
+    /// couldn't be persisted). Surfaced via StateDto.engine_error; None in the normal case.
+    engine_error: Option<String>,
 }
 
 /// Apply window chrome/size for the two floating modes.
@@ -103,27 +111,52 @@ fn toggle_main_window(app: &tauri::AppHandle) {
     }
 }
 
-/// (Re)register the global hotkey: clear any previous binding, parse the accelerator,
-/// and attach the toggle handler. Returns Err on parse failure or OS-level conflict
+/// (Re)register the global hotkey. Returns Err on parse failure or OS-level conflict
 /// (another app already owns the combo); the caller logs rather than crashing.
-fn apply_hotkey(app: &tauri::AppHandle, accel: &str) -> Result<(), String> {
+/// `prev` = the currently-armed accelerator, if any: the NEW binding is registered FIRST
+/// and the old one dropped only after success — the old flow (unregister_all up front)
+/// left NO hotkey at all when the new registration conflicted.
+fn apply_hotkey(app: &tauri::AppHandle, accel: &str, prev: Option<&str>) -> Result<(), String> {
     use tauri_plugin_global_shortcut::Shortcut;
     let shortcut: Shortcut = accel
         .parse()
         .map_err(|e| format!("无法解析快捷键 '{accel}': {e}"))?;
     let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
-    gs.on_shortcut(shortcut, |app, _sc, event| {
+    if prev.is_none() {
+        // startup / rollback: clean slate. A FAILED unregister_all must surface — returning
+        // Ok here cannot prove the previous bindings are actually gone.
+        gs.unregister_all().map_err(|e| format!("清除旧快捷键失败: {e}"))?;
+    }
+    match gs.on_shortcut(shortcut, |app, _sc, event| {
         if event.state() == ShortcutState::Pressed {
             toggle_main_window(app);
         }
-    })
-    .map_err(|e| e.to_string())
+    }) {
+        Ok(()) => {}
+        Err(e) => {
+            // Same accel as the armed one: a duplicate-registration error just means it is
+            // ALREADY armed (the fix path for a genuinely conflicting combo is picking a
+            // different one, which never hits this branch).
+            if prev != Some(accel) {
+                return Err(e.to_string());
+            }
+        }
+    }
+    if let Some(p) = prev {
+        if p != accel {
+            if let Ok(ps) = p.parse::<Shortcut>() {
+                let _ = gs.unregister(ps); // old binding dropped only after the new one armed
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
 struct ItemDto {
-    key: u64,
+    /// UI identity: the item's CONTENT fingerprint (ts_ms is only millisecond-resolution
+    /// and collides across devices — a collision used to copy/pin the WRONG item).
+    key: String,
     kind: String,
     from_self: bool,
     device: String, // resolved originating-device name (label), not "本机/远端"
@@ -131,6 +164,15 @@ struct ItemDto {
     title: String,
     image: Option<String>,
     pinned: bool,
+}
+
+/// Find a history item by UI key via the daemon's single identity resolver
+/// (`clipsync_daemon::sync::clip_key_matches`): content fingerprint first (the modern
+/// identity), with a ts_ms-string fallback for pre-fp legacy rows.
+fn find_clip<'a>(history: &'a [clipsync_daemon::sync::HistoryItem], key: &str) -> Option<&'a clipsync_daemon::sync::HistoryItem> {
+    history
+        .iter()
+        .find(|h| clipsync_daemon::sync::clip_key_matches(h, key))
 }
 
 #[derive(Serialize)]
@@ -154,10 +196,38 @@ struct StateDto {
     stash: Vec<StashDto>,
     /// 0=offline, 1=connecting, 2=online (engine connection state).
     sync_status: u32,
+    /// Why the engine is NOT running despite a configured account (e.g. the device-identity
+    /// couldn't be persisted). Surfaced in the UI so "engine off" is never mistaken for a
+    /// network outage. None in the normal case.
+    engine_error: Option<String>,
 }
 
 fn data_url(mime: &str, bytes: &[u8]) -> String {
     format!("data:{};base64,{}", mime, STANDARD.encode(bytes))
+}
+
+/// Thumbnail for a list payload: cached ~96px data URL for `key`, generating on first use.
+/// A PNG that fails the guard/decode yields NO image in the list payload (the card falls
+/// back to its badge) — never a full-size fallback, or the pixel-bomb protection and the
+/// whole point of the pipeline (no MBs through IPC) would both be defeated. Non-PNG
+/// images (a JPEG stash) keep the full data URL for now (correctness over size).
+fn thumb_for(cache: &std::sync::Mutex<std::collections::HashMap<String, String>>, key: &str, png: &[u8], mime: &str) -> Option<String> {
+    if let Ok(m) = cache.lock() {
+        if let Some(u) = m.get(key) {
+            return Some(u.clone());
+        }
+    }
+    let url = if mime == "image/png" {
+        clipsync_daemon::model::thumbnail_data_url(png, 96)?
+    } else {
+        data_url(mime, png)
+    };
+    let mut m = cache.lock().ok()?;
+    if m.len() >= 400 {
+        m.clear(); // thumbnails are tiny and cheap to rebuild — the simplest bound
+    }
+    m.insert(key.to_string(), url.clone());
+    Some(url)
 }
 
 fn classify(text: &str) -> &'static str {
@@ -185,6 +255,11 @@ fn guess_mime(name: &str) -> String {
 fn save_to_downloads(name: &str, bytes: &[u8]) -> Result<String, String> {
     // basename only — never let a remote name traverse out of Downloads
     let base = name.rsplit(['/', '\\']).next().unwrap_or("file");
+    // THEN neutralize ':': a Windows drive-relative name like `C:evil.exe` has no slash, so
+    // basename keeps it whole — but on Windows `Path::join` with a drive-prefixed (non-
+    // rooted) component REPLACES the base path, escaping Downloads into the CWD-relative
+    // drive location. `:` is illegal in Windows filenames anyway, so `_` is lossless there.
+    let base = base.replace(':', "_");
     let base = match base.trim() {
         "" | "." | ".." => "file",
         b => b,
@@ -201,6 +276,14 @@ fn save_to_downloads(name: &str, bytes: &[u8]) -> Result<String, String> {
     Ok(target.display().to_string())
 }
 
+// Minimal XML escaping for the LaunchAgent plist (macOS paths may legally contain & < > ").
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 #[cfg(target_os = "macos")]
 fn set_login_item(enable: bool) -> std::io::Result<()> {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -214,15 +297,39 @@ fn set_login_item(enable: bool) -> std::io::Result<()> {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>com.clipsync.app</string>
-  <key>ProgramArguments</key><array><string>{exe}</string></array>
+  <key>ProgramArguments</key><array><string>{}</string></array>
   <key>RunAtLoad</key><true/>
-</dict></plist>"#
+</dict></plist>"#,
+            xml_escape(&exe) // a raw exe path with & or < would make the plist unparseable
         );
         std::fs::write(&plist, content)?;
-        let _ = std::process::Command::new("launchctl").args(["load", &plist]).status();
+        // Propagate launchctl's status: a written-but-unloadable plist must NOT report
+        // success (the toggle would lie "on" while launchd never starts the app — the exact
+        // bug the Windows branch fixed by checking reg.exe's exit code).
+        let loaded = std::process::Command::new("launchctl")
+            .args(["load", &plist])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !loaded {
+            // Roll back the plist — and say so HONESTLY if the removal also fails (a
+            // leftover plist would still start the app at login while we claim otherwise).
+            return Err(match std::fs::remove_file(&plist) {
+                Ok(()) => std::io::Error::new(std::io::ErrorKind::Other, "launchctl load 失败（已回滚 plist）"),
+                Err(r) => std::io::Error::new(std::io::ErrorKind::Other, format!("launchctl load 失败，plist 回滚删除也失败: {r}（残留 {plist}，请手动删除）")),
+            });
+        }
     } else {
+        // Verify the END STATE, not the command's exit code: launchctl unload exits non-zero
+        // when the agent was never loaded (upgrade from an old build), which is fine — what
+        // matters is that no loadable plist remains. A leftover plist means the app STILL
+        // starts at login while the toggle says off — that's the error worth reporting.
         let _ = std::process::Command::new("launchctl").args(["unload", &plist]).status();
-        let _ = std::fs::remove_file(&plist);
+        if let Err(e) = std::fs::remove_file(&plist) {
+            if std::path::Path::new(&plist).exists() {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, format!("无法移除开机启动项（{e}），它仍然会生效，请手动删除 {plist}")));
+            }
+        }
     }
     Ok(())
 }
@@ -253,12 +360,26 @@ fn set_login_item(enable: bool) -> std::io::Result<()> {
             return Err(std::io::Error::new(std::io::ErrorKind::Other, "reg add (Run key) failed"));
         }
     } else {
-        // /f = don't prompt. A missing value makes reg delete exit 1 — that's "already off",
-        // so we don't treat a delete failure as an error.
+        // Delete, then ALWAYS query (先删后查): the value must be GONE for the disable to
+        // count as done. reg query exits 1 when the value is absent (= success); a spawn
+        // failure means we cannot verify — that is reported, not assumed-away.
         let _ = std::process::Command::new("reg")
             .args(["delete", KEY, "/v", NAME, "/f"])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
+        match std::process::Command::new("reg")
+            .args(["query", KEY, "/v", NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+        {
+            Ok(s) if s.success() => {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, "reg delete (Run key) failed — value still present"));
+            }
+            Ok(_) => {} // exit 1 = value absent, disabled for real
+            Err(e) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, format!("无法验证开机启动项已移除（reg query 无法执行: {e}）")));
+            }
+        }
     }
     Ok(())
 }
@@ -331,11 +452,12 @@ fn install_drag_monitor(
 // ---------- commands ----------
 
 #[tauri::command]
-fn get_state(state: State<AppState>) -> StateDto {
-    let history = state.history.lock().map(|v| v.clone()).unwrap_or_default();
-    let stash = state.stash.lock().map(|v| v.clone()).unwrap_or_default();
-    // resolve a clip/stash origin (device_hex) to its device name, so the UI shows the
-    // actual device (e.g. "Windows-PC") instead of "本机/远端".
+async fn get_state(state: State<'_, AppState>) -> Result<StateDto, String> {
+    // Thumbnail pipeline: list payloads carry cached ~96px thumbnails, never full images,
+    // and nothing is full-cloned per refresh — history/stash are read UNDER the lock into
+    // DTOs directly, so a 200-item history of MB-scale screenshots no longer re-encodes
+    // + ships hundreds of MB through IPC on every poll (I-15/C1). Async command, so the
+    // (cache-miss) decode work stays off the UI thread.
     let devices = state.devices.lock().map(|v| v.clone()).unwrap_or_default();
     let own_device = state.own_device.clone();
     let own_name = if state.device.is_empty() { "本机".to_string() } else { state.device.clone() };
@@ -350,59 +472,68 @@ fn get_state(state: State<AppState>) -> StateDto {
                 .unwrap_or_else(|| "其它设备".to_string())
         }
     };
-    let items = history
-        .iter()
-        .map(|h| {
-            if let Some(img) = &h.image {
-                ItemDto {
-                    key: h.ts_ms,
-                    kind: "img".into(),
-                    from_self: h.from_self,
-                    device: name_of(&h.origin),
-                    ts: h.ts_ms,
-                    title: format!("图片 · {} KB", img.len() / 1024),
-                    image: Some(data_url("image/png", img)),
-                    pinned: h.pinned,
+    let items = {
+        let history = state.history.lock().map_err(|_| "history lock")?;
+        history
+            .iter()
+            .map(|h| {
+                if let Some(img) = &h.image {
+                    // UI + thumbnail-cache identity = content fingerprint (unique across
+                    // devices); pre-fp legacy items fall back to their ts_ms string.
+                    let key = h.fp.clone().unwrap_or_else(|| h.ts_ms.to_string());
+                    ItemDto {
+                        key: key.clone(),
+                        kind: "img".into(),
+                        from_self: h.from_self,
+                        device: name_of(&h.origin),
+                        ts: h.ts_ms,
+                        title: format!("图片 · {} KB", img.len() / 1024),
+                        image: thumb_for(&state.thumb_cache, &key, img, "image/png"),
+                        pinned: h.pinned,
+                    }
+                } else {
+                    let t = h.text.clone().unwrap_or_default();
+                    ItemDto {
+                        key: h.fp.clone().unwrap_or_else(|| h.ts_ms.to_string()),
+                        kind: classify(&t).into(),
+                        from_self: h.from_self,
+                        device: name_of(&h.origin),
+                        ts: h.ts_ms,
+                        title: t,
+                        image: None,
+                        pinned: h.pinned,
+                    }
                 }
-            } else {
-                let t = h.text.clone().unwrap_or_default();
-                ItemDto {
-                    key: h.ts_ms,
-                    kind: classify(&t).into(),
-                    from_self: h.from_self,
-                    device: name_of(&h.origin),
-                    ts: h.ts_ms,
-                    title: t,
-                    image: None,
-                    pinned: h.pinned,
+            })
+            .collect::<Vec<_>>()
+    };
+    let stash_items = {
+        let stash = state.stash.lock().map_err(|_| "stash lock")?;
+        stash
+            .iter()
+            .map(|s| StashDto {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                mime: s.mime.clone(),
+                size: s.bytes.len(),
+                ts: s.ts_ms,
+                image: if s.mime.starts_with("image/") {
+                    thumb_for(&state.thumb_cache, &s.id, &s.bytes, &s.mime)
+                } else {
+                    None
+                },
+                status: match s.status {
+                    StashStatus::Synced => "synced",
+                    StashStatus::Uploading => "uploading",
+                    StashStatus::Failed => "failed",
                 }
-            }
-        })
-        .collect();
-    let stash_items = stash
-        .iter()
-        .map(|s| StashDto {
-            id: s.id.clone(),
-            name: s.name.clone(),
-            mime: s.mime.clone(),
-            size: s.bytes.len(),
-            ts: s.ts_ms,
-            image: if s.mime.starts_with("image/") {
-                Some(data_url(&s.mime, &s.bytes))
-            } else {
-                None
-            },
-            status: match s.status {
-                StashStatus::Synced => "synced",
-                StashStatus::Uploading => "uploading",
-                StashStatus::Failed => "failed",
-            }
-            .to_string(),
-            from_self: s.origin == own_device,
-            device: name_of(&s.origin),
-        })
-        .collect();
-    StateDto {
+                .to_string(),
+                from_self: s.origin == own_device,
+                device: name_of(&s.origin),
+            })
+            .collect::<Vec<_>>()
+    };
+    Ok(StateDto {
         configured: state.configured,
         device: state.device.clone(),
         history: items,
@@ -412,7 +543,21 @@ fn get_state(state: State<AppState>) -> StateDto {
         } else {
             0
         },
-    }
+        engine_error: state.engine_error.clone(),
+    })
+}
+
+/// Full-resolution image for one history item, ON DEMAND (never shipped in list payloads).
+/// Keyed by the item's CONTENT fingerprint (same identity as the thumbnail cache; a bare
+/// millisecond ts is not unique across devices). Reserved for a future "view full image"
+/// affordance; thumbnails cover the list views.
+#[tauri::command]
+fn get_clip_image(state: State<AppState>, key: String) -> Option<String> {
+    let history = state.history.lock().ok()?;
+    history
+        .iter()
+        .find(|h| clipsync_daemon::sync::clip_key_matches(h, &key))
+        .and_then(|h| h.image.as_ref().map(|img| data_url("image/png", img)))
 }
 
 /// Cheap revision string (no image encoding) so the UI only re-renders on change.
@@ -437,12 +582,12 @@ fn get_revision(state: State<AppState>) -> String {
 }
 
 #[tauri::command]
-fn copy_item(state: State<AppState>, key: u64) {
+fn copy_item(state: State<AppState>, key: String) {
     let item = state
         .history
         .lock()
         .ok()
-        .and_then(|v| v.iter().find(|h| h.ts_ms == key).cloned());
+        .and_then(|v| find_clip(&v, &key).cloned());
     if let Some(item) = item {
         let token = crypto::random_bytes::<16>();
         // user explicitly picked this item -> write unconditionally (pass the current
@@ -458,12 +603,12 @@ fn copy_item(state: State<AppState>, key: u64) {
 
 /// Copy a history item as PLAIN text only (strip any RTF/formatting).
 #[tauri::command]
-fn copy_item_plain(state: State<AppState>, key: u64) {
+fn copy_item_plain(state: State<AppState>, key: String) {
     let item = state
         .history
         .lock()
         .ok()
-        .and_then(|v| v.iter().find(|h| h.ts_ms == key).cloned());
+        .and_then(|v| find_clip(&v, &key).cloned());
     if let Some(item) = item {
         let token = crypto::random_bytes::<16>();
         let exp = state.clipboard.change_count();
@@ -482,12 +627,13 @@ fn clear_history(state: State<AppState>) {
     }
 }
 
-/// Toggle the pinned flag on a history item (keyed by its ts_ms). Pinned items stay
-/// on top and survive the retention cap + autoclean.
+/// Toggle the pinned flag on a history item (keyed by its UI key — the single identity
+/// resolver in the daemon). Pinned items stay on top and survive the retention cap +
+/// autoclean.
 #[tauri::command]
-fn toggle_pin(state: State<AppState>, key: u64) {
+fn toggle_pin(state: State<AppState>, key: String) {
     if let Ok(mut v) = state.history.lock() {
-        if let Some(h) = v.iter_mut().find(|h| h.ts_ms == key) {
+        if let Some(h) = v.iter_mut().find(|h| clipsync_daemon::sync::clip_key_matches(h, &key)) {
             h.pinned = !h.pinned;
         }
     }
@@ -557,12 +703,20 @@ fn download_stash(state: State<AppState>, id: String) -> Result<String, String> 
     save_to_downloads(&entry.name, &entry.bytes)
 }
 
+/// Delete a stash item: a thin passthrough to the engine, which owns the local removal +
+/// relay frame + retry tombstone. NO optimistic local delete here — if the engine refuses
+/// (backlog full) the item stays visible for a retry instead of vanishing from the UI
+/// while the relay still holds it. Engine-offline (unconfigured / engine died) is an
+/// honest error, not a silent no-op.
 #[tauri::command]
-fn delete_stash(state: State<AppState>, id: String) {
-    let _ = state.cmd_tx.send(EngineCmd::DelStash { id: id.clone() });
-    if let Ok(mut v) = state.stash.lock() {
-        v.retain(|s| s.id != id);
+fn delete_stash(state: State<AppState>, id: String) -> Result<(), String> {
+    if !state.configured {
+        return Err(NOT_CONFIGURED_MSG.into());
     }
+    state
+        .cmd_tx
+        .send(EngineCmd::DelStash { id })
+        .map_err(|_| "同步引擎未运行，删除未生效（请重试或重启应用）".to_string())
 }
 
 #[tauri::command]
@@ -629,11 +783,71 @@ fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// Percent-decode a single path segment (only well-formed %XX pairs; anything else is
+/// left as-is). Used to catch ENCODED dot segments, not to fully normalize the path.
+fn pct_decode_segment(seg: &str) -> String {
+    let b = seg.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16)) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Exact predicate behind `open_url`, kept pure for tests: https only, the bare host
+/// `github.com` (no userinfo/port tricks), and the path EXACTLY the repo or a sub-page
+/// of it — `clipsync.evil` / `clipsync-malicious` share the bare prefix but are NOT
+/// the repo, same as `github.com.evil` is not the host.
+fn allowed_repo_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    // The path begins ONLY at the '/' that terminates the authority — a '/' inside the
+    // query or fragment does not start one: `github.com?next=/zhuisen/clipsync` has
+    // browser pathname `/` (the GitHub root), not a repo page (codex S12 r3).
+    let Some(i) = rest.find(['/', '?', '#']) else {
+        return false; // no path at all
+    };
+    if rest.as_bytes()[i] != b'/' {
+        return false; // authority runs straight into '?'/'#' — there is no path component
+    }
+    if !rest[..i].eq_ignore_ascii_case("github.com") {
+        return false; // host must be exactly github.com (rejects userinfo/port/look-alikes)
+    }
+    let path = &rest[i + 1..];
+    // Dot-segment guard (codex S12 r2): the browser NORMALIZES `.`/`..` out of the path
+    // before navigating — literal or percent-encoded, separated by '/' or '\', with
+    // tab/newline stripped — so `clipsync/../evil` matches the prefix above yet lands
+    // OUTSIDE the repo. Reject any segment that decodes to a dot segment.
+    let path_only = path.split(['?', '#']).next().unwrap_or("");
+    let has_dot_segment = path_only.split(['/', '\\']).any(|seg| {
+        let clean: String = seg.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+        let d = pct_decode_segment(&clean);
+        d == "." || d == ".."
+    });
+    if has_dot_segment {
+        return false;
+    }
+    path == "zhuisen/clipsync"
+        || path.starts_with("zhuisen/clipsync/")
+        || path.starts_with("zhuisen/clipsync?")
+        || path.starts_with("zhuisen/clipsync#")
+}
+
 /// Open a GitHub URL in the system browser. Restricted to our own repo to avoid
 /// turning this into an arbitrary URL launcher.
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    if !url.starts_with("https://github.com/zhuisen/clipsync") {
+    if !allowed_repo_url(&url) {
         return Err("只允许打开本项目的 GitHub 链接".into());
     }
     open::that(url).map_err(|e| e.to_string())
@@ -740,8 +954,19 @@ fn set_config(app: tauri::AppHandle, state: State<AppState>, patch: Value) -> Re
     // doing nothing, exactly the bug the old silent no-op had.
     if let Some(v) = patch.get("launch_at_login").and_then(|v| v.as_bool()) {
         set_login_item(v).map_err(|e| format!("设置开机启动失败: {e}"))?;
+        // Persist; if THAT fails, roll the OS registration back so system state and the
+        // config file don't diverge (the toggle would otherwise lie the other way around).
+        if let Err(e) = config::merge_save(&state.cfg_path, &patch) {
+            // Roll the OS registration back — and say so HONESTLY if the rollback also
+            // fails (config and system state then diverge; the user must check manually).
+            return Err(match set_login_item(!v) {
+                Ok(()) => format!("保存配置失败（已回滚开机启动设置）: {e}"),
+                Err(r) => format!("保存配置失败: {e}；开机启动回滚也失败: {r}（系统状态可能与配置不一致，请手动检查）"),
+            });
+        }
+    } else {
+        config::merge_save(&state.cfg_path, &patch).map_err(|e| e.to_string())?;
     }
-    config::merge_save(&state.cfg_path, &patch).map_err(|e| e.to_string())?;
     if let Some(v) = patch.get("sync_enabled").and_then(|v| v.as_bool()) {
         state.flags.paused.store(!v, Ordering::Relaxed);
     }
@@ -843,12 +1068,25 @@ async fn open_settings(app: tauri::AppHandle) {
     let _ = b.build();
 }
 
-/// Register a new global hotkey from the config UI and persist it.
+/// Register a new global hotkey from the config UI and persist it. The PREVIOUS binding
+/// stays armed until the new one registers successfully (no hotkey-less gap on conflict);
+/// if persisting fails after that, the new binding is rolled back to keep OS state and
+/// config in step.
 #[tauri::command]
 fn set_hotkey(app: tauri::AppHandle, accel: String) -> Result<(), String> {
-    apply_hotkey(&app, &accel)?;
     let st = app.state::<AppState>();
-    config::merge_save(&st.cfg_path, &json!({ "hotkey": accel })).map_err(|e| e.to_string())
+    let prev = config::load(&st.cfg_path).hotkey;
+    apply_hotkey(&app, &accel, prev.as_deref())?;
+    if let Err(e) = config::merge_save(&st.cfg_path, &json!({ "hotkey": accel })) {
+        // roll the just-armed binding back to the previous one — and say so HONESTLY if
+        // the rollback also fails (config and OS then diverge; the user must re-set it).
+        let fallback = prev.as_deref().unwrap_or("CommandOrControl+Shift+V").to_string();
+        return Err(match apply_hotkey(&app, &fallback, None) {
+            Ok(()) => format!("保存快捷键失败（已恢复原绑定）: {e}"),
+            Err(r) => format!("保存快捷键失败: {e}；恢复原绑定也失败: {r}（当前可能无快捷键，请重新设置）"),
+        });
+    }
+    Ok(())
 }
 
 /// Temporarily clear the global hotkey so the webview can receive raw keystrokes
@@ -887,9 +1125,31 @@ fn generate_pair_code(state: State<AppState>) -> Result<String, String> {
     Ok(format!("clipsync1:{}", STANDARD.encode(bytes)))
 }
 
+/// Copy a secret (the offline pair code — it carries the E2EE group_key) to the clipboard
+/// WITHOUT letting it re-enter our own sync pipeline: the platform write tags it with the
+/// password-manager exclusion signals (macOS Concealed+Transient UTIs; Windows
+/// ExcludeClipboardContentFromMonitorProcessing + history/cloud opt-outs), so the engine's
+/// snapshot marks it concealed and skips it — no history entry, no broadcast to other
+/// devices, and third-party clipboard managers honoring the same signals ignore it too.
+/// Previously the UI asked the user to ⌘C the code, which the engine then synced and
+/// persisted (plaintext) into every device's history.json.
+#[tauri::command]
+fn copy_secret_text(text: String) -> Result<(), String> {
+    use clipsync_daemon::platform::WriteOutcome;
+    if text.len() > 64 * 1024 {
+        return Err("内容超过 64 KiB 上限，请改用文件传输".into());
+    }
+    match backend().write_concealed_text(&text) {
+        WriteOutcome::Written(_) => Ok(()),
+        WriteOutcome::Abandoned => Err("剪贴板正被其他应用占用，请稍后重试".into()),
+        WriteOutcome::Failed => Err("无法以私密模式写入剪贴板（隐私标记写入失败），请重试；配对码请勿用普通复制，以免进入同步和历史".into()),
+    }
+}
+
 /// Import a pairing code: decode, validate, write the secrets into config.json. The
-/// device name is auto-set DIFFERENT from the source (device_id = blake3(name); a
-/// shared name would make the two devices ignore each other). Caller restarts to apply.
+/// device name is auto-set DIFFERENT from the source (the device_id is a persisted random
+/// UUID from config.device_uuid; the name is only a display label, but distinct labels
+/// still help the roster read better). Caller restarts to apply.
 #[tauri::command]
 fn import_pair_code(state: State<AppState>, code: String, device: Option<String>) -> Result<(), String> {
     let b64 = code
@@ -1047,7 +1307,21 @@ fn main() {
     ));
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let devices: Devices = Arc::new(Mutex::new(Vec::new()));
-    let own_device = model::device_id_hex(&device);
+    // The device identity used by BOTH the UI (own_device for self-detection) and the
+    // engine — it must be the SAME persisted UUID, or our own clips/stash get treated as
+    // a foreign device's and the roster can't mark "this device" (the S8 split-identity bug).
+    // A persistence failure is NOT swallowed into "configured but offline": it surfaces
+    // via StateDto.engine_error so the UI shows exactly what's wrong.
+    let mut engine_error: Option<String> = None;
+    let device_uuid = match config::ensure_device_uuid(&cfg_path) {
+        Ok(u) => Some(u),
+        Err(e) => {
+            engine_error = Some(format!("设备身份无法持久化（{e}），同步引擎未启动——请检查配置目录权限/磁盘空间后重启"));
+            eprintln!("clipsync: {}", engine_error.as_deref().unwrap_or_default());
+            None
+        }
+    };
+    let own_device = device_uuid.map(|u| model::to_hex(&u)).unwrap_or_default();
 
     // Build the engine starter now, but DEFER the actual spawn into setup() below so it runs
     // AFTER the single-instance plugin. A second instance is exited by that plugin before setup
@@ -1070,6 +1344,11 @@ fn main() {
             token: file.token.clone().unwrap_or_else(|| "testtoken".into()),
             group_key,
             epoch: file.epoch.unwrap_or(1),
+            device_uuid: device_uuid?, // 持久化失败时引擎不启动（已在上方记录原因）
+            watermark_path: cfg_path
+                .parent()
+                .map(|p| p.join("watermark.json"))
+                .unwrap_or_else(|| PathBuf::from("watermark.json")),
         };
         let (h, s, fl, dv) = (history.clone(), stash.clone(), flags.clone(), devices.clone());
         let cb = backend();
@@ -1117,6 +1396,8 @@ fn main() {
         own_device,
         pointer_down: pointer_down.clone(),
         last_drop_at: last_drop_at.clone(),
+        thumb_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+        engine_error,
     };
 
     let exiting = Arc::new(AtomicBool::new(false));
@@ -1192,6 +1473,8 @@ fn main() {
             set_hotkey,
             suspend_hotkey,
             generate_pair_code,
+            copy_secret_text,
+            get_clip_image,
             import_pair_code,
             pair_host_start,
             pair_guest_join,
@@ -1250,7 +1533,7 @@ fn main() {
 
             // global hotkey to summon/dismiss the panel (configurable in the UI). A
             // conflict (another app owns the combo) just logs — the app still runs.
-            if let Err(e) = apply_hotkey(&app.handle(), &initial_hotkey) {
+            if let Err(e) = apply_hotkey(&app.handle(), &initial_hotkey, None) {
                 eprintln!("clipsync: global hotkey '{initial_hotkey}' not registered: {e}");
             }
 
@@ -1463,4 +1746,50 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed_repo_url;
+
+    #[test]
+    fn open_url_accepts_only_the_project_repo() {
+        // allowed: the repo root and its sub-pages (releases, anchors, query strings)
+        for u in [
+            "https://github.com/zhuisen/clipsync",
+            "https://github.com/zhuisen/clipsync/",
+            "https://github.com/zhuisen/clipsync/releases",
+            "https://github.com/zhuisen/clipsync/releases/tag/v0.4.0",
+            "https://github.com/zhuisen/clipsync?tab=readme-ov-file",
+            "https://github.com/zhuisen/clipsync#readme",
+            "https://GITHUB.com/zhuisen/clipsync", // host compare is case-insensitive
+        ] {
+            assert!(allowed_repo_url(u), "must allow: {u}");
+        }
+        // rejected: look-alikes, smuggling, other schemes, other hosts
+        for u in [
+            "https://github.com/zhuisen/clipsync.evil", // suffix look-alike REPO
+            "https://github.com/zhuisen/clipsync-malicious", // prefix look-alike REPO
+            "https://github.com/zhuisen/clipsync2",
+            "https://github.com/zhuisen/clipsync/../evil", // dot segment escapes the repo
+            "https://github.com/zhuisen/clipsync/./../evil",
+            "https://github.com/zhuisen/clipsync/..",
+            "https://github.com/zhuisen/clipsync/%2e%2e/evil", // percent-encoded dot segment
+            "https://github.com/zhuisen/clipsync/%2E%2E/evil", // uppercase hex
+            "https://github.com/zhuisen/clipsync\\..\\evil", // '\' is a separator for special URLs
+            "https://github.com?next=/zhuisen/clipsync", // query cannot fabricate a repo path
+            "https://github.com#/zhuisen/clipsync",    // ... and neither can the fragment
+            "https://github.com/zhuisen",             // owner page, not the repo
+            "https://github.com.evil.example/zhuisen/clipsync", // suffix look-alike HOST
+            "https://user@github.com/zhuisen/clipsync", // userinfo smuggling
+            "https://github.com:443/zhuisen/clipsync", // explicit port (not the bare host)
+            "http://github.com/zhuisen/clipsync",     // no plain http
+            "https://example.com/zhuisen/clipsync",
+            "ftp://github.com/zhuisen/clipsync",
+            "https://github.com",
+            "",
+        ] {
+            assert!(!allowed_repo_url(u), "must reject: {u}");
+        }
+    }
 }

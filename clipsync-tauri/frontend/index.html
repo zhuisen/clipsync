@@ -4,14 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
   <title>Clipsync</title>
-  <script>
-    // Tag the platform on <html> before first paint. The window is created transparent
-    // (macOS needs it for vibrancy); on Windows there is no smooth-resizing blur, so
-    // html.win paints an opaque background — the transparent window then renders solid
-    // (no black border) and resizes smoothly.
-    try { var _p = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent;
-      if (/win/i.test(_p)) document.documentElement.classList.add("win"); } catch (e) {}
-  </script>
+  <script src="boot.js"></script>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -181,7 +174,7 @@
                   <div class="row-label">链接新设备</div>
                   <div class="row-sub">在这台已配置的设备上生成一次性配对码，到新设备输入即可自动加入同步组（密钥经加密握手传输，配对码本身不含明文密钥）</div>
                   <div class="mini" id="pairHostBtn" style="margin-top:8px;">生成配对码</div>
-                  <div class="paircode" id="pairShortCode" style="display:none;margin-top:10px;font-size:22px;letter-spacing:3px;text-align:center;"></div>
+                  <div class="paircode" id="pairShortCode" title="点击复制（私密模式）" style="display:none;margin-top:10px;font-size:22px;letter-spacing:3px;text-align:center;"></div>
                   <div class="row-sub" id="pairHostStatus" style="margin-top:6px;"></div>
                 </div>
               </div>
@@ -202,8 +195,8 @@
               <summary class="row-label" style="cursor:pointer;padding:2px 0;">高级：离线配对码（含明文密钥，勿外传）</summary>
               <div class="row">
                 <div class="row-main">
-                  <div class="row-sub">本机配对码 — 点击选中复制，到新设备粘贴导入</div>
-                  <div class="paircode" id="pairCode" title="点击选中后 ⌘C 复制">…</div>
+                  <div class="row-sub">本机配对码 — 点击复制（私密模式：不进剪贴板历史/不同步），到新设备粘贴导入</div>
+                  <div class="paircode" id="pairCode" title="点击复制（私密模式）">…</div>
                 </div>
               </div>
               <div class="row">

@@ -15,6 +15,7 @@ struct Inner {
     transient: bool,
     marker: Option<[u8; 16]>,
     read_fail: bool, // simulate a transient snapshot read failure (Windows OpenClipboard loss)
+    rtf_log: Vec<Option<String>>, // every rtf the engine tried to push via write_rich
 }
 
 pub struct MockClipboard {
@@ -62,6 +63,12 @@ impl MockClipboard {
     /// the next snapshot() reports read_ok=false while change_count still reflects the change.
     pub fn set_read_fail(&self, fail: bool) {
         self.inner.lock().unwrap().read_fail = fail;
+    }
+
+    /// Every RTF payload the engine attempted to push to the OS clipboard, in call order
+    /// (engine tests assert the MAX_RTF_BYTES filter guards this path, not just history).
+    pub fn rtf_log(&self) -> Vec<Option<String>> {
+        self.inner.lock().unwrap().rtf_log.clone()
     }
 }
 
@@ -115,6 +122,28 @@ impl Clipboard for MockClipboard {
         g.concealed = false;
         g.transient = false;
         g.marker = Some(write_token);
+        WriteOutcome::Written(g.change)
+    }
+
+    // Record the RTF the engine tried to push (the trait default would silently drop it),
+    // then behave exactly like the default: a plain text write with the same CAS.
+    fn write_rich(&self, text: &str, rtf: Option<&str>, write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
+        self.inner.lock().unwrap().rtf_log.push(rtf.map(|s| s.to_string()));
+        self.write_text(text, write_token, expected_change)
+    }
+
+    // Faithful private-write simulation: content lands marked concealed+transient, exactly
+    // like the real macOS/Windows backends — so the engine's snapshot skips it (no history,
+    // no broadcast). Without this override the default fallback would do a PLAIN write and
+    // the "secret" would sync on non-macOS/Windows test harnesses.
+    fn write_concealed_text(&self, text: &str) -> WriteOutcome {
+        let mut g = self.inner.lock().unwrap();
+        g.change += 1;
+        g.text = Some(text.to_string());
+        g.image = None;
+        g.concealed = true;
+        g.transient = true;
+        g.marker = None; // no write-token: the concealed flag alone takes it out of the sync path
         WriteOutcome::Written(g.change)
     }
 }

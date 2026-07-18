@@ -370,4 +370,30 @@ impl Clipboard for WindowsClipboard {
             if ok_v5 || ok_dib || ok_png { WriteOutcome::Written(seq) } else { WriteOutcome::Failed }
         }
     }
+
+    // Password-manager-style private write (offline pair code): ExcludeClipboardContentFrom-
+    // MonitorProcessing plus the DWORD=0 history/cloud opt-outs — the exact signals our own
+    // snapshot's sensitive-content detection honors, so the secret never enters history or
+    // sync (and Windows Clipboard History / Cloud Clipboard ignore it too). FAIL-CLOSED:
+    // every marker must actually land — otherwise the UI would claim "private copy" while
+    // the content sits on the clipboard unprotected.
+    fn write_concealed_text(&self, text: &str) -> WriteOutcome {
+        unsafe {
+            if !open_with_backoff() {
+                return WriteOutcome::Failed;
+            }
+            if EmptyClipboard().is_err() {
+                let _ = CloseClipboard();
+                return WriteOutcome::Failed;
+            }
+            let ok_text = set_text_utf16(text);
+            let ok_excl = set_global(exclude_fmt(), &[1u8]); // presence = excluded from monitor processing
+            let zero = 0u32.to_le_bytes();
+            let ok_inc = set_global(can_include_fmt(), &zero);
+            let ok_upd = set_global(can_upload_fmt(), &zero);
+            let seq = GetClipboardSequenceNumber() as i64; // read while still holding the lock
+            let _ = CloseClipboard();
+            if ok_text && ok_excl && ok_inc && ok_upd { WriteOutcome::Written(seq) } else { WriteOutcome::Failed }
+        }
+    }
 }

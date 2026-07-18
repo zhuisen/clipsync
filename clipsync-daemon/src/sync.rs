@@ -31,7 +31,118 @@ const MAX_TEXT_BYTES: usize = 256 * 1024;
 /// frame trips the read limit and drops the whole connection. (Bigger-than-this images are not
 /// synced — chunked transient transport is a separate, larger piece of work.)
 const MAX_IMAGE_BYTES: usize = 30 * 1024 * 1024;
+/// RTF is capped at the SAME 1 MB on every path (outbound bundle, history item, inbound
+/// apply): Word/Excel embeds images as base64, making tens-of-MB RTFs, and each path used
+/// to have its own (or no) limit — the history file and relay frames paid for the skew.
+const MAX_RTF_BYTES: usize = 1024 * 1024;
 const HISTORY_CAP: usize = 200;
+/// Byte budget for the in-memory history (count cap above only bounds ROWS): 200 large
+/// screenshots would otherwise pin ~1 GB resident. Oldest UNPINNED entries are evicted
+/// first, same rule as the count cap. Var-backed so tests can shrink it.
+static HISTORY_BYTES_CAP_V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(512 * 1024 * 1024);
+
+fn history_bytes_cap() -> usize {
+    HISTORY_BYTES_CAP_V.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+fn set_history_bytes_cap(v: usize) {
+    HISTORY_BYTES_CAP_V.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+/// Max unacked outbound events kept for resend-on-reconnect (oldest dropped with a warn —
+/// the content always remains in local history; this bounds memory only).
+const OUTBOX_CAP: usize = 32;
+/// Max live events buffered while inside a sync barrier (I-08 race window).
+const BARRIER_BUFFER_CAP: usize = 64;
+/// No inbound frame for this long => the link is half-open (TCP gives no error in that
+/// state): reconnect. The relay pongs our 15s pings, so 40s of silence means the link is
+/// dead, not quiet — previously a half-open conn showed "online" while clips vanished.
+const LIVENESS_TIMEOUT_MS: u64 = 40_000;
+
+/// Pure liveness decision (separated for fault-injection tests): the link counts as
+/// half-open once no frame has arrived for longer than LIVENESS_TIMEOUT_MS. Guaranteed
+/// reachable in the session loop because every out_tx handoff is try_send, never a
+/// blocking .await on the bounded writer queue. MONOTONIC — immune to wall-clock jumps.
+fn liveness_expired(last_rx: std::time::Instant, now: std::time::Instant) -> bool {
+    now.checked_duration_since(last_rx)
+        .is_some_and(|d| d > Duration::from_millis(LIVENESS_TIMEOUT_MS))
+}
+
+/// The writer queue must drain SOMETHING within this window: a bounded queue that stays
+/// full this long is a dead link, not backpressure (a 50 MiB stash upload = ~200 chunks
+/// drains in seconds on any real link). Long enough to never false-fire on legit uploads.
+const WRITER_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The maximum pending stash_del tombstones. Deletes are user-driven, so 64 is generous;
+/// the tick drains them as soon as the relay is reachable.
+const MAX_PENDING_STASH_DEL: usize = 64;
+
+/// Register a stash_del tombstone and try an immediate send. The tombstone is the source
+/// of truth — it is ONLY retired by the relay's stash_removed echo, never by enqueue. On
+/// overflow the NEW delete is REFUSED entirely (no tombstone, no frame): the caller must
+/// keep the item locally (the relay still holds it and the user can retry) rather than
+/// silently hiding it. Returns the writer outcome so the caller honors the three-state
+/// contract (Full → stall check, Closed → reconnect).
+fn enqueue_stash_del(
+    st: &mut State,
+    tx: &tokio::sync::mpsc::Sender<Message>,
+    id: String,
+) -> WriterSend {
+    if st.pending_stash_del.len() >= MAX_PENDING_STASH_DEL {
+        warn!("pending stash_del queue full ({MAX_PENDING_STASH_DEL}): delete of {id} refused — re-delete after the relay catches up");
+        return WriterSend::Refused;
+    }
+    st.pending_stash_del.push_back((id.clone(), 0));
+    match serde_json::to_string(&ClientMsg::StashDel { id }) {
+        Ok(f) => writer_try_send(tx, Message::Text(f), &mut st.writer_stalled_since),
+        Err(_) => WriterSend::Ok, // serialization of a plain id cannot fail; nothing to send
+    }
+}
+
+/// A pending stash_del tombstone is retired by the relay's stash_removed ECHO (the only
+/// delivery confirmation); after this many resend attempts we stop retrying (the delete
+/// may resurrect once on the next replay — logged, user can re-delete).
+const MAX_DEL_ATTEMPTS: u8 = 10;
+
+/// Pure writer-stall decision (fault-injection testable): Full-queue since `since` for
+/// longer than WRITER_STALL_TIMEOUT means the link is dead (reconnect), not merely busy.
+fn writer_stall_expired(since: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    since.is_some_and(|s| now.checked_duration_since(s).is_some_and(|d| d > WRITER_STALL_TIMEOUT))
+}
+
+/// Outcome of one try_send to the writer — every handoff in the session loop must handle
+/// all three uniformly (Full = maybe-backpressure, Closed = dead link NOW). Refused is the
+/// overflow path of enqueue_stash_del: the delete was NOT accepted at all (no tombstone,
+/// no frame), so the caller must keep the item locally instead of hiding it.
+enum WriterSend {
+    Ok,
+    Full,
+    Closed,
+    Refused,
+}
+
+/// One uniform try_send + writer-health update: success CLEARS any stall mark (the writer
+/// is provably making progress); Full starts/keeps the stall mark (the stall timeout
+/// decides); Closed is for the caller to break the session immediately.
+fn writer_try_send(
+    tx: &tokio::sync::mpsc::Sender<Message>,
+    frame: Message,
+    stalled_since: &mut Option<std::time::Instant>,
+) -> WriterSend {
+    match tx.try_send(frame) {
+        Ok(()) => {
+            *stalled_since = None;
+            WriterSend::Ok
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            if stalled_since.is_none() {
+                *stalled_since = Some(std::time::Instant::now());
+            }
+            WriterSend::Full
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => WriterSend::Closed,
+    }
+}
 
 /// One item shown in the UI history panel.
 #[derive(Clone)]
@@ -45,9 +156,24 @@ pub struct HistoryItem {
     pub pinned: bool,
     /// RTF representation for text clips (preserves formatting), if any.
     pub rtf: Option<String>,
+    /// Canonical content fingerprint (pixel-level for images, canonical-text hash for
+    /// text), captured at ingest where it's already computed for the loop guard. Serves
+    /// as: dedup key (no full-byte memcmp), UI thumbnail cache key (ts_ms is only
+    /// millisecond-resolution and collides across devices), and future identity.
+    /// None for items loaded from pre-fp history.json files.
+    pub fp: Option<String>,
 }
 
 pub type History = Arc<Mutex<Vec<HistoryItem>>>;
+
+/// THE single identity resolver for a history item's UI key: content fingerprint first
+/// (the modern identity, unique across devices), with a ts_ms-string fallback for pre-fp
+/// legacy rows. Every lookup (find / copy / pin / full-image) MUST go through this —
+/// ts_ms alone is millisecond-resolution and collides across devices, and having two
+/// inline implementations of this rule is how wrong-item copies/pins happen.
+pub fn clip_key_matches(h: &HistoryItem, key: &str) -> bool {
+    h.fp.as_deref() == Some(key) || h.ts_ms.to_string() == key
+}
 
 /// Upload state of a stash item, surfaced to the UI. A stash send is async +
 /// bandwidth-bound; without this the user can't tell whether the upload worked.
@@ -211,11 +337,19 @@ fn push_history(hist: &Option<History>, mut item: HistoryItem, cap: usize, autoc
             // move-to-top dedup: drop any existing entry with identical content, then
             // append the fresh one. Re-copying the same text/image moves it to the top
             // instead of duplicating (Maccy/Paste behaviour). Carry a pin across the
-            // dedup so re-copying a pinned clip stays pinned.
+            // dedup so re-copying a pinned clip stays pinned. Compare by CONTENT
+            // FINGERPRINT when both sides have one (O(1) per row — the old full-byte
+            // memcmp scanned hundreds of MB across a history of images); byte-compare
+            // only for pre-fp legacy rows.
             let same = |e: &HistoryItem| {
-                let same_text = matches!((&e.text, &item.text), (Some(a), Some(b)) if a == b);
-                let same_image = matches!((&e.image, &item.image), (Some(a), Some(b)) if a == b);
-                same_text || same_image
+                match (&e.fp, &item.fp) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => {
+                        let same_text = matches!((&e.text, &item.text), (Some(a), Some(b)) if a == b);
+                        let same_image = matches!((&e.image, &item.image), (Some(a), Some(b)) if a == b);
+                        same_text || same_image
+                    }
+                }
             };
             if v.iter().any(|e| same(e) && e.pinned) {
                 item.pinned = true;
@@ -231,6 +365,20 @@ fn push_history(hist: &Option<History>, mut item: HistoryItem, cap: usize, autoc
             // enforce the retention cap by dropping only the OLDEST UNPINNED entries.
             let cap = cap.max(1);
             while v.len() > cap {
+                match v.iter().position(|e| !e.pinned) {
+                    Some(i) => {
+                        v.remove(i);
+                    }
+                    None => break, // everything is pinned; keep them all
+                }
+            }
+            // Byte budget (count cap above bounds rows only): same oldest-unpinned-first rule.
+            let size_of = |e: &HistoryItem| {
+                e.text.as_ref().map(|t| t.len()).unwrap_or(0)
+                    + e.image.as_ref().map(|i| i.len()).unwrap_or(0)
+                    + e.rtf.as_ref().map(|r| r.len()).unwrap_or(0)
+            };
+            while v.iter().map(size_of).sum::<usize>() > history_bytes_cap() {
                 match v.iter().position(|e| !e.pinned) {
                     Some(i) => {
                         v.remove(i);
@@ -271,6 +419,8 @@ struct PersistedItem {
     pinned: bool,
     #[serde(default)]
     rtf: Option<String>,
+    #[serde(default)]
+    fp: Option<String>,
 }
 
 /// Load clipboard history from disk (empty Vec on any error — best-effort).
@@ -293,6 +443,7 @@ pub fn load_history(path: &std::path::Path) -> Vec<HistoryItem> {
             image: p.image_b64.and_then(|b| STANDARD.decode(b).ok()),
             pinned: p.pinned,
             rtf: p.rtf,
+            fp: p.fp, // None for pre-fp history files (dedup/cache keys fall back to bytes/ts_ms)
         })
         .collect()
 }
@@ -309,6 +460,7 @@ pub fn save_history(path: &std::path::Path, items: &[HistoryItem]) {
             image_b64: h.image.as_ref().map(|b| STANDARD.encode(b)),
             pinned: h.pinned,
             rtf: h.rtf.clone(),
+            fp: h.fp.clone(),
         })
         .collect();
     if let Ok(json) = serde_json::to_vec(&persisted) {
@@ -323,6 +475,172 @@ pub fn history_sig(items: &[HistoryItem]) -> (usize, u64, usize) {
     (items.len(), last, pinned)
 }
 
+// ---------- durable anti-replay watermark (fable A2) ----------
+
+/// Persisted watermark state: per-origin max APPLIED order_key, the cross-origin LWW
+/// high-water, and the HLC wall ceiling. Written atomically (0600) by the engine. Bound
+/// to the security domain (account + epoch + group-key fingerprint): a re-pair replaces
+/// account/group_key, and the old domain's high-water must not judge the new domain's
+/// first events (two groups can legitimately share account="me" + epoch=1 with different
+/// group_keys — the fingerprint is what tells them apart).
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct WatermarkFile {
+    /// Security domain binding (see load_watermark): mismatched file = different domain,
+    /// start fresh (its events would fail AEAD under the new key anyway).
+    #[serde(default)]
+    account: String,
+    #[serde(default)]
+    epoch: u32,
+    /// blake3(group_key)[..16] hex — irreversible, stable per group.
+    #[serde(default)]
+    gk_fp: String,
+    /// origin_hex -> (wall_ms, logical) = the newest event APPLIED from that origin.
+    #[serde(default)]
+    wm: std::collections::HashMap<String, (u64, u32)>,
+    /// cross-origin LWW high-water: ((wall, logical), origin_hex).
+    #[serde(default)]
+    last_applied: Option<((u64, u32), String)>,
+    /// HLC wall ceiling at save time (ordering stability across restarts; clamped on load).
+    #[serde(default)]
+    hlc_wall: u64,
+}
+
+/// Irreversible group-key fingerprint for the watermark's domain binding (hex of the first
+/// 16 bytes of blake3(group_key)).
+fn gk_fingerprint(gk: &[u8; 32]) -> String {
+    to_hex(&blake3::hash(gk).as_bytes()[..16])
+}
+
+/// How far ahead of the local clock a persisted HLC wall may be before it's treated as
+/// poison and clamped on load (a fast-clock peer's ceiling must not become permanent).
+const HLC_MAX_SKEW_MS: u64 = 10 * 60 * 1000;
+
+fn save_watermark(path: &std::path::Path, st: &State, cfg: &EngineConfig) -> bool {
+    let f = WatermarkFile {
+        account: cfg.account.clone(),
+        epoch: cfg.epoch,
+        gk_fp: gk_fingerprint(&cfg.group_key),
+        wm: st.hlc_watermark.iter().map(|(k, v)| (to_hex(k), *v)).collect(),
+        last_applied: st.last_applied.map(|(ok, o)| (ok, to_hex(&o))),
+        hlc_wall: st.hlc.max_known_wall_ms,
+    };
+    match serde_json::to_vec(&f) {
+        Ok(json) => match crate::config::write_secure(path, &json) {
+            Ok(()) => true,
+            Err(e) => {
+                // A checkpoint is confirmed ONLY by a successful write: keep the dirty flag
+                // so the next tick retries instead of losing the anti-replay state silently.
+                warn!("watermark save failed (will retry): {e}");
+                false
+            }
+        },
+        Err(e) => {
+            warn!("watermark serialize failed: {e}");
+            false
+        }
+    }
+}
+
+/// Load the durable watermark. Returns (wm, last_applied, hlc_wall, clamped_anything).
+/// Fail-CLOSED by design: only a missing file means "first run". An unreadable or corrupt
+/// checkpoint is a security-relevant error — the file is quarantined aside and the error
+/// aborts engine startup (no sync is better than silently re-opening the A2 replay hole).
+/// A file from a DIFFERENT security domain (re-pair changed account/epoch) is a clean
+/// slate, not an error (its events would fail AEAD under the new key anyway).
+fn load_watermark(
+    path: &std::path::Path,
+    cfg: &EngineConfig,
+) -> Result<(HashMap<[u8; 16], (u64, u32)>, Option<((u64, u32), [u8; 16])>, u64, bool), String> {
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((HashMap::new(), None, 0, false)); // first run: no checkpoint exists yet
+        }
+        Err(e) => {
+            let quarantined = quarantine(path);
+            return Err(format!("watermark 文件不可读（{e}）{quarantined}。已中止同步以关闭重放漏洞，请检查文件后重启应用"));
+        }
+    };
+    let f: WatermarkFile = match serde_json::from_slice(&data) {
+        Ok(f) => f,
+        Err(e) => {
+            let quarantined = quarantine(path);
+            return Err(format!("watermark 文件损坏（{e}）{quarantined}。已中止同步以关闭重放漏洞，可将该文件删除后重启应用"));
+        }
+    };
+    // Shape validation BEFORE anything trusts the content: every checkpoint we ever wrote
+    // carries a non-empty account and gk fingerprint, and every origin is a 16-byte hex.
+    // An empty/missing field or a malformed origin means the file is NOT one of ours (or
+    // was tampered/truncated) — fail closed, never a silent fresh start.
+    let corrupt = |why: &str| {
+        let quarantined = quarantine(path);
+        Err(format!("watermark 文件内容非法（{why}）{quarantined}。已中止同步以关闭重放漏洞，可将该文件删除后重启应用"))
+    };
+    if f.account.is_empty() {
+        return corrupt("缺少 account 字段");
+    }
+    if f.epoch == 0 {
+        return corrupt("缺少 epoch 字段"); // epoch >= 1 in every checkpoint we write
+    }
+    if f.gk_fp.is_empty() {
+        return corrupt("缺少 group-key 指纹字段");
+    }
+    if f.wm.keys().any(|k| from_hex16(k).is_err()) {
+        return corrupt("存在非法 origin hex");
+    }
+    if let Some((_, o)) = &f.last_applied {
+        if from_hex16(o).is_err() {
+            return corrupt("last_applied 的 origin 非法");
+        }
+    }
+    if f.account != cfg.account || f.epoch != cfg.epoch || f.gk_fp != gk_fingerprint(&cfg.group_key) {
+        // Different security domain (re-paired): clean slate — not an error, and the next
+        // save overwrites the stale file with the new domain's watermarks.
+        return Ok((HashMap::new(), None, 0, false));
+    }
+    // Clamp every persisted wall to now+SKEW: a fast-clock peer's future timestamps are
+    // poison by definition and must not survive a restart — for the ceiling AND for the
+    // per-origin watermarks / LWW high-water used in the actual loser comparisons.
+    let clamp_to = now_ms() + HLC_MAX_SKEW_MS;
+    let mut clamped = false;
+    let mut clamp_wall = |wall: u64| {
+        if wall > clamp_to {
+            clamped = true;
+            clamp_to
+        } else {
+            wall
+        }
+    };
+    let wm = f
+        .wm
+        .iter()
+        .filter_map(|(k, v)| from_hex16(k).ok().map(|b| (b, (clamp_wall(v.0), v.1))))
+        .collect();
+    let la = f
+        .last_applied
+        .and_then(|(ok, o)| from_hex16(&o).ok().map(|b| ((clamp_wall(ok.0), ok.1), b)));
+    let wall = clamp_wall(f.hlc_wall);
+    // `clamped` => the on-disk values were corrected — the caller starts DIRTY so the
+    // corrected state is written back (otherwise the poisoned values keep re-clamping to
+    // a new now+SKEW on every restart, sliding forward forever).
+    Ok((wm, la, wall, clamped))
+}
+
+/// Move a corrupt/unreadable checkpoint aside (best effort) so the user's recovery path
+/// doesn't involve hunting it down; the suffix tells them what happened. Keeps the full
+/// filename visible: watermark.json.corrupt-<ms>, NOT watermark.corrupt-<ms>.
+fn quarantine(path: &std::path::Path) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "watermark.json".into());
+    let aside = path.with_file_name(format!("{name}.corrupt-{}", now_ms()));
+    match std::fs::rename(path, &aside) {
+        Ok(()) => format!("（已隔离到 {}）", aside.display()),
+        Err(_) => String::new(),
+    }
+}
+
 pub struct EngineConfig {
     pub account: String,
     pub device_label: String,
@@ -330,6 +648,13 @@ pub struct EngineConfig {
     pub token: String,
     pub group_key: [u8; 32],
     pub epoch: u32,
+    /// Stable random device identity (16 bytes, persisted in config.device_uuid).
+    /// Replaces the old blake3(label) derivation: two same-hostname devices no longer
+    /// collide into ignoring each other, and a rename doesn't create a new identity.
+    pub device_uuid: [u8; 16],
+    /// Durable anti-replay watermark file (fable A2): per-origin applied-order_key high
+    /// water + LWW high-water + HLC ceiling. Next to config.json, written atomically (0600).
+    pub watermark_path: std::path::PathBuf,
 }
 
 struct State {
@@ -370,6 +695,49 @@ struct State {
     current_content_fp: Option<(String, u64)>,
     /// Inbound chunked-stash reassembly buffers, keyed by stash id.
     incoming_chunks: HashMap<String, ChunkAccum>,
+    /// Durable per-origin high-water of APPLIED events (fable A2 anti-replay): an event at
+    /// or below this mark is history-only FOREVER — including after a restart, when the
+    /// in-memory seen_set/last_applied are gone and a malicious relay could otherwise
+    /// replay an old clip (last week's password) into the LIVE clipboard.
+    hlc_watermark: HashMap<[u8; 16], (u64, u32)>,
+    /// Set when the watermark advanced; the poll loop persists it (~4s cadence + session end).
+    wm_dirty: bool,
+    wm_ticks: u8,
+    /// Outbound clip events not yet confirmed by the relay's Ack (bounded FIFO). Relay
+    /// delivery is confirmed ONLY by Ack — so an event whose frame was lost between enqueue
+    /// and the relay store (dead writer / dropped socket mid-send) is resent until Aced.
+    /// `sent` marks "handed to the writer in THIS session" so the periodic resend tick only
+    /// retries frames that never made it out — no duplicate traffic from healthy sessions.
+    outbox: VecDeque<(String, String, bool)>, // (event_id, wire frame, sent_this_session)
+    /// stash_del frames that haven't been CONFIRMED by the relay's stash_removed echo
+    /// (bounded tombstones with attempt counters). Enqueueing is NOT confirmation — the
+    /// socket can die between queue and write — so retirement happens on the echo; the
+    /// resend tick retries in between (give up after MAX_DEL_ATTEMPTS with a warn).
+    pending_stash_del: VecDeque<(String, u8)>,
+    /// First moment the bounded writer queue was seen FULL without draining. A Full queue
+    /// can be LEGIT backpressure (a 50 MiB stash upload is ~200 chunks) — it only counts as
+    /// a dead link after WRITER_STALL_TIMEOUT of continuous stall.
+    writer_stalled_since: Option<std::time::Instant>,
+    /// base_cursor from the current sync barrier's SyncBegin: events with cursor <= base are
+    /// the relay's SNAPSHOT replay (history-only, even at flush — see SyncComplete); only
+    /// cursor > base are genuinely LIVE racing events eligible for the clipboard at flush.
+    barrier_base_cursor: u64,
+    /// Any event REJECTED (auth failure) inside the current barrier. SyncComplete's base
+    /// cursor is relay-authoritative bookkeeping — but taking it after a rejection would
+    /// skip the redelivery of the frame we just failed to authenticate, so base is only
+    /// committed when the barrier was clean (I-03, uniform AEAD-then-commit rule).
+    barrier_had_rejections: bool,
+    /// Live events that arrived while inside a sync barrier (syncing=true), as (cursor,
+    /// event) pairs. A live event racing the barrier is NEWER than the snapshot — forcing
+    /// it history-only at arrival would keep it off the live clipboard forever, so it's
+    /// buffered and re-evaluated at SyncComplete (I-08). The cursor travels WITH the event
+    /// and is committed ONLY when that event authenticates at flush (I-03) — never at
+    /// receipt, or a corrupt frame inside the barrier would poison replay bookkeeping.
+    pending_barrier: Vec<(u64, ClipEvent)>,
+    /// Last time any frame arrived from the relay — the liveness watchdog input. MONOTONIC
+    /// (std::time::Instant): a wall-clock jump (NTP/manual set) must not be able to freeze
+    /// or fast-forward the half-open detection.
+    last_rx: std::time::Instant,
 }
 
 impl State {
@@ -424,6 +792,17 @@ impl State {
     }
 }
 
+/// I-12 startup gap helper: whatever the user ALREADY had on the clipboard before clipsync
+/// started is unsynced local content (protect it). A transient READ FAILURE means the
+/// clipboard state is UNKNOWN — and unknown must also mean protected: with read_ok=false
+/// we still consumed `last_change` at startup, so the poll gate would never re-snapshot,
+/// and a remote write's CAS would pass on the unchanged sequence and clobber whatever was
+/// there. (An EMPTY, readable clipboard needs no protection.)
+fn initial_unsynced(clip: &dyn Clipboard) -> bool {
+    let snap = clip.snapshot();
+    !snap.read_ok || snap.text.is_some() || snap.image.is_some()
+}
+
 pub async fn run(
     config: EngineConfig,
     clipboard: Arc<dyn Clipboard>,
@@ -433,18 +812,20 @@ pub async fn run(
     flags: Option<Flags>,
     devices: Option<Devices>,
 ) -> anyhow::Result<()> {
-    let device_id = {
-        let h = blake3::hash(config.device_label.as_bytes());
-        let mut d = [0u8; 16];
-        d.copy_from_slice(&h.as_bytes()[..16]);
-        d
-    };
+    // The device identity is the persisted random UUID (stable across renames; two
+    // same-hostname devices no longer collide into ignoring each other). The label stays
+    // what it always was: a display name for the roster.
+    let device_id = config.device_uuid;
+    // Durable anti-replay state: a restart must not make old relay-held events live again.
+    // Fail-CLOSED: a corrupt/unreadable checkpoint aborts startup (no sync > vulnerable sync).
+    let (wm_loaded, la_loaded, wall_loaded, wm_clamped) =
+        load_watermark(&config.watermark_path, &config).map_err(anyhow::Error::msg)?;
     let mut st = State {
         device_id,
         device_hex: to_hex(&device_id),
         keys: crypto::derive_subkeys(&config.group_key),
         epoch: config.epoch,
-        hlc: HlcState::new(now_ms()),
+        hlc: HlcState::new(wall_loaded),
         // Seed seq from the wall clock instead of 0. event_id = HMAC(epoch, origin, seq),
         // and peers de-dup on event_id — so if seq reset to 0 every launch, the first clips
         // after a restart/update would reuse event_ids the peers already saw and get silently
@@ -455,17 +836,35 @@ pub async fn run(
         recent_writes: VecDeque::new(),
         seen: VecDeque::new(),
         seen_set: HashSet::new(),
-        last_applied: None,
+        last_applied: la_loaded,
         last_cursor: 0,
         last_change: clipboard.change_count(),
+        // I-12 startup gap: whatever the user ALREADY had on the clipboard before clipsync
+        // started is unsynced local content — and an UNREADABLE clipboard is unknown state,
+        // which must also mean protected (we consumed last_change already, so a remote
+        // write's CAS would otherwise pass on the unchanged sequence and clobber it).
+        clipboard_local_unsynced: initial_unsynced(clipboard.as_ref()),
         last_local_copy_at: 0,
         syncing: false,
-        clipboard_local_unsynced: false,
         current_content_fp: None,
         incoming_chunks: HashMap::new(),
+        hlc_watermark: wm_loaded,
+        // clamped-on-load = the on-disk values were corrected: start DIRTY so the
+        // corrected checkpoint is written back (the poisoned values must not slide
+        // forward by re-clamping to a new now+SKEW on every restart).
+        wm_dirty: wm_clamped,
+        wm_ticks: 0,
+        outbox: VecDeque::new(),
+        pending_stash_del: VecDeque::new(),
+        writer_stalled_since: None,
+        barrier_base_cursor: 0,
+        barrier_had_rejections: false,
+        pending_barrier: Vec::new(),
+        last_rx: std::time::Instant::now(),
     };
 
     let mut cmd_rx = cmd_rx;
+    let wm_path = config.watermark_path.clone();
     // Outer reconnect loop. A clipboard daemon MUST survive transient WS drops
     // (Clash TUN flaps, relay restarts, laptop sleep/wake, Wi-Fi blips). Before,
     // `run()` connected once and returned on the first disconnect — the engine
@@ -498,6 +897,10 @@ pub async fn run(
             token: config.token.clone(),
             epoch: st.epoch,
             last_cursor: st.last_cursor,
+            // The legacy blake3(label) identity from before device_uuid existed: the relay
+            // accepts it as an equivalent owner, so items uploaded pre-upgrade stay
+            // deletable after the switch to the random UUID.
+            prev_ids: vec![device_id_hex(&config.device_label)],
         };
         if let Err(e) = write.send(Message::Text(serde_json::to_string(&hello)?)).await {
             warn!("hello send failed: {e}; reconnecting");
@@ -510,6 +913,7 @@ pub async fn run(
         info!(device = %config.device_label, "connected + hello sent");
         set_conn(&flags, 2);
         st.syncing = false; // clear any stuck catch-up flag from a session that dropped mid-barrier
+        st.pending_barrier.clear(); // barrier-racing events from the dead session get re-delivered
 
         // Dedicated writer task owns the SplitSink; clip/ping/stash enqueue frames on a
         // BOUNDED channel (never unbounded -> no OOM under a burst of large uploads). A
@@ -548,12 +952,26 @@ pub async fn run(
         let mut poll = tokio::time::interval(Duration::from_millis(250));
         let mut ping = tokio::time::interval(Duration::from_secs(15));
         let session_start = now_ms();
+        st.last_rx = std::time::Instant::now();
+        st.writer_stalled_since = None;
+        // Every unacked event becomes eligible for the resend tick (first tick fires
+        // immediately): retried until the relay's Ack retires it — never truncated by a
+        // full queue, never blocking the session.
+        for entry in st.outbox.iter_mut() {
+            entry.2 = false;
+        }
+        // Liveness watchdog: a half-open TCP (sleep/wake, TUN flap, NAT rebind) produces no
+        // error and no frames, which used to look exactly like "online" while clips vanished.
+        let mut watchdog = tokio::time::interval(Duration::from_secs(10));
+        // Outbox / stash-del retry cadence: backpressure only defers to the next tick.
+        let mut resend = tokio::time::interval(Duration::from_secs(5));
 
         // Inner session loop: breaks (does NOT return) when the link drops, so the
         // outer loop reconnects. Every send error also breaks to reconnect.
         loop {
             tokio::select! {
                 msg = read.next() => {
+                    st.last_rx = std::time::Instant::now(); // any inbound frame proves the link is alive
                     match msg {
                         Some(Ok(Message::Text(t))) => {
                             if let Err(e) = handle_server(&t, &mut st, clipboard.as_ref(), &history, &stash, &flags, &devices) {
@@ -567,14 +985,78 @@ pub async fn run(
                     }
                 }
                 _ = poll.tick() => {
+                    // Persist the anti-replay watermark (~4s cadence, only when advanced).
+                    st.wm_ticks = st.wm_ticks.wrapping_add(1);
+                    if st.wm_ticks >= 16 && st.wm_dirty {
+                        // The dirty flag clears ONLY on a confirmed write (failures retry).
+                        st.wm_dirty = !save_watermark(&wm_path, &st, &config);
+                        st.wm_ticks = 0;
+                    }
                     if let Some(frame) = poll_clipboard(&mut st, clipboard.as_ref(), &history, &flags) {
-                        if out_tx.send(Message::Text(frame)).await.is_err() { warn!("send failed (writer gone); reconnecting"); break; }
+                        // try_send, NEVER .await (watchdog starvation rule). A Full queue is
+                        // NOT automatically a dead link — a big stash upload is LEGIT
+                        // backpressure — so the frame stays unsent in the outbox for the
+                        // resend tick, and only a SUSTAINED stall breaks the session.
+                        match writer_try_send(&out_tx, Message::Text(frame), &mut st.writer_stalled_since) {
+                            WriterSend::Ok => { if let Some(last) = st.outbox.back_mut() { last.2 = true; } }
+                            WriterSend::Full => {
+                                if writer_stall_expired(st.writer_stalled_since, std::time::Instant::now()) { warn!("writer stalled for >{WRITER_STALL_TIMEOUT:?}; reconnecting"); break; }
+                            }
+                            WriterSend::Closed => { warn!("writer gone; reconnecting"); break; }
+                            WriterSend::Refused => {} // enqueue_stash_del-only outcome; writer_try_send never yields it
+                        }
                     }
                 }
                 _ = ping.tick() => {
                     let p = ClientMsg::Ping { t: now_ms() };
                     if let Ok(s) = serde_json::to_string(&p) {
-                        if out_tx.send(Message::Text(s)).await.is_err() { warn!("ping send failed (writer gone); reconnecting"); break; }
+                        match writer_try_send(&out_tx, Message::Text(s), &mut st.writer_stalled_since) {
+                            WriterSend::Ok => {}
+                            WriterSend::Full => {
+                                if writer_stall_expired(st.writer_stalled_since, std::time::Instant::now()) { warn!("writer stalled for >{WRITER_STALL_TIMEOUT:?}; reconnecting"); break; }
+                            }
+                            WriterSend::Closed => { warn!("writer gone; reconnecting"); break; }
+                            WriterSend::Refused => {} // enqueue_stash_del-only outcome; writer_try_send never yields it
+                        }
+                    }
+                }
+                _ = resend.tick() => {
+                    let mut dead = false;
+                    // Retry outbox frames not yet sent THIS session (backpressure merely
+                    // defers to the next tick; the relay's Ack retires entries concurrently).
+                    for entry in st.outbox.iter_mut() {
+                        if entry.2 { continue; }
+                        match writer_try_send(&out_tx, Message::Text(entry.1.clone()), &mut st.writer_stalled_since) {
+                            WriterSend::Ok => { entry.2 = true; }
+                            WriterSend::Full => break,
+                            WriterSend::Closed => { dead = true; break; }
+                            WriterSend::Refused => {} // enqueue_stash_del-only outcome
+                        }
+                    }
+                    // Retry stash deletions until the relay's stash_removed echo retires the
+                    // tombstone (bounded attempts; enqueue alone is NOT confirmation).
+                    while !dead {
+                        let Some((id, attempts)) = st.pending_stash_del.front_mut() else { break };
+                        if *attempts >= MAX_DEL_ATTEMPTS {
+                            warn!("stash del for {id} gave up after {MAX_DEL_ATTEMPTS} attempts (may resurrect once)");
+                            st.pending_stash_del.pop_front();
+                            continue;
+                        }
+                        let Ok(f) = serde_json::to_string(&ClientMsg::StashDel { id: id.clone() }) else { break };
+                        match writer_try_send(&out_tx, Message::Text(f), &mut st.writer_stalled_since) {
+                            WriterSend::Ok => { *attempts += 1; }
+                            WriterSend::Full => break,
+                            WriterSend::Closed => { dead = true; }
+                            WriterSend::Refused => {} // enqueue_stash_del-only outcome
+                        }
+                        break; // one tombstone per tick — fairness + no spin
+                    }
+                    if dead { warn!("writer gone; reconnecting"); break; }
+                }
+                _ = watchdog.tick() => {
+                    if liveness_expired(st.last_rx, std::time::Instant::now()) {
+                        warn!("no inbound frame for >{LIVENESS_TIMEOUT_MS}ms — half-open link, reconnecting");
+                        break;
                     }
                 }
                 cmd = async { match cmd_rx.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
@@ -622,9 +1104,19 @@ pub async fn run(
                             }
                         }
                         Some(EngineCmd::DelStash { id }) => {
-                            remove_stash(&stash, &id);
-                            if let Ok(f) = serde_json::to_string(&ClientMsg::StashDel { id }) {
-                                if out_tx.send(Message::Text(f)).await.is_err() { warn!("stash del send failed (writer gone); reconnecting"); break; }
+                            match enqueue_stash_del(&mut st, &out_tx, id.clone()) {
+                                WriterSend::Refused => {
+                                    // Backlog full: KEEP the item locally (the relay still
+                                    // holds it; the user can re-delete once the backlog
+                                    // drains). Never silently hide what the relay still has.
+                                    warn!("stash del {id} refused (backlog full); item kept locally");
+                                }
+                                WriterSend::Ok => { remove_stash(&stash, &id); }
+                                WriterSend::Full => {
+                                    remove_stash(&stash, &id);
+                                    if writer_stall_expired(st.writer_stalled_since, std::time::Instant::now()) { warn!("writer stalled for >{WRITER_STALL_TIMEOUT:?}; reconnecting"); break; }
+                                }
+                                WriterSend::Closed => { remove_stash(&stash, &id); warn!("writer gone; reconnecting"); break; }
                             }
                         }
                         None => { cmd_rx = None; } // channel closed; stop polling it
@@ -636,6 +1128,12 @@ pub async fn run(
         // dropping out_tx ends its recv loop, abort covers a send stuck on a dead socket.
         drop(out_tx);
         writer.abort();
+        // Flush the anti-replay watermark before the link churns — a crash between the 4s
+        // cadence and the next session is exactly the replay window we're closing. The
+        // dirty flag clears ONLY on a confirmed write.
+        if st.wm_dirty {
+            st.wm_dirty = !save_watermark(&wm_path, &st, &config);
+        }
 
         // link dropped — show devices offline, back off, then reconnect. Reset the
         // backoff only if the session was healthy (>5s), so a connection that dies
@@ -707,8 +1205,24 @@ fn make_event(st: &mut State, bundle: &Bundle) -> Option<String> {
         ct: STANDARD.encode(ct),
     };
     st.last_applied = Some((hlc.order_key(), st.device_id));
+    // A LOCAL winner also advances the cross-origin high-water: it must reach disk before
+    // the memory state is lost, or a restarted device would let a relay replay the event
+    // that LOST to this one straight back onto the live clipboard (the A2 hole codex
+    // proved: make_event used to leave wm_dirty unset, so nothing was ever saved).
+    st.wm_dirty = true;
     st.mark_seen(eid);
-    serde_json::to_string(&ClientMsg::Event { event: ev }).ok()
+    let event_id_hex = ev.event_id.clone();
+    let frame = serde_json::to_string(&ClientMsg::Event { event: ev }).ok()?;
+    // Track the frame until the relay ACKs it (I-02): the local state above already reflects
+    // the clip as APPLIED for LWW purposes — the outbox is purely a relay-delivery
+    // confirmation journal, resent on the next session if no Ack arrives.
+    if st.outbox.len() >= OUTBOX_CAP {
+        if let Some((dropped, _, _)) = st.outbox.pop_front() {
+            warn!(event_id = %dropped, "outbox full: dropping oldest unacked event (content kept in history)");
+        }
+    }
+    st.outbox.push_back((event_id_hex, frame.clone(), false));
+    Some(frame)
 }
 
 fn poll_clipboard(
@@ -741,6 +1255,10 @@ fn poll_clipboard(
     }
     st.last_change = snap.change_count;
     if flag(flags, |f| f.paused.load(Ordering::Relaxed), false) {
+        // Content copied WHILE paused must also be protected after unpause (I-12b): mark
+        // it unsynced-local so the next remote event goes history-only instead of
+        // clobbering what the user copied during the pause.
+        st.clipboard_local_unsynced = true;
         return None; // sync paused
     }
     // Any user clipboard change is provisionally "unsynced local content" that remote clips
@@ -767,8 +1285,8 @@ fn poll_clipboard(
         let h = image_fp(&png).unwrap_or_else(|| bundle_hash_bytes(&png));
         (
             Bundle::image_png(&png, now_ms()),
-            h,
-            HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: None, image: Some(png), pinned: false, rtf: None },
+            h.clone(),
+            HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: None, image: Some(png), pinned: false, rtf: None, fp: Some(h) },
         )
     } else if let Some(text) = snap.text {
         let lf = match canonicalize_text(&text) {
@@ -788,7 +1306,7 @@ fn poll_clipboard(
                 bundle.formats.insert("text/rtf".to_string(), r.clone());
             }
         }
-        let item = HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: Some(lf.clone()), image: None, pinned: false, rtf: snap.rtf };
+        let item = HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: Some(lf.clone()), image: None, pinned: false, rtf: snap.rtf.filter(|r| r.len() <= MAX_RTF_BYTES), fp: Some(h.clone()) };
         (bundle, h, item)
     } else {
         // A clipboard change whose sequence we saw but that yielded no syncable Bundle: image
@@ -834,17 +1352,76 @@ fn handle_server(
                 }
             }
         }
-        ServerMsg::SyncBegin { .. } => st.syncing = true,
+        ServerMsg::SyncBegin { base_cursor } => {
+            st.syncing = true;
+            st.barrier_base_cursor = base_cursor; // snapshot vs live-racing boundary (I-08)
+            st.barrier_had_rejections = false;
+        }
         ServerMsg::SyncComplete { cursor } => {
             st.syncing = false;
-            st.last_cursor = st.last_cursor.max(cursor);
+            // Flush only the genuinely-LIVE events that raced the barrier (cursor > base):
+            // newer than the snapshot, they are re-evaluated now (live-clipboard eligible).
+            // Snapshot events (cursor <= base) already applied history-only at receipt — they
+            // must NEVER be flushed to the live clipboard (that WAS the clipboard-hijack bug).
+            let pending = std::mem::take(&mut st.pending_barrier);
+            for (c, ev) in pending {
+                match apply_event(st, clip, history, flags, ev) {
+                    Ok(ApplyOutcome::Authenticated) => st.last_cursor = st.last_cursor.max(c),
+                    Ok(ApplyOutcome::Skipped) => {} // paused/self/dup: no cursor commit
+                    Err(e) => {
+                        st.barrier_had_rejections = true;
+                        warn!("barrier-flush apply_event failed (cursor not advanced): {e}");
+                    }
+                }
+            }
+            // The barrier's base cursor is relay-authoritative — but committing it after a
+            // rejection would skip the redelivery of the frame we FAILED to authenticate.
+            // Uniform AEAD-then-commit: base is taken only for a clean barrier.
+            if !st.barrier_had_rejections {
+                st.last_cursor = st.last_cursor.max(cursor);
+            }
         }
-        ServerMsg::Ack { cursor, .. } => st.last_cursor = st.last_cursor.max(cursor),
+        ServerMsg::Ack { event_id, cursor } => {
+            st.last_cursor = st.last_cursor.max(cursor);
+            // Relay confirmed delivery: retire the event from the resend journal (I-02).
+            if let Some(pos) = st.outbox.iter().position(|(id, _, _)| *id == event_id) {
+                st.outbox.remove(pos);
+            }
+        }
         ServerMsg::Pong { .. } => {}
         ServerMsg::Error { message } => warn!("relay error: {message}"),
         ServerMsg::Event { cursor, event } => {
-            st.last_cursor = st.last_cursor.max(cursor);
-            apply_event(st, clip, history, flags, event)?;
+            if st.syncing {
+                if cursor <= st.barrier_base_cursor {
+                    // SNAPSHOT replay inside the barrier: apply NOW with syncing semantics
+                    // (history-only — never the live clipboard, not even at flush).
+                    match apply_event(st, clip, history, flags, event) {
+                        Ok(ApplyOutcome::Authenticated) => st.last_cursor = st.last_cursor.max(cursor),
+                        Ok(ApplyOutcome::Skipped) => {}
+                        Err(e) => {
+                            st.barrier_had_rejections = true;
+                            warn!("snapshot apply_event failed (cursor not advanced): {e}");
+                        }
+                    }
+                    return Ok(());
+                }
+                // Genuinely LIVE event racing the barrier (cursor > base): buffer for the
+                // SyncComplete flush — newer than the snapshot, must not be forced
+                // history-only forever (I-08). Cursor NOT committed at receipt (I-03).
+                if st.pending_barrier.len() >= BARRIER_BUFFER_CAP {
+                    st.pending_barrier.remove(0);
+                    warn!("barrier buffer full: dropping oldest racing event");
+                }
+                st.pending_barrier.push((cursor, event));
+                return Ok(());
+            }
+            // Advance the cursor ONLY for an event that AEAD-authenticates (I-03): skipped
+            // (paused/self/dup) and corrupt frames must not move replay bookkeeping.
+            match apply_event(st, clip, history, flags, event) {
+                Ok(ApplyOutcome::Authenticated) => st.last_cursor = st.last_cursor.max(cursor),
+                Ok(ApplyOutcome::Skipped) => {}
+                Err(e) => warn!("apply_event rejected event (cursor not advanced): {e}"),
+            }
         }
         ServerMsg::StashItem { item } => {
             if let Some(entry) = decrypt_stash(st, &item) {
@@ -861,6 +1438,9 @@ fn handle_server(
         ServerMsg::StashRemoved { id } => {
             remove_stash(stash, &id);
             st.incoming_chunks.remove(&id); // drop any partial reassembly for a deleted item
+            // The relay's broadcast echoes back to the DELETER too — that is the delivery
+            // confirmation for our own pending deletion (retire the retry tombstone).
+            st.pending_stash_del.retain(|(d, _)| d != &id);
         }
         ServerMsg::StashChunk { item } => accept_chunk_json(st, stash, &item),
         ServerMsg::StashAck { id } => set_stash_status(stash, &id, StashStatus::Synced),
@@ -1016,13 +1596,16 @@ fn safe_mime(m: &str) -> String {
 }
 
 /// Strip any path components from a remote-supplied file name (defends the
-/// download path from traversal / absolute-path escape).
+/// download path from traversal / absolute-path escape), then neutralize ':' —
+/// a Windows drive-relative name like `C:evil.exe` has no slash, so basename
+/// keeps it whole, but on Windows `Path::join` with a drive-prefixed (non-rooted)
+/// component REPLACES the base path (same hardening as save_to_downloads).
 fn safe_name(n: &str) -> String {
     let base = n.rsplit(['/', '\\']).next().unwrap_or("file").trim();
     if base.is_empty() || base == "." || base == ".." {
         "file".to_string()
     } else {
-        base.chars().take(180).collect()
+        base.replace(':', "_").chars().take(180).collect()
     }
 }
 
@@ -1042,6 +1625,11 @@ fn decrypt_stash(st: &State, env: &StashEnvelope) -> Option<StashEntry> {
     if bytes.len() > MAX_STASH_BYTES {
         return None; // oversized inbound stash — drop (DoS guard)
     }
+    // NOTE: env.ts is OUTSIDE the AEAD AAD — a relay could forge the displayed timestamp
+    // of a legacy whole-item envelope (fable A8). The v2 chunked path carries created_ms
+    // INSIDE the ciphertext and is unaffected; this legacy path is display-only metadata,
+    // so we accept the unverifiable ts rather than reject the item. The daemon no longer
+    // PRODUCES whole-item envelopes (v2 chunks only), so the surface is legacy-read-only.
     Some(StashEntry {
         id: env.id.clone(),
         name: safe_name(&plain.name),
@@ -1053,48 +1641,75 @@ fn decrypt_stash(st: &State, env: &StashEnvelope) -> Option<StashEntry> {
     })
 }
 
+/// Whether apply_event actually AEAD-authenticated the event. Cursor/dedup bookkeeping may
+/// advance ONLY on Authenticated — the early-skip paths (paused / self-origin / duplicate)
+/// return Ok WITHOUT decrypting, so a bare `Ok` is not proof of authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyOutcome {
+    /// AEAD-verified and consumed (applied to the live clipboard, or recorded history-only).
+    Authenticated,
+    /// Skipped BEFORE decryption (paused / self-origin / already-seen duplicate).
+    Skipped,
+}
+
 fn apply_event(
     st: &mut State,
     clip: &dyn Clipboard,
     history: &Option<History>,
     flags: &Option<Flags>,
     ev: ClipEvent,
-) -> Result<(), String> {
+) -> Result<ApplyOutcome, String> {
     if flag(flags, |f| f.paused.load(std::sync::atomic::Ordering::Relaxed), false) {
-        return Ok(()); // sync paused: don't apply remote clips
+        return Ok(ApplyOutcome::Skipped); // sync paused: don't apply remote clips
     }
     let origin = from_hex16(&ev.origin)?;
     if origin == st.device_id {
-        return Ok(());
+        return Ok(ApplyOutcome::Skipped);
     }
     if ev.epoch != st.epoch {
         return Err(format!("epoch mismatch {} != {}", ev.epoch, st.epoch));
     }
     let eid = from_hex16(&ev.event_id)?;
     if st.seen_set.contains(&eid) {
-        return Ok(());
+        return Ok(ApplyOutcome::Skipped);
     }
-    st.mark_seen(eid);
-
+    // Dedup state commits ONLY after the event authenticates (I-03): a corrupt/spoofed frame
+    // must not burn an event_id, or the legit original would be dropped as a duplicate.
     let nonce_v = STANDARD.decode(&ev.nonce).map_err(|e| e.to_string())?;
     let nonce: [u8; 24] = nonce_v.try_into().map_err(|_| "bad nonce len".to_string())?;
     let ct = STANDARD.decode(&ev.ct).map_err(|e| e.to_string())?;
     let aad = aad_bytes(ev.v, MSG_TYPE_CLIP, ev.epoch, &origin, ev.seq, &ev.hlc, &eid);
     let pt = crypto::decrypt(&st.keys.k_clip, &nonce, &aad, &ct)?;
     let bundle = Bundle::from_plaintext_bytes(&pt)?;
+    st.mark_seen(eid);
 
     let incoming = (ev.hlc.order_key(), origin);
+    // HLC skew hardening (fable B2): a far-future wall from a fast/malicious clock would
+    // drag every device's max_known_wall_ms forward (ordering degrades to logical-only).
+    // Clamp it OUT of both the merge and the LWW race: such an event is history-only and
+    // never raises our HLC ceiling. The content is real (AEAD passed), so it still lands
+    // in history — it just can't poison the clock.
+    let skewed = ev.hlc.wall_ms > now_ms().saturating_add(HLC_MAX_SKEW_MS);
+    if skewed {
+        warn!(from = %ev.origin, wall_ms = ev.hlc.wall_ms, "remote event's HLC wall is far in the future — history only, not merged");
+    }
+    // Durable anti-replay (fable A2): an event at/below the persisted per-origin watermark
+    // is history-only FOREVER — even with last_applied wiped by a restart, a relay replaying
+    // an old clip must never reach the live clipboard.
+    let wm_loser = skewed || st.hlc_watermark.get(&origin).is_some_and(|&wm| incoming.0 <= wm);
     // LWW loser = an event that is not newer than what we last applied (stale, or the
     // losing side of two near-simultaneous copies). It must NOT touch the live clipboard,
     // but it IS real content from another device — record it in history (forced history_only
     // below) instead of dropping it, so a near-tie doesn't make the loser's clip vanish
     // entirely on the receiver. It does not advance the HLC / last_applied (the winner stays).
-    let lww_loser = matches!(st.last_applied, Some(last) if incoming <= last);
+    let lww_loser = wm_loser || matches!(st.last_applied, Some(last) if incoming <= last);
     if lww_loser {
         debug!("LWW: loser -> history only (not applied to clipboard)");
     } else {
         st.hlc.merge(ev.hlc);
         st.last_applied = Some(incoming);
+        st.hlc_watermark.insert(origin, incoming.0);
+        st.wm_dirty = true;
     }
 
     // Canonical fingerprint of this remote content (pixel-level for images).
@@ -1120,7 +1735,7 @@ fn apply_event(
 
     if bundle.is_image() {
         if let Some(png) = bundle.image_png_bytes() {
-            push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: None, image: Some(png.clone()), pinned: false, rtf: None }, current_cap(flags), current_autoclean(flags));
+            push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: None, image: Some(png.clone()), pinned: false, rtf: None, fp: Some(fp.clone()) }, current_cap(flags), current_autoclean(flags));
             // respect the image-sync toggle on inbound too (was outbound-only): don't write
             // a remote image to the live clipboard when image sync is off.
             let img_off = !flag(flags, |f| f.image_sync.load(std::sync::atomic::Ordering::Relaxed), true);
@@ -1158,10 +1773,12 @@ fn apply_event(
         // oversized clip is a memory hazard. Outbound already canonicalizes; be symmetric.
         if text.contains('\u{0}') || text.len() > MAX_TEXT_BYTES {
             debug!(from = %ev.origin, "skip malformed/oversized inbound text");
-            return Ok(());
+            return Ok(ApplyOutcome::Authenticated); // authenticated, deliberately dropped
         }
-        let rtf = bundle.rtf();
-        push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: Some(text.to_string()), image: None, pinned: false, rtf: rtf.map(|s| s.to_string()) }, current_cap(flags), current_autoclean(flags));
+        // MAX_RTF_BYTES guards BOTH sinks: an oversized RTF is dropped before the OS
+        // clipboard AND before history (was filtered for history only — codex S12 r1).
+        let rtf = bundle.rtf().filter(|s| s.len() <= MAX_RTF_BYTES);
+        push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: Some(text.to_string()), image: None, pinned: false, rtf: rtf.map(|s| s.to_string()), fp: Some(fp.clone()) }, current_cap(flags), current_autoclean(flags));
         if history_only {
             debug!(from = %ev.origin, bytes = text.len(), "remote text -> history only (grace/sync-barrier)");
         } else {
@@ -1184,7 +1801,7 @@ fn apply_event(
             }
         }
     }
-    Ok(())
+    Ok(ApplyOutcome::Authenticated)
 }
 
 #[cfg(test)]
@@ -1311,6 +1928,16 @@ mod tests {
             clipboard_local_unsynced: false,
             current_content_fp: None,
             incoming_chunks: HashMap::new(),
+            hlc_watermark: HashMap::new(),
+            wm_dirty: false,
+            wm_ticks: 0,
+            outbox: VecDeque::new(),
+            pending_stash_del: VecDeque::new(),
+            writer_stalled_since: None,
+            barrier_base_cursor: 0,
+            barrier_had_rejections: false,
+            pending_barrier: Vec::new(),
+            last_rx: std::time::Instant::now(),
         }
     }
 
@@ -1543,4 +2170,737 @@ mod tests {
         clip.set_read_fail(false); // clipboard lock frees
         assert!(poll_clipboard(&mut st, &clip, &history, &None).is_some(), "once readable, the change is broadcast, not stalled");
     }
+
+    // ---- S3: sync commit protocol ----
+
+    // I-02: make_event journals the frame in the outbox until the relay's Ack retires it.
+    #[test]
+    fn outbox_journals_until_ack() {
+        let gk = [3u8; 32];
+        let mut st = test_state(gk, [1u8; 16]);
+        let ev = clip_event(&mut st, "hello");
+        assert_eq!(st.outbox.len(), 1, "an unacked event must sit in the outbox");
+        assert_eq!(st.outbox[0].0, ev.event_id);
+
+        // an unrelated Ack retires nothing
+        handle_server(r#"{"type":"ack","event_id":"nope","cursor":1}"#, &mut st, &crate::platform::mock::MockClipboard::new(), &None, &None, &None, &None).unwrap();
+        assert_eq!(st.outbox.len(), 1);
+        // the matching Ack retires the event
+        let ack = format!(r#"{{"type":"ack","event_id":"{}","cursor":2}}"#, ev.event_id);
+        handle_server(&ack, &mut st, &crate::platform::mock::MockClipboard::new(), &None, &None, &None, &None).unwrap();
+        assert!(st.outbox.is_empty(), "a matching Ack must retire the outbox entry");
+        assert_eq!(st.last_cursor, 2);
+    }
+
+    // I-02: the outbox is bounded — the oldest unacked event drops with the cap.
+    #[test]
+    fn outbox_cap_drops_oldest() {
+        let gk = [3u8; 32];
+        let mut st = test_state(gk, [1u8; 16]);
+        let first = clip_event(&mut st, "event-0");
+        for i in 1..(OUTBOX_CAP + 5) {
+            clip_event(&mut st, &format!("event-{i}"));
+        }
+        assert_eq!(st.outbox.len(), OUTBOX_CAP, "outbox must be bounded");
+        assert!(st.outbox.iter().all(|(id, _, _)| *id != first.event_id), "the oldest entry must be dropped first");
+    }
+
+    // I-03: a corrupt frame must NOT burn the event_id — the legit original still applies
+    // after it (dedup state commits only after authentication).
+    #[test]
+    fn corrupt_frame_does_not_poison_dedup() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [5u8; 32];
+        let mut sender = test_state(gk, [1u8; 16]);
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut recv = test_state(gk, [2u8; 16]);
+
+        let good = clip_event(&mut sender, "legit");
+        // same event_id, but garbage ciphertext -> decrypt must fail WITHOUT mark_seen
+        let mut bad = good.clone();
+        bad.ct = STANDARD.encode(b"garbage-ct");
+        assert!(apply_event(&mut recv, &clip, &history, &None, bad).is_err());
+        // now the authentic original arrives: it must still apply (not dropped as duplicate)
+        apply_event(&mut recv, &clip, &history, &None, good).unwrap();
+        assert_eq!(clip.current().as_deref(), Some("legit"), "the authentic event must apply after a poisoned twin");
+    }
+
+    // I-03 (handle_server level): a corrupt event must not advance last_cursor.
+    #[test]
+    fn corrupt_event_does_not_advance_cursor() {
+        let gk = [5u8; 32];
+        let mut sender = test_state(gk, [1u8; 16]);
+        let mut recv = test_state(gk, [2u8; 16]);
+        let clip = crate::platform::mock::MockClipboard::new();
+
+        let mut ev = clip_event(&mut sender, "x");
+        ev.ct = STANDARD.encode(b"bad");
+        let frame = format!(r#"{{"type":"event","cursor":41,"event":{}}}"#, serde_json::to_string(&ev).unwrap());
+        handle_server(&frame, &mut recv, &clip, &None, &None, &None, &None).unwrap();
+        assert_eq!(recv.last_cursor, 0, "a rejected event must not advance the cursor");
+
+        let good = clip_event(&mut sender, "y");
+        let frame = format!(r#"{{"type":"event","cursor":42,"event":{}}}"#, serde_json::to_string(&good).unwrap());
+        handle_server(&frame, &mut recv, &clip, &None, &None, &None, &None).unwrap();
+        assert_eq!(recv.last_cursor, 42, "an authentic event advances the cursor");
+    }
+
+    // I-08: a live event racing the sync barrier is buffered (not forced history-only) and
+    // applied at SyncComplete — it reaches the live clipboard.
+    #[test]
+    fn barrier_racing_event_applies_at_sync_complete() {
+        let gk = [8u8; 32];
+        let mut sender = test_state(gk, [1u8; 16]);
+        let clip = crate::platform::mock::MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut recv = test_state(gk, [2u8; 16]);
+
+        // barrier opens; a snapshot event and a racing live event arrive inside it
+        handle_server(r#"{"type":"sync_begin","base_cursor":10}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        let snapshot = clip_event(&mut sender, "snapshot clip");
+        let live = clip_event(&mut sender, "racing live clip");
+        let f1 = format!(r#"{{"type":"event","cursor":11,"event":{}}}"#, serde_json::to_string(&snapshot).unwrap());
+        let f2 = format!(r#"{{"type":"event","cursor":12,"event":{}}}"#, serde_json::to_string(&live).unwrap());
+        handle_server(&f1, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        handle_server(&f2, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        assert_eq!(clip.current(), None, "nothing may touch the clipboard inside the barrier");
+        assert_eq!(recv.pending_barrier.len(), 2, "both events are buffered for the flush");
+
+        handle_server(r#"{"type":"sync_complete","cursor":12}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        assert!(recv.pending_barrier.is_empty());
+        assert_eq!(clip.current().as_deref(), Some("racing live clip"), "the newest racing event wins the live clipboard after the flush");
+        assert!(history.as_ref().unwrap().lock().unwrap().len() >= 1);
+    }
+
+    // S6: a write_concealed_text (offline pair code, carries the group_key) must be SKIPPED
+    // entirely by the engine — no sync frame, no history entry — while still being protected
+    // from remote overwrites as unsynced local content (sticky flag).
+    #[test]
+    fn concealed_write_never_syncs() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [6u8; 32];
+        let mut st = test_state(gk, [1u8; 16]);
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+
+        clip.write_concealed_text("clipsync1:deadbeef-groupkey");
+        assert!(poll_clipboard(&mut st, &clip, &history, &None).is_none(), "a concealed write must never produce a sync frame");
+        assert!(history.as_ref().unwrap().lock().unwrap().is_empty(), "and must not enter history");
+        assert!(st.clipboard_local_unsynced, "the secret stays protected from remote overwrite (sticky flag)");
+        assert_eq!(st.last_change, clip.change_count(), "the change is consumed (no spin on the next tick)");
+    }
+
+    // I-03 inside the barrier: a corrupt racing event must neither apply NOR contribute its
+    // cursor — replay bookkeeping commits only after authentication, even mid-barrier.
+    #[test]
+    fn corrupt_event_in_barrier_does_not_advance_cursor() {
+        let gk = [8u8; 32];
+        let mut sender = test_state(gk, [1u8; 16]);
+        let clip = crate::platform::mock::MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut recv = test_state(gk, [2u8; 16]);
+
+        handle_server(r#"{"type":"sync_begin","base_cursor":40}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        let mut bad = clip_event(&mut sender, "poison");
+        bad.ct = STANDARD.encode(b"garbage");
+        let good = clip_event(&mut sender, "legit");
+        let f_bad = format!(r#"{{"type":"event","cursor":45,"event":{}}}"#, serde_json::to_string(&bad).unwrap());
+        let f_good = format!(r#"{{"type":"event","cursor":42,"event":{}}}"#, serde_json::to_string(&good).unwrap());
+        handle_server(&f_bad, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        handle_server(&f_good, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        assert_eq!(recv.last_cursor, 0, "receipt inside the barrier must not commit any cursor");
+
+        handle_server(r#"{"type":"sync_complete","cursor":40}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        assert_eq!(clip.current().as_deref(), Some("legit"), "the authentic racing event applies at flush");
+        assert_eq!(recv.last_cursor, 42, "cursor commits per authenticated event (42), not the corrupt 45, then base 40");
+    }
+
+    // Watchdog decisions are pure, monotonic, and reachable-by-construction: every
+    // session-loop handoff is try_send (a SUSTAINED writer stall breaks to reconnect, a
+    // brief burst of legit backpressure does not).
+    #[test]
+    fn liveness_and_stall_decisions() {        let t0 = std::time::Instant::now();
+        let t_fresh = t0 + Duration::from_millis(LIVENESS_TIMEOUT_MS);
+        let t_dead = t0 + Duration::from_millis(LIVENESS_TIMEOUT_MS + 1);
+        assert!(!liveness_expired(t0, t_fresh), "at the boundary the link is still alive");
+        assert!(liveness_expired(t0, t_dead), "past the timeout the link is half-open");
+        // a clock that "goes backwards" (checked_duration_since -> None) must never false-fire
+        assert!(!liveness_expired(t_dead, t0));
+
+        // writer stall: brief backpressure is fine, sustained stall is a dead link
+        assert!(!writer_stall_expired(None, t0));
+        assert!(!writer_stall_expired(Some(t0), t0 + WRITER_STALL_TIMEOUT));
+        assert!(writer_stall_expired(Some(t0), t0 + WRITER_STALL_TIMEOUT + Duration::from_millis(1)));
+    }
+
+    // Skipped (not authenticated) events must not move the cursor at the handle_server level:
+    // a frame from OURSELVES (echo) is Skipped before decryption, so it never advances
+    // replay bookkeeping — only genuinely-authenticated remote events do.
+    #[test]
+    fn skipped_event_does_not_advance_cursor() {
+        let gk = [5u8; 32];
+        let mut st = test_state(gk, [1u8; 16]);
+        let clip = crate::platform::mock::MockClipboard::new();
+        let ev = clip_event(&mut st, "own echo");
+        let frame = format!(r#"{{"type":"event","cursor":77,"event":{}}}"#, serde_json::to_string(&ev).unwrap());
+        handle_server(&frame, &mut st, &clip, &None, &None, &None, &None).unwrap();
+        assert_eq!(st.last_cursor, 0, "a self-origin echo (Skipped) must not advance the cursor");
+    }
+
+    // THE clipboard-hijack invariant at the handle_server level: a SNAPSHOT event
+    // (cursor <= base) inside the barrier goes to history only and STAYS there even after
+    // SyncComplete — while a genuinely-live racing event (cursor > base) reaches the
+    // clipboard at flush.
+    #[test]
+    fn snapshot_inside_barrier_never_touches_clipboard_even_after_flush() {
+        let gk = [8u8; 32];
+        let mut sender = test_state(gk, [1u8; 16]);
+        let clip = crate::platform::mock::MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut recv = test_state(gk, [2u8; 16]);
+
+        handle_server(r#"{"type":"sync_begin","base_cursor":10}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        let snapshot = clip_event(&mut sender, "old synced clip");
+        let racing = clip_event(&mut sender, "racing live clip");
+        // cursor 10 == base -> snapshot replay; cursor 11 > base -> live racing event
+        let f_snap = format!(r#"{{"type":"event","cursor":10,"event":{}}}"#, serde_json::to_string(&snapshot).unwrap());
+        let f_race = format!(r#"{{"type":"event","cursor":11,"event":{}}}"#, serde_json::to_string(&racing).unwrap());
+        handle_server(&f_snap, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        handle_server(&f_race, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        assert_eq!(clip.current(), None, "nothing may touch the clipboard inside the barrier");
+
+        handle_server(r#"{"type":"sync_complete","cursor":11}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        assert_eq!(clip.current().as_deref(), Some("racing live clip"), "only the LIVE racing event may reach the clipboard at flush");
+        let h = history.as_ref().unwrap().lock().unwrap().clone();
+        assert!(h.iter().any(|i| i.text.as_deref() == Some("old synced clip")), "the snapshot is recorded in history");
+        assert_eq!(clip.current().as_deref(), Some("racing live clip"), "the snapshot must NOT be flushed onto the clipboard");
+    }
+
+    // A CORRUPT snapshot (cursor <= base) fails authentication — and then SyncComplete must
+    // NOT commit the base cursor either, or the frame's redelivery is skipped forever.
+    #[test]
+    fn corrupt_snapshot_blocks_base_cursor_commit() {
+        let gk = [8u8; 32];
+        let mut sender = test_state(gk, [1u8; 16]);
+        let clip = crate::platform::mock::MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut recv = test_state(gk, [2u8; 16]);
+
+        handle_server(r#"{"type":"sync_begin","base_cursor":40}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        let mut bad = clip_event(&mut sender, "poison");
+        bad.ct = STANDARD.encode(b"garbage");
+        let f_bad = format!(r#"{{"type":"event","cursor":40,"event":{}}}"#, serde_json::to_string(&bad).unwrap()); // cursor == base (snapshot slot)
+        handle_server(&f_bad, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+
+        handle_server(r#"{"type":"sync_complete","cursor":40}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        assert_eq!(recv.last_cursor, 0, "base must NOT be committed after a rejected snapshot (redelivery would be skipped)");
+
+        // and a CLEAN barrier still takes base (no false block)
+        handle_server(r#"{"type":"sync_begin","base_cursor":40}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        handle_server(r#"{"type":"sync_complete","cursor":40}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        assert_eq!(recv.last_cursor, 40, "a clean barrier commits base normally");
+    }
+
+    // The relay's stash_removed echo is the delivery confirmation for our own delete: it
+    // retires the retry tombstone (mere enqueue never does).
+    #[test]
+    fn stash_removed_echo_retires_pending_delete() {
+        let gk = [3u8; 32];
+        let mut st = test_state(gk, [1u8; 16]);
+        st.pending_stash_del.push_back(("item-1".to_string(), 0));
+        st.pending_stash_del.push_back(("item-2".to_string(), 0));
+        let clip = crate::platform::mock::MockClipboard::new();
+        handle_server(r#"{"type":"stash_removed","id":"item-1"}"#, &mut st, &clip, &None, &None, &None, &None).unwrap();
+        assert_eq!(st.pending_stash_del.len(), 1);
+        assert_eq!(st.pending_stash_del[0].0, "item-2", "only the confirmed tombstone is retired");
+    }
+
+    // enqueue_stash_del honors the writer three-state contract: Ok sends + tombstones,
+    // Full tombstones without lying, Closed is reported (the caller breaks the session).
+    #[test]
+    fn enqueue_stash_del_three_states() {
+        let gk = [3u8; 32];
+        let mut st = test_state(gk, [1u8; 16]);
+
+        // Ok: queue has room — frame sent, tombstone registered, stall cleared.
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Message>(2);
+        st.writer_stalled_since = Some(std::time::Instant::now());
+        assert!(matches!(enqueue_stash_del(&mut st, &tx, "a".into()), WriterSend::Ok));
+        assert!(st.writer_stalled_since.is_none(), "a successful send clears the stall mark");
+        assert_eq!(st.pending_stash_del.len(), 1);
+
+        // Full: bounded queue full — reported, stall marked, tombstone still registered
+        // (the resend tick owns delivery from here).
+        let (tx2, _rx2) = tokio::sync::mpsc::channel::<Message>(1);
+        let frame = Message::Text("x".into());
+        tx2.try_send(frame).unwrap(); // fill the single slot
+        assert!(matches!(enqueue_stash_del(&mut st, &tx2, "b".into()), WriterSend::Full));
+        assert!(st.writer_stalled_since.is_some());
+        assert_eq!(st.pending_stash_del.len(), 2);
+
+        // Closed: receiver dropped — reported as Closed (caller breaks to reconnect).
+        let (tx3, rx3) = tokio::sync::mpsc::channel::<Message>(1);
+        drop(rx3);
+        assert!(matches!(enqueue_stash_del(&mut st, &tx3, "c".into()), WriterSend::Closed));
+        assert_eq!(st.pending_stash_del.len(), 3);
+    }
+
+    // Overflow keeps every UNCONFIRMED tombstone AND refuses the new delete ENTIRELY —
+    // no tombstone AND no wire frame (an untracked delete would resurrect the item if the
+    // link dies before the relay takes it). The Refused outcome tells the caller to keep
+    // the item locally for a user retry.
+    #[test]
+    fn stash_del_overflow_keeps_unconfirmed_tombstones() {
+        let gk = [3u8; 32];
+        let mut st = test_state(gk, [1u8; 16]);
+        for i in 0..MAX_PENDING_STASH_DEL {
+            st.pending_stash_del.push_back((format!("item-{i}"), 0));
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(2);
+        let outcome = enqueue_stash_del(&mut st, &tx, "one-too-many".into());
+        assert!(matches!(outcome, WriterSend::Refused), "overflow must be an explicit refusal, not a silent ok");
+        assert_eq!(st.pending_stash_del.len(), MAX_PENDING_STASH_DEL, "no tombstone is silently dropped");
+        assert_eq!(st.pending_stash_del[0].0, "item-0", "the OLDEST unconfirmed delete is kept");
+        assert!(st.pending_stash_del.iter().all(|(d, _)| d != "one-too-many"), "the overflowing NEW delete is the one refused");
+        assert!(rx.try_recv().is_err(), "an overflowing delete must NOT send an untracked frame either");
+    }
+
+    // ---- S9: HistoryItem content fingerprint ----
+
+    fn hitem(fp: Option<&str>, text: Option<&str>, img: Option<Vec<u8>>) -> HistoryItem {
+        HistoryItem { ts_ms: 1, origin: "d".into(), from_self: true, text: text.map(|s| s.to_string()), image: img, pinned: false, rtf: None, fp: fp.map(|s| s.to_string()) }
+    }
+
+    // dedup compares fingerprints (not bytes) when both sides have them: the same content
+    // re-encoded differently still dedups; different content with the SAME ts_ms stays.
+    #[test]
+    fn push_history_dedups_by_fingerprint_not_bytes_or_ts() {
+        let h: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        push_history(&h, hitem(Some("fp-a"), Some("hello"), None), 200, false);
+        // same fp, different byte representation -> dedup (move to top, not duplicate)
+        push_history(&h, hitem(Some("fp-a"), Some("hello again"), None), 200, false);
+        assert_eq!(h.as_ref().unwrap().lock().unwrap().len(), 1, "same fp must dedup regardless of bytes");
+        // different fp but identical ts_ms -> both kept (ts collision must not merge items)
+        push_history(&h, hitem(Some("fp-b"), Some("other"), None), 200, false);
+        assert_eq!(h.as_ref().unwrap().lock().unwrap().len(), 2, "same ts_ms but different fp must NOT merge");
+        // pre-fp legacy row + new fp row with identical text -> byte-path still dedups
+        // (the legacy row is replaced by the new fp row; total stays 3: fp-a, fp-b, fp-c)
+        push_history(&h, hitem(None, Some("legacy"), None), 200, false);
+        push_history(&h, hitem(Some("fp-c"), Some("legacy"), None), 200, false);
+        let v = h.as_ref().unwrap().lock().unwrap().clone();
+        assert_eq!(v.len(), 3, "legacy byte-path dedup replaces (not appends)");
+        assert!(!v.iter().any(|i| i.fp.is_none()), "the pre-fp legacy row must be replaced by the fp row");
+        assert!(v.iter().any(|i| i.fp.as_deref() == Some("fp-c")));
+    }
+
+    // The fingerprint survives the history.json roundtrip (cache keys stay stable across
+    // restarts); pre-fp files load with fp=None and still behave.
+    #[test]
+    fn history_fp_survives_persist_roundtrip() {
+        let p = std::env::temp_dir().join(format!("clipsync_hist_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        save_history(&p, &[hitem(Some("fp-x"), Some("t"), None), hitem(None, Some("old"), None)]);
+        let items = load_history(&p);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].fp.as_deref(), Some("fp-x"));
+        assert_eq!(items[1].fp, None, "a pre-fp row loads with fp=None (fallback paths)");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // THE identity invariant behind the S9 HIGH: two items sharing one millisecond but with
+    // different content fingerprints must resolve INDEPENDENTLY — copying/pinning one can
+    // never hit the other. ts-string keys still resolve (legacy rows), landing on the first
+    // match as before.
+    #[test]
+    fn clip_key_resolves_same_ms_items_independently() {
+        let mut a = hitem(Some("fp-1"), Some("first"), None);
+        let mut b = hitem(Some("fp-2"), Some("second"), None);
+        a.ts_ms = 4242;
+        b.ts_ms = 4242;
+        assert!(clip_key_matches(&a, "fp-1"));
+        assert!(clip_key_matches(&b, "fp-2"));
+        assert!(!clip_key_matches(&a, "fp-2"), "fp-2 must NOT resolve to item a (same ms!)");
+        assert!(!clip_key_matches(&b, "fp-1"), "fp-1 must NOT resolve to item b (same ms!)");
+        // legacy ts-string fallback still resolves (and lands on the first match, as before)
+        let items = vec![a, b];
+        assert!(items.iter().any(|h| clip_key_matches(h, "4242")));
+        assert!(items.iter().position(|h| clip_key_matches(h, "4242")).unwrap() == 0);
+        // a pre-fp legacy row resolves by ts only
+        let mut legacy = hitem(None, Some("old"), None);
+        legacy.ts_ms = 4242;
+        assert!(clip_key_matches(&legacy, "4242"));
+        assert!(!clip_key_matches(&legacy, "fp-1"));
+    }
+
+    // ---- S5: durable anti-replay watermark (fable A2) ----
+
+    fn test_cfg(account: &str, epoch: u32, gk: [u8; 32]) -> EngineConfig {
+        EngineConfig {
+            account: account.to_string(),
+            device_label: "test".into(),
+            relay_url: "ws://x".into(),
+            token: "t".into(),
+            group_key: gk,
+            epoch,
+            device_uuid: [5u8; 16],
+            watermark_path: std::path::PathBuf::from("/tmp/clipsync-test-watermark.json"),
+        }
+    }
+
+    #[test]
+    fn watermark_roundtrips_through_disk() {
+        let gk = [4u8; 32];
+        let mut st = test_state(gk, [1u8; 16]);
+        st.hlc_watermark.insert([9u8; 16], (1_700_000_000_000, 3));
+        st.last_applied = Some(((1_700_000_000_000, 3), [9u8; 16]));
+        let p = std::env::temp_dir().join(format!("clipsync_wm_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        assert!(save_watermark(&p, &st, &test_cfg("me", 1, gk)));
+        let (wm, la, _wall, corrected) = load_watermark(&p, &test_cfg("me", 1, gk)).unwrap();
+        assert_eq!(wm.get(&[9u8; 16]), Some(&(1_700_000_000_000, 3)));
+        assert_eq!(la, Some(((1_700_000_000_000, 3), [9u8; 16])));
+        assert!(!corrected, "a clean checkpoint must not be flagged as clamped");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // THE fable-A2 invariant: after a restart (seen_set/last_applied wiped, watermark
+    // restored from disk), a relay replaying an OLD event must NEVER reach the live
+    // clipboard — history-only forever; a genuinely-newer event still applies.
+    #[test]
+    fn replayed_old_event_never_hits_clipboard_after_restart() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [4u8; 32];
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut sender = test_state(gk, [1u8; 16]);
+
+        // --- session 1: receiver applies the event (watermark advances), persists
+        let mut recv1 = test_state(gk, [2u8; 16]);
+        let ev_old = clip_event(&mut sender, "old secret");
+        apply_event(&mut recv1, &clip, &history, &None, ev_old.clone()).unwrap();
+        assert_eq!(clip.current().as_deref(), Some("old secret"), "session 1 applies it live");
+        assert!(recv1.wm_dirty, "applying a winner must mark the watermark dirty");
+        let p = std::env::temp_dir().join(format!("clipsync_wm2_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        assert!(save_watermark(&p, &recv1, &test_cfg("me", 1, gk)));
+
+        // --- "restart": fresh in-memory state, watermark restored from disk
+        let (wm, la, _wall, _c) = load_watermark(&p, &test_cfg("me", 1, gk)).unwrap();
+        let mut recv2 = test_state(gk, [2u8; 16]);
+        recv2.hlc_watermark = wm;
+        recv2.last_applied = la;
+        let clip2 = MockClipboard::new();
+        let history2: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        // the malicious relay replays the SAME old event (e.g. last week's password)
+        let outcome = apply_event(&mut recv2, &clip2, &history2, &None, ev_old).unwrap();
+        assert_eq!(outcome, crate::sync::ApplyOutcome::Authenticated);
+        assert_eq!(clip2.current(), None, "a replayed old event must NEVER hit the live clipboard after restart");
+        assert_eq!(history2.as_ref().unwrap().lock().unwrap().len(), 1, "it is still recorded in history (auditable)");
+
+        // a genuinely-newer event still applies live (no over-blocking)
+        let ev_new = clip_event(&mut sender, "fresh content");
+        apply_event(&mut recv2, &clip2, &history2, &None, ev_new).unwrap();
+        assert_eq!(clip2.current().as_deref(), Some("fresh content"));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // A losing event must NOT advance the watermark (or the relay could poison it and
+    // block future legit events from that origin). The loser must reach the actual
+    // wm_loser/LWW branch (not just dedup out via seen_set).
+    #[test]
+    fn loser_does_not_advance_watermark() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [4u8; 32];
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut sender = test_state(gk, [1u8; 16]);
+        let mut recv = test_state(gk, [2u8; 16]);
+
+        let ev_old = clip_event(&mut sender, "older");
+        let ev_new = clip_event(&mut sender, "newer");
+        // apply the NEWER first (winner -> watermark = its order_key)...
+        apply_event(&mut recv, &clip, &history, &None, ev_new).unwrap();
+        let wm_after_win = recv.hlc_watermark.get(&[1u8; 16]).copied();
+        assert!(wm_after_win.is_some());
+        assert!(recv.wm_dirty);
+        // ...then the OLDER event arrives: it is NOT in seen_set, decrypts fine, and MUST
+        // lose at the wm_loser branch — history-only, watermark untouched.
+        let outcome = apply_event(&mut recv, &clip, &history, &None, ev_old).unwrap();
+        assert_eq!(outcome, crate::sync::ApplyOutcome::Authenticated);
+        assert_eq!(clip.current().as_deref(), Some("newer"), "the older event must not displace the winner on the clipboard");
+        assert_eq!(recv.hlc_watermark.get(&[1u8; 16]).copied(), wm_after_win, "a loser must not move the watermark");
+        assert_eq!(history.as_ref().unwrap().lock().unwrap().len(), 2, "both events are recorded (loser -> history)");
+    }
+
+    // THE codex CRITICAL regression: a LOCAL winner must mark the watermark dirty, or the
+    // high-water would never reach disk and the A2 hole stays open across restarts.
+    #[test]
+    fn local_winner_marks_watermark_dirty() {
+        let gk = [4u8; 32];
+        let mut st = test_state(gk, [1u8; 16]);
+        assert!(!st.wm_dirty);
+        clip_event(&mut st, "local clip");
+        assert!(st.wm_dirty, "make_event must mark the watermark dirty (local high-water persists)");
+    }
+
+    // Fail-CLOSED: a corrupt checkpoint is a security error, not "first run" — it returns
+    // Err and the file is quarantined aside (the A2 hole must not silently reopen). That
+    // includes wrong-SHAPE files that still parse ({} / missing fields / bad origin hex).
+    #[test]
+    fn corrupt_watermark_fails_closed_and_quarantines() {
+        let gk = [4u8; 32];
+        let p = std::env::temp_dir().join(format!("clipsync_wm3_{}.json", std::process::id()));
+        std::fs::write(&p, b"{not valid json!!!").unwrap();
+        let res = load_watermark(&p, &test_cfg("me", 1, gk));
+        assert!(res.is_err(), "a corrupt checkpoint must fail closed, not silently start fresh");
+        assert!(!p.exists(), "the corrupt file must be quarantined aside");
+        // valid JSON, wrong top-level type
+        std::fs::write(&p, b"[1,2,3]").unwrap();
+        assert!(load_watermark(&p, &test_cfg("me", 1, gk)).is_err());
+        // valid JSON object but missing/empty domain fields -> NOT one of ours
+        std::fs::write(&p, b"{}").unwrap();
+        assert!(load_watermark(&p, &test_cfg("me", 1, gk)).is_err(), "an empty object must fail closed, not fresh-start");
+        // each domain field missing INDIVIDUALLY must also fail closed (not "new domain")
+        std::fs::write(&p, br#"{"account":"me","gk_fp":"x"}"#).unwrap(); // epoch missing
+        assert!(load_watermark(&p, &test_cfg("me", 1, gk)).is_err(), "a checkpoint missing epoch must fail closed");
+        std::fs::write(&p, br#"{"account":"me","epoch":1}"#).unwrap(); // gk_fp missing
+        assert!(load_watermark(&p, &test_cfg("me", 1, gk)).is_err(), "a checkpoint missing gk_fp must fail closed");
+        // valid domain but a malformed origin hex in the watermark map
+        std::fs::write(&p, br#"{"account":"me","epoch":1,"gk_fp":"x","wm":{"not-hex":[1,0]},"last_applied":null,"hlc_wall":0}"#).unwrap();
+        assert!(load_watermark(&p, &test_cfg("me", 1, gk)).is_err(), "a malformed origin must fail closed");
+        // NotFound alone is the legitimate first run
+        let _ = std::fs::remove_file(&p);
+        let (wm, la, wall, corrected) = load_watermark(&p, &test_cfg("me", 1, gk)).unwrap();
+        assert!(wm.is_empty() && la.is_none() && wall == 0 && !corrected);
+    }
+
+    // A checkpoint from a DIFFERENT security domain (re-pair changed account/epoch/
+    // group_key) starts fresh — its high-water must not judge the new domain's first events.
+    #[test]
+    fn watermark_domain_mismatch_starts_fresh() {
+        let gk = [4u8; 32];
+        let mut st = test_state(gk, [1u8; 16]);
+        st.hlc_watermark.insert([9u8; 16], (1_700_000_000_000, 3));
+        let p = std::env::temp_dir().join(format!("clipsync_wm4_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        assert!(save_watermark(&p, &st, &test_cfg("me", 1, gk)));
+        let (wm, la, _w, corrected) = load_watermark(&p, &test_cfg("someone-else", 1, gk)).unwrap();
+        assert!(wm.is_empty() && la.is_none() && !corrected, "a foreign-account checkpoint must not apply");
+        let (wm2, _, _, _) = load_watermark(&p, &test_cfg("me", 2, gk)).unwrap();
+        assert!(wm2.is_empty(), "an epoch mismatch must also start fresh");
+        // SAME account + epoch but a DIFFERENT group_key (the real collision class)
+        let (wm3, _, _, _) = load_watermark(&p, &test_cfg("me", 1, [7u8; 32])).unwrap();
+        assert!(wm3.is_empty(), "a different group_key with the same account+epoch must start fresh");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // A poisoned (far-future) wall is clamped on load AND flagged corrected, so the fixed
+    // values get written back instead of sliding forward on every restart.
+    #[test]
+    fn poisoned_wall_clamps_and_flags_correction() {
+        let gk = [4u8; 32];
+        let mut st = test_state(gk, [1u8; 16]);
+        let future = now_ms() + 24 * 3600 * 1000; // +1 day, far beyond the 10min skew budget
+        st.hlc_watermark.insert([9u8; 16], (future, 9));
+        st.last_applied = Some(((future, 9), [9u8; 16]));
+        let p = std::env::temp_dir().join(format!("clipsync_wm5_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        assert!(save_watermark(&p, &st, &test_cfg("me", 1, gk)));
+        let (wm, la, wall, corrected) = load_watermark(&p, &test_cfg("me", 1, gk)).unwrap();
+        assert!(corrected, "poisoned values must be flagged so the corrected checkpoint persists");
+        let ceiling = now_ms() + HLC_MAX_SKEW_MS;
+        assert!(wm.get(&[9u8; 16]).unwrap().0 <= ceiling);
+        assert!(la.unwrap().0 .0 <= ceiling);
+        assert!(wall <= ceiling);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // ---- S11: clipboard protection gaps (I-12) ----
+
+    // Startup with a NON-empty clipboard must protect the user's pre-existing content:
+    // a remote event arriving before any local action must go history-only, never
+    // clobber what was already there.
+    #[test]
+    fn startup_with_existing_clipboard_protects_it() {
+        use crate::platform::mock::MockClipboard;
+        let clip = MockClipboard::new();
+        clip.user_copy("user's pre-existing content", false, false);
+        assert!(initial_unsynced(&clip));
+        let gk = [8u8; 32];
+        let mut st = test_state(gk, [2u8; 16]);
+        st.clipboard_local_unsynced = initial_unsynced(&clip);
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut sender = test_state(gk, [1u8; 16]);
+        apply_event(&mut st, &clip, &history, &None, clip_event(&mut sender, "remote hijack attempt")).unwrap();
+        assert_eq!(clip.current().as_deref(), Some("user's pre-existing content"), "a remote event must NOT clobber pre-start content");
+        assert_eq!(history.as_ref().unwrap().lock().unwrap().len(), 1, "it still lands in history");
+    }
+
+    // An EMPTY clipboard needs no startup protection — the first remote clip applies live.
+    #[test]
+    fn startup_with_empty_clipboard_no_protection() {
+        use crate::platform::mock::MockClipboard;
+        let clip = MockClipboard::new();
+        assert!(!initial_unsynced(&clip));
+        let gk = [8u8; 32];
+        let mut st = test_state(gk, [2u8; 16]);
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut sender = test_state(gk, [1u8; 16]);
+        apply_event(&mut st, &clip, &history, &None, clip_event(&mut sender, "first remote clip")).unwrap();
+        assert_eq!(clip.current().as_deref(), Some("first remote clip"));
+    }
+
+    // Startup with a transient READ FAILURE (Windows OpenClipboard contention): the
+    // clipboard state is UNKNOWN, and unknown must mean protected — the sequence number
+    // was already consumed at init, so without protection a remote write's CAS would pass
+    // and clobber whatever the user had.
+    #[test]
+    fn startup_read_failure_also_protects() {
+        use crate::platform::mock::MockClipboard;
+        let clip = MockClipboard::new();
+        clip.set_read_fail(true);
+        assert!(initial_unsynced(&clip), "unknown startup state must mean protected");
+        let gk = [8u8; 32];
+        let mut st = test_state(gk, [2u8; 16]);
+        st.clipboard_local_unsynced = initial_unsynced(&clip);
+        // the clipboard lock frees and the user has content
+        clip.set_read_fail(false);
+        clip.user_copy("content that survived the startup race", false, false);
+        st.last_change = clip.change_count();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut sender = test_state(gk, [1u8; 16]);
+        apply_event(&mut st, &clip, &history, &None, clip_event(&mut sender, "remote hijack")).unwrap();
+        assert_eq!(clip.current().as_deref(), Some("content that survived the startup race"),
+            "a remote event must NOT clobber content whose startup state was unreadable");
+        assert_eq!(history.as_ref().unwrap().lock().unwrap().len(), 1);
+    }
+
+    // I-12b: content copied WHILE paused must be marked unsynced-local, so after unpause a
+    // remote event goes history-only instead of clobbering it.
+    #[test]
+    fn paused_copy_gets_sticky_protection() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [8u8; 32];
+        let mut st = test_state(gk, [2u8; 16]);
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(true /*paused*/, true, 200, false)));
+        clip.user_copy("copied during pause", false, false);
+        assert!(poll_clipboard(&mut st, &clip, &history, &flags).is_none(), "paused: no broadcast");
+        assert!(st.clipboard_local_unsynced, "a pause-era copy must be protected");
+    }
+
+    // S7: safe_name must neutralize Windows drive-relative escapes (`C:evil.exe` — no
+    // slash, so basename keeps it whole, but Path::join would REPLACE the base on Windows)
+    // without breaking normal names (CJK, dots, long names).
+    #[test]
+    fn safe_name_strips_drive_and_keeps_normal_names() {
+        assert_eq!(safe_name("C:evil.exe"), "C_evil.exe");
+        assert_eq!(safe_name("D:a:b.txt"), "D_a_b.txt");
+        assert_eq!(safe_name("../..\\etc/passwd"), "passwd");
+        assert_eq!(safe_name("中文文件 名.pdf"), "中文文件 名.pdf");
+        assert_eq!(safe_name("archive.tar.gz"), "archive.tar.gz");
+        assert_eq!(safe_name(""), "file");
+        assert_eq!(safe_name(".."), "file");
+        let long = safe_name(&"x".repeat(300));
+        assert_eq!(long.chars().count(), 180, "long names truncate at 180 chars");
+    }
+
+    // ---- S12: P2 hardening batch ----
+
+    // A far-future HLC wall (fast or malicious clock) authenticates fine — the AEAD covers
+    // whatever timestamp the sender claims — but it must NOT merge into our clock state: the
+    // event lands history-only and our HLC ceiling / watermark / last_applied stay untouched,
+    // so one poisoned wall can't degrade every later ordering decision to logical-only.
+    #[test]
+    fn far_future_hlc_is_history_only_and_never_raises_clock() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [6u8; 32];
+        let mut sender = test_state(gk, [1u8; 16]);
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut recv = test_state(gk, [2u8; 16]);
+
+        // Bake the poisoned wall into the sender's OWN clock so the event is authentic
+        // (the HLC is AEAD-covered; a frame tampered after signing would not decrypt).
+        let poisoned = now_ms() + 24 * 3600 * 1000; // +1 day, far beyond HLC_MAX_SKEW_MS
+        sender.hlc.max_known_wall_ms = poisoned;
+        let ev = clip_event(&mut sender, "clip from the future");
+        assert!(ev.hlc.wall_ms >= poisoned, "the sender's clock really is far-future");
+
+        let outcome = apply_event(&mut recv, &clip, &history, &None, ev).unwrap();
+        assert_eq!(outcome, ApplyOutcome::Authenticated, "the content is real — it must be consumed");
+        assert_eq!(clip.current(), None, "a skewed event must NOT touch the live clipboard");
+        assert_eq!(history.as_ref().unwrap().lock().unwrap().len(), 1, "it lands in history");
+        assert!(recv.last_applied.is_none(), "the LWW winner slot stays with real-time events");
+        assert!(recv.hlc_watermark.get(&[1u8; 16]).is_none(), "the anti-replay watermark must not be poisoned");
+        assert!(recv.hlc.max_known_wall_ms <= now_ms(), "our HLC ceiling must not be dragged forward");
+    }
+
+    // Inbound RTF is capped at MAX_RTF_BYTES on BOTH sinks, symmetric with outbound: an
+    // oversized RTF never reaches the OS clipboard AND never lands in history (the
+    // text/plain half still lands); a sane RTF flows to both.
+    #[test]
+    fn oversized_inbound_rtf_is_dropped_but_text_lands() {
+        use crate::platform::mock::MockClipboard;
+        let gk = [6u8; 32];
+        let mut sender = test_state(gk, [1u8; 16]);
+        let clip = MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut recv = test_state(gk, [2u8; 16]);
+        let event_of = |sender: &mut State, b: &Bundle| {
+            let json = make_event(sender, b).unwrap();
+            match serde_json::from_str::<ClientMsg>(&json).unwrap() {
+                ClientMsg::Event { event } => event,
+                _ => panic!("expected ClientMsg::Event"),
+            }
+        };
+
+        let mut big = Bundle::text("rich clip", 1);
+        big.formats.insert("text/rtf".to_string(), "x".repeat(MAX_RTF_BYTES + 1));
+        let ev = event_of(&mut sender, &big);
+        apply_event(&mut recv, &clip, &history, &None, ev).unwrap();
+        {
+            let v = history.as_ref().unwrap().lock().unwrap();
+            assert_eq!(v.len(), 1);
+            assert_eq!(v[0].text.as_deref(), Some("rich clip"), "the text/plain half still lands");
+            assert!(v[0].rtf.is_none(), "an RTF over MAX_RTF_BYTES must be dropped from history");
+        }
+        assert_eq!(clip.current().as_deref(), Some("rich clip"), "the live clipboard still gets the text");
+        assert_eq!(clip.rtf_log(), vec![None], "the OS clipboard write must ALSO be stripped of the oversized RTF");
+
+        // control: a sane RTF survives the same path, to history AND the OS clipboard
+        let mut ok = Bundle::text("rich clip 2", 1);
+        ok.formats.insert("text/rtf".to_string(), "{\\rtf1 small}".to_string());
+        let ev = event_of(&mut sender, &ok);
+        apply_event(&mut recv, &clip, &history, &None, ev).unwrap();
+        let v = history.as_ref().unwrap().lock().unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[1].rtf.as_deref(), Some("{\\rtf1 small}"), "a sane RTF is preserved in history");
+        drop(v);
+        assert_eq!(clip.rtf_log(), vec![None, Some("{\\rtf1 small}".to_string())], "a sane RTF reaches the OS clipboard");
+    }
+
+    // The history byte budget evicts OLDEST UNPINNED first (same rule as the count cap):
+    // pinned items are exempt even when they are the oldest rows in the vec.
+    #[test]
+    fn history_byte_budget_evicts_oldest_unpinned_only() {
+        let h: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let big = || vec![0u8; 1024];
+        set_history_bytes_cap(2048);
+        push_history(&h, hitem(Some("fp-1"), None, Some(big())), 200, false); // 1024 total
+        let mut pinned = hitem(Some("fp-2"), None, Some(big()));
+        pinned.pinned = true;
+        push_history(&h, pinned, 200, false); // 2048 total — at the cap, nothing evicted
+        push_history(&h, hitem(Some("fp-3"), None, Some(big())), 200, false); // 3072 > 2048 -> evict fp-1
+        // restore BEFORE asserting so a failed assert can't shrink the budget for other tests
+        set_history_bytes_cap(512 * 1024 * 1024);
+        let v = h.as_ref().unwrap().lock().unwrap();
+        assert_eq!(v.len(), 2, "the budget evicts only as much as needed");
+        assert!(!v.iter().any(|i| i.fp.as_deref() == Some("fp-1")), "the oldest UNPINNED item goes first");
+        assert!(v.iter().any(|i| i.fp.as_deref() == Some("fp-2")), "a pinned item is exempt even though it is now oldest");
+        assert!(v.iter().any(|i| i.fp.as_deref() == Some("fp-3")));
+    }
+
 }

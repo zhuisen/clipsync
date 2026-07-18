@@ -31,6 +31,11 @@ pub struct FileConfig {
     // device_ids the user removed from the device list (local-only; a removed device
     // that comes back online is auto-restored).
     pub hidden_devices: Option<Vec<String>>,
+    // Stable random device identity (32-hex of 16 random bytes), generated once on first
+    // run and persisted. device_id = these 16 bytes — decoupled from the display label,
+    // so two same-hostname devices no longer collide (blake3(label) made them ignore each
+    // other) and renaming the device doesn't create a new identity.
+    pub device_uuid: Option<String>,
 }
 
 /// Load the raw config as a JSON object (for shallow-merge updates).
@@ -62,12 +67,27 @@ pub fn restrict_perms(path: &Path) {
 /// group_key / clipboard history world-readable, and a `?` early-exit or a swallowed chmod
 /// error can leave a loose file. This creates a same-dir temp with mode 0600, writes, then
 /// renames over `path` (atomic, no torn file on crash); errors propagate and the temp is
-/// cleaned up on failure.
+/// cleaned up on failure. Serialized in-process (I-11): the tmp name is pid+counter-unique,
+/// and the directory is fsync'd after the rename so the rename itself survives a power cut.
 pub fn write_secure(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write_secure_inner(path, data)
+}
+
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_secure_inner(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("f");
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // Unique per-writer temp name: two threads sharing one pid-prefixed temp would
+    // truncate each other's file (I-11).
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let res = (|| -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -79,7 +99,16 @@ pub fn write_secure(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        // fsync the DIRECTORY too, or a power cut can lose the rename itself (the data was
+        // synced, the directory entry was not).
+        #[cfg(unix)]
+        {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -87,8 +116,11 @@ pub fn write_secure(path: &Path, data: &[u8]) -> std::io::Result<()> {
     res
 }
 
-/// Shallow-merge `patch` object keys into the on-disk config and save.
+/// Shallow-merge `patch` object keys into the on-disk config and save. The whole
+/// read-modify-write is serialized in-process (I-11): two concurrent patches used to lose
+/// one update when both read the same base before either wrote.
 pub fn merge_save(path: &Path, patch: &serde_json::Value) -> std::io::Result<()> {
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -98,7 +130,7 @@ pub fn merge_save(path: &Path, patch: &serde_json::Value) -> std::io::Result<()>
             b.insert(k.clone(), v.clone());
         }
     }
-    write_secure(path, serde_json::to_string_pretty(&base).unwrap().as_bytes())
+    write_secure_inner(path, serde_json::to_string_pretty(&base).unwrap().as_bytes())
 }
 
 pub fn default_path() -> PathBuf {
@@ -113,6 +145,144 @@ pub fn load(path: &Path) -> FileConfig {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
+}
+
+/// The stable device identity as 16 bytes: loaded from config.device_uuid, or generated
+/// once and persisted (first run / pre-UUID config). Paired devices must NOT inherit the
+/// source's UUID — pairing writes only relay/account/token/group_key/epoch, so the new
+/// device lands here with None and gets its own.
+/// Safety properties:
+/// - Returns Err when a NEW identity had to be generated but could NOT be persisted
+///   (read-only config dir / disk full): an ephemeral UUID would change identity again on
+///   the next launch — that must surface, not be swallowed.
+/// - Cross-process safe: first-ever generation is serialized through a KERNEL-HELD
+///   advisory lock (flock(2) on Unix, LockFileEx on Windows) — contenders block in the
+///   kernel, and the lock is released automatically if the holder dies for any reason,
+///   so there is no stale-lock class at all.
+/// - Never clobbers an UNPARSABLE or non-object config: it's moved aside first (contents
+///   stay recoverable) instead of being silently overwritten or left unfixable.
+pub fn ensure_device_uuid(path: &Path) -> std::io::Result<[u8; 16]> {
+    if let Some(u) = load(path).device_uuid.as_deref().and_then(|u| crate::model::from_hex16(u).ok()) {
+        return Ok(u);
+    }
+    // Guard: the config exists but doesn't parse — or parses to a NON-OBJECT ([1,2,3],
+    // null, a bare string): neither is a usable config, and merge_save can't (or would)
+    // write over them. Quarantine, don't clobber; the operator recovers from the backup.
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let unusable = match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(v) => !v.is_object(),
+                Err(_) => true,
+            };
+            if unusable {
+                let aside = quarantined_name(path);
+                std::fs::rename(path, &aside)?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    // Serialize first-ever generation through a KERNEL-HELD advisory lock on a sentinel
+    // file: contenders block inside the kernel, and the lock is released automatically
+    // when the holder exits FOR ANY REASON (crash included). There is no stale-lock
+    // class at all — no birth timestamps, no staleness guessing, no stealing, no TOCTOU
+    // between check and delete.
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?; // real errors (read-only fs etc.) propagate
+    }
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(path.with_extension("uuid.lock"))?;
+    flock_exclusive(&lock_file)?;
+    // Under the lock: adopt-or-generate, then the authoritative read-back.
+    let result = (|| -> std::io::Result<[u8; 16]> {
+        // Adopt the winner, never mint a divergent identity. This is the single
+        // convergence point for every caller.
+        if let Some(u) = load(path).device_uuid.as_deref().and_then(|u| crate::model::from_hex16(u).ok()) {
+            return Ok(u);
+        }
+        let id = crate::crypto::random_bytes::<16>();
+        // Conditional insert: only write device_uuid if it's STILL absent at write time —
+        // a racing winner is adopted (re-read), never overwritten with ours.
+        let mut base = load_value(path);
+        if let Some(obj) = base.as_object_mut() {
+            let absent = obj
+                .get("device_uuid")
+                .and_then(|v| v.as_str())
+                .and_then(|s| crate::model::from_hex16(s).ok())
+                .is_none();
+            if absent {
+                obj.insert("device_uuid".into(), serde_json::json!(crate::model::to_hex(&id)));
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                write_secure(path, serde_json::to_string_pretty(&base).unwrap_or_default().as_bytes())?;
+            }
+        }
+        // Settle briefly, then the AUTHORITATIVE read-back: any racing write that lands in
+        // this window is what every caller converges on (one persisted identity for all).
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        load(path)
+            .device_uuid
+            .as_deref()
+            .and_then(|u| crate::model::from_hex16(u).ok())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "设备身份写入后无法读回（配置目录异常）"))
+    })();
+    drop(lock_file); // closes the handle; the kernel releases the advisory lock here
+    result
+}
+
+/// `config.json.corrupt-<millis>` (NOT config.corrupt-<millis> — keep the .json visible).
+fn quarantined_name(path: &Path) -> std::path::PathBuf {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "config.json".into());
+    path.with_file_name(format!("{name}.corrupt-{millis}"))
+}
+
+// ---------- cross-process advisory lock (kernel-released on holder death) ----------
+// First-ever UUID generation is serialized through a KERNEL-HELD advisory lock on a
+// sentinel file: contenders block inside the kernel, and the lock is released
+// automatically when the holder exits FOR ANY REASON (crash included). There is no
+// stale-lock class at all — no birth timestamps, no staleness guessing, no stealing,
+// no TOCTOU between check and delete.
+#[cfg(unix)]
+fn flock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    // flock(2) via the C runtime (linked by default on every Unix; no extra crate).
+    extern "C" {
+        fn flock(fd: i32, op: i32) -> i32;
+    }
+    use std::os::unix::io::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+    if rc != 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn flock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    // LockFileEx with LOCKFILE_EXCLUSIVE_LOCK and WITHOUT LOCKFILE_FAIL_IMMEDIATELY:
+    // an EXCLUSIVE lock that WAITS on contention. (Microsoft: exclusive is NOT the
+    // default — flags=0 is a SHARED lock; and only LockFileEx without
+    // LOCKFILE_FAIL_IMMEDIATELY blocks. Plain LockFile never waits at all.)
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
+    use windows::Win32::System::IO::OVERLAPPED;
+    let handle = HANDLE(file.as_raw_handle() as _);
+    let mut ov = OVERLAPPED::default();
+    unsafe { LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, u32::MAX, u32::MAX, &mut ov) }
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
 }
 
 /// Write a template config (with a freshly generated group_key) the user can edit.
@@ -142,6 +312,7 @@ pub fn write_template(path: &Path) -> std::io::Result<()> {
         win_h: None,
         auto_update_check: Some(false),
         hidden_devices: None,
+        device_uuid: Some(crate::model::to_hex(&crate::crypto::random_bytes::<16>())),
     };
     write_secure(path, serde_json::to_string_pretty(&tmpl).unwrap().as_bytes())
 }
@@ -207,5 +378,141 @@ mod perm_tests {
         let _ = std::fs::remove_file(&p);
         assert_eq!(mode, 0o600, "write_secure must create the file 0600 from the start");
         assert_eq!(content, b"{\"k\":1}", "content round-trips through the atomic rename");
+    }
+
+    // I-11: concurrent merge_save patches must BOTH land (the old unlocked read-modify-write
+    // lost one update when two writers read the same base). Serialized now.
+    #[test]
+    fn merge_save_concurrent_patches_both_land() {
+        let p = std::env::temp_dir().join(format!("clipsync_merge_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let p2 = p.clone();
+            handles.push(std::thread::spawn(move || {
+                merge_save(&p2, &serde_json::json!({ format!("k{i}"): i })).unwrap()
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let v = load_value(&p);
+        for i in 0..8 {
+            assert_eq!(v[format!("k{i}")], serde_json::json!(i), "patch k{i} must survive the concurrent merge");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn ensure_device_uuid_generates_once_and_persists() {
+        let p = std::env::temp_dir().join(format!("clipsync_uuid_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let a = ensure_device_uuid(&p).unwrap();
+        let b = ensure_device_uuid(&p).unwrap();
+        assert_eq!(a, b, "the UUID is generated once and then stable");
+        // a DIFFERENT config path gets a DIFFERENT identity (no cross-device inheritance)
+        let p2 = std::env::temp_dir().join(format!("clipsync_uuid2_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p2);
+        let c = ensure_device_uuid(&p2).unwrap();
+        assert_ne!(a, c, "two devices must not share an identity");
+        // corrupt value -> regenerated AND persisted (a second load returns the same new id)
+        std::fs::write(&p2, b"{\"device_uuid\":\"not-hex\"}").unwrap();
+        let d = ensure_device_uuid(&p2).unwrap();
+        assert_ne!(d, [0u8; 16]);
+        let d2 = ensure_device_uuid(&p2).unwrap();
+        assert_eq!(d, d2, "a regenerated UUID must persist, not churn every launch");
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&p2);
+    }
+
+    // An UNPARSABLE existing config must never be silently clobbered with just a
+    // device_uuid (relay/token/group_key would be destroyed): it is quarantined aside and
+    // a fresh identity is generated; the original content stays recoverable. (Scoped to a
+    // private temp dir — never sweep the shared system temp.)
+    #[test]
+    fn ensure_device_uuid_never_clobbers_corrupt_config() {
+        let dir = std::env::temp_dir().join(format!("clipsync_uuid3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        let original = b"{\"relay\":\"ws://x\",\"token\":\"KEEP ME\", broken json";
+        std::fs::write(&p, original).unwrap();
+        let id = ensure_device_uuid(&p).unwrap();
+        assert_ne!(id, [0u8; 16]);
+        // the original file content survived somewhere in THIS dir (quarantined, not overwritten)
+        let preserved = std::fs::read_dir(&dir).unwrap().any(|e| {
+            let e = e.unwrap();
+            e.file_name().to_string_lossy().contains("corrupt-")
+                && std::fs::read(e.path()).unwrap() == original
+        });
+        assert!(preserved, "the corrupt config must be quarantined, never clobbered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A VALID-JSON but non-object config ([1,2,3], null, a bare string) is equally
+    // unusable: it must be quarantined too — never "parsed ok but unwritable forever"
+    // (which used to return a fresh, never-persisted UUID on every launch).
+    #[test]
+    fn ensure_device_uuid_quarantines_non_object_config() {
+        for (name, body) in [("array", "[1,2,3]"), ("null", "null"), ("string", "\"hello\"")] {
+            let dir = std::env::temp_dir().join(format!("clipsync_uuid4_{}_{}", name, std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("config.json");
+            std::fs::write(&p, body).unwrap();
+            let id = ensure_device_uuid(&p).unwrap();
+            assert_ne!(id, [0u8; 16]);
+            // quarantined aside; the freshly-written config.json holds the persisted uuid
+            assert!(!p.exists() || std::fs::read_to_string(&p).unwrap().contains("device_uuid"));
+            assert!(std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains("corrupt-")), "{name}: non-object config must be quarantined");
+            // and it STICKS: a second call returns the same identity
+            assert_eq!(ensure_device_uuid(&p).unwrap(), id, "{name}: identity must persist after quarantine");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // The kernel-held advisory lock makes first-ever generation race-free BY CONSTRUCTION:
+    // contenders block in the kernel; a dying holder's lock is released by the kernel.
+    // (a) an on-disk UUID adopts instantly; (b) two threads racing the same config must
+    // converge on ONE persisted identity — never two.
+    #[test]
+    fn ensure_device_uuid_lock_paths() {
+        let dir = std::env::temp_dir().join(format!("clipsync_uuid5_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+
+        // (a) uuid on disk -> adopted instantly
+        std::fs::write(&p, b"{\"device_uuid\":\"00112233445566778899aabbccddeeff\"}").unwrap();
+        let t0 = std::time::Instant::now();
+        let adopted = ensure_device_uuid(&p).unwrap();
+        assert_eq!(adopted, crate::model::from_hex16("00112233445566778899aabbccddeeff").unwrap());
+        assert!(t0.elapsed() < std::time::Duration::from_millis(900), "an on-disk UUID must not wait on anything");
+
+        // (b) REAL concurrency with a start barrier: N threads are released at the same
+        // instant so they genuinely collide inside the lock (no "first thread finished
+        // before the rest started" blind spot). Every successful return must be the SAME
+        // value, and it must be the persisted one.
+        let _ = std::fs::remove_file(&p);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let p2 = p.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait(); // release all racers at once → real contention in flock
+                ensure_device_uuid(&p2).unwrap()
+            }));
+        }
+        let results: Vec<[u8; 16]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let first = results[0];
+        assert_ne!(first, [0u8; 16]);
+        assert!(
+            results.iter().all(|r| *r == first),
+            "every concurrent caller must converge on ONE identity, got {results:?}"
+        );
+        let persisted = load(&p).device_uuid.unwrap();
+        assert_eq!(crate::model::from_hex16(&persisted).unwrap(), first, "the converged identity is the persisted one");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

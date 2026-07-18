@@ -55,7 +55,11 @@ function ensureToolbar() {
   } else {
     tr.innerHTML = `<div class="mini" id="addBtn">➕ 添加文件</div>`;
     document.getElementById("addBtn").onclick = async () => {
-      try { const n = await invoke("add_stash"); if (n > 0) toast("已加入收纳箱(" + n + ")，同步中"); }
+      try {
+        const n = await invoke("add_stash");
+        if (n > 0) toast("已加入收纳箱(" + n + ")，同步中");
+        else toast("未添加（文件超过 50MB 上限或不可读）"); // 后端跳过超限文件时此前零反馈
+      }
       catch (e) { toast("添加失败：" + e); }
     };
   }
@@ -82,45 +86,80 @@ function renderConn(status) {
 
 async function refresh() {
   let st;
-  try { st = await invoke("get_state"); } catch (e) { return; }
+  try { st = await invoke("get_state"); } catch (e) { return false; } // 失败不提交 revision，下一 tick 重试
   lastState = st;
-  renderConn(st.sync_status);
+  // 引擎异常（如设备身份持久化失败）优先于一切连接状态显示——离线 ≠ 网络问题。
+  // 持久 chip + title 承载详情（不在此 toast——refresh 高频触发会刷屏）。
+  if (st.engine_error) {
+    for (const id of ["connStatus", "connStatus2"]) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      el.className = "sync-pill off";
+      el.textContent = "⚠ 引擎未启动";
+      el.title = st.engine_error;
+    }
+  } else {
+    renderConn(st.sync_status);
+  }
   document.querySelector('[data-tab="clip"]').textContent = `剪贴板 (${st.history.length})`;
   document.querySelector('[data-tab="stash"]').textContent = `收纳箱 (${st.stash.length})`;
   ensureToolbar();
   renderList(st);
   renderNotes();   // large-window 2-pane browser (no-op when its DOM is hidden)
+  return true;
 }
 
 function renderList(st) {
   const list = document.getElementById("list");
   const appEl = document.getElementById("app");
+  const st0 = list ? list.scrollTop : 0; // keep the user's scroll position across re-renders
   if (appEl) appEl.classList.remove("aurora");
   if (tab === "clip") {
     let items = st.history.slice().reverse();
     const q = search.trim().toLowerCase();
     if (q) items = items.filter((i) => i.kind !== "img" && i.title.toLowerCase().includes(q));
     items.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)); // pinned first (stable sort keeps recency within each group)
-    if (items.length === 0) { list.innerHTML = emptyHtml("还没有内容", "复制文字或图片，就会同步到这里。"); if (appEl) appEl.classList.add("aurora"); return; }
+    if (items.length === 0) {
+      const unconfigured = !cfg.has_token || !cfg.has_group_key;
+      list.innerHTML = unconfigured
+        ? emptyHtml("欢迎使用 Clipsync", "先链接你的第一台设备，剪贴板历史就开始跨设备同步了")
+        : emptyHtml("还没有内容", "复制文字或图片，就会同步到这里。");
+      if (unconfigured) {
+        // 首启引导：未配置时旧文案「复制就会同步」是假的（引擎没起）——CTA 直达配对版块
+        const cta = document.createElement("div");
+        cta.className = "mini";
+        cta.style.cssText = "margin:12px auto 0;display:inline-block;cursor:pointer;";
+        cta.textContent = "链接第一台设备 →";
+        cta.onclick = () => {
+          try { localStorage.setItem("focusSection", "pair"); } catch (_) {}
+          invoke("open_settings").catch(() => {});
+        };
+        const emptyEl = list.querySelector(".empty");
+        if (emptyEl) emptyEl.appendChild(cta);
+      }
+      if (appEl) appEl.classList.add("aurora");
+      return;
+    }
     list.innerHTML = items.map((i) => {
       const badge = i.kind === "img"
         ? `<div class="badge img">${i.image ? `<img src="${esc(i.image)}"/>` : ""}</div>`
         : `<div class="badge ${i.kind}">${i.kind.toUpperCase()}</div>`;
       const who = i.device || (i.from_self ? "本机" : "远端");
-      return `<div class="card${i.pinned ? " pinned" : ""}" data-copy="${i.key}" title="${esc((i.title || "").slice(0, 500))}">${badge}<div class="card-main"><div class="card-title">${esc(i.title)}</div><div class="card-meta">${who} · ${rel(i.ts)}</div></div><div class="card-pin${i.pinned ? " on" : ""}" data-pin="${i.key}" title="${i.pinned ? "取消置顶" : "置顶"}">📌</div></div>`;
+      return `<div class="card${i.pinned ? " pinned" : ""}" data-copy="${i.key}" title="${esc((i.title || "").slice(0, 500))}">${badge}<div class="card-main"><div class="card-title">${esc(i.title)}</div><div class="card-meta">${esc(who)} · ${rel(i.ts)}</div></div><div class="card-pin${i.pinned ? " on" : ""}" data-pin="${i.key}" title="${i.pinned ? "取消置顶" : "置顶"}">📌</div></div>`;
     }).join("");
     list.querySelectorAll("[data-copy]").forEach((el) => el.onclick = async () => {
       // popover is a quick-paste surface: copy + close (the disappearing window is the
       // confirmation, so no toast). Window mode keeps the panel open + toasts.
       if (document.body.classList.contains("popover")) copyByKey(el.dataset.copy, true);
-      else { await invoke("copy_item", { key: Number(el.dataset.copy) }); toast("已复制到剪贴板"); }
+      else { try { await invoke("copy_item", { key: el.dataset.copy }); toast("已复制到剪贴板"); } catch (e) { toast("复制失败：" + e); } }
     });
     list.querySelectorAll("[data-pin]").forEach((el) => el.onclick = async (e) => {
       e.stopPropagation(); // don't trigger the card's copy handler
-      await invoke("toggle_pin", { key: Number(el.dataset.pin) });
-      lastRev = ""; refresh();
+      try { await invoke("toggle_pin", { key: el.dataset.pin }); lastRev = ""; refresh(); }
+      catch (err) { toast("置顶失败：" + err); }
     });
     highlightSel();
+    list.scrollTop = st0;
   } else {
     const items = st.stash.slice().reverse();
     if (items.length === 0) { list.innerHTML = emptyHtml("收纳箱是空的", "添加文件/图片，所有设备都能看到并下载。"); return; }
@@ -135,8 +174,12 @@ function renderList(st) {
       try { const p = await invoke("download_stash", { id: el.dataset.dl }); toast("已保存到 " + p); } catch (e) { toast("下载失败：" + e); }
     });
     list.querySelectorAll("[data-del]").forEach((el) => el.onclick = async () => {
-      await invoke("delete_stash", { id: el.dataset.del }); lastRev = ""; refresh();
+      armConfirm(el, "确认删除？", async () => {
+        try { await invoke("delete_stash", { id: el.dataset.del }); lastRev = ""; refresh(); }
+        catch (e) { toast("删除未成功：" + e); }
+      });
     });
+    list.scrollTop = st0;
   }
 }
 
@@ -149,6 +192,26 @@ document.querySelectorAll(".seg-item").forEach((el) => el.onclick = () => {
   ensureToolbar();
   renderList(lastState);
 });
+
+// 两段式确认（webview 安全，不依赖 confirm()）：第一次点击武装 3 秒，第二次点击执行。
+// 计时器存在元素上并在重新武装时清除——否则旧计时器会提前解除新一轮武装。
+function armConfirm(el, label, fn) {
+  const disarm = () => {
+    el.dataset.arm = "";
+    el.textContent = el.dataset.orig || el.textContent;
+    if (el._armTimer) { clearTimeout(el._armTimer); el._armTimer = null; }
+  };
+  if (el.dataset.arm === "1") {
+    disarm();
+    fn();
+    return;
+  }
+  el.dataset.arm = "1";
+  el.dataset.orig = el.textContent;
+  el.textContent = label;
+  if (el._armTimer) clearTimeout(el._armTimer);
+  el._armTimer = setTimeout(disarm, 3000);
+}
 
 // config sheet
 const sheet = document.getElementById("sheet");
@@ -165,7 +228,11 @@ document.getElementById("closeConfig").onclick = () => {
   else sheet.classList.remove("show");
 };
 // 清空 lives in 配置 → 存储 now (moved out of the quick-paste toolrow)
-{ const ch = document.getElementById("clearHistoryBtn"); if (ch) ch.onclick = async () => { await invoke("clear_history"); lastRev = ""; refresh(); }; }
+{ const ch = document.getElementById("clearHistoryBtn"); if (ch) ch.onclick = async () => {
+  armConfirm(ch, "确认清空（含置顶）？", async () => {
+    try { await invoke("clear_history"); lastRev = ""; refresh(); } catch (e) { toast("清空失败：" + e); }
+  });
+}; }
 
 // ---- app-level keyboard shortcuts (any view, both windows; not gated by the clipboard
 // nav handler). ⌘W close settings / hide panel · ⌘, open settings (macOS standard) ·
@@ -248,7 +315,7 @@ function applyConfigUI() {
   const warn = document.getElementById("cfgWarn");
   if (!cfg.has_token || !cfg.has_group_key) {
     warn.style.display = "block";
-    warn.textContent = "尚未填好 token / group_key —— 同步不会工作。编辑配置文件 " + (cfg.cfg_path || "config.json") + " 后重启。";
+    warn.textContent = "尚未配置同步 — 到下方「配对」版块链接一台已有设备即可开始（密钥经加密握手传输，无需手改配置文件）。";
   } else warn.style.display = "none";
   const e2ee = document.getElementById("e2eeBadge");
   const e2eeSub = document.getElementById("e2eeSub");
@@ -274,7 +341,12 @@ function renderDevices() {
   let hidden = cfg.hidden_devices || [];
   // a removed device that came back ONLINE is a live device — un-remove it for good
   const revive = all.filter((d) => d.online && hidden.includes(d.device_id)).map((d) => d.device_id);
-  if (revive.length) { hidden = hidden.filter((x) => !revive.includes(x)); cfg.hidden_devices = hidden; patchCfg({ hidden_devices: hidden }); }
+  if (revive.length) {
+    hidden = hidden.filter((x) => !revive.includes(x));
+    // revive 不走 patchCfg（其失败回滚+重渲染会让 revive 再次发起保存形成重试环）——
+    // 直发即可：失败也无妨，下一次渲染天然再试（自愈语义）。renderDevices 是同步函数。
+    invoke("set_config", { patch: { hidden_devices: hidden } }).then(() => { cfg.hidden_devices = hidden; }).catch(() => {});
+  }
   const list = all.filter((d) => d.online || !hidden.includes(d.device_id));
   if (!list.length) {
     el.innerHTML = `<div class="row"><div class="row-main"><div class="row-sub">同账号 + 同 group_key 的设备会自动出现在这里。</div></div></div>`;
@@ -294,13 +366,26 @@ function renderDevices() {
     const id = b.dataset.delDev;
     const hid = (cfg.hidden_devices || []).filter((x) => x !== id);
     hid.push(id);
-    cfg.hidden_devices = hid;
-    await patchCfg({ hidden_devices: hid });
-    renderDevices();
-    toast("已从列表移除");
+    // 不预改 cfg：patchCfg 自己 assign 并负责失败回滚（预改会让 prev 快照到新值）
+    if (await patchCfg({ hidden_devices: hid })) {
+      renderDevices();
+      toast("已从列表移除");
+    } // 失败时 patchCfg 已回滚并提示——不再叠加「已移除」的假成功提示
   });
 }
-async function patchCfg(p) { Object.assign(cfg, p); try { await invoke("set_config", { patch: p }); } catch (e) { toast("保存失败：" + e); } }
+async function patchCfg(p) {
+  const prev = {};
+  for (const k of Object.keys(p)) prev[k] = cfg[k];
+  Object.assign(cfg, p);
+  try { await invoke("set_config", { patch: p }); return true; }
+  catch (e) {
+    // 失败回滚：后端是「先执行后落盘」，失败时什么也没生效——开关绝不说谎。
+    Object.assign(cfg, prev);
+    try { applyConfigUI(); } catch (_) {}
+    toast("保存失败：" + e);
+    return false;
+  }
+}
 function bindToggle(id, key) {
   document.getElementById(id).onclick = async () => {
     const v = !document.getElementById(id).classList.contains("on");
@@ -376,15 +461,23 @@ async function cancelHotkeyCapture() {
   hkRecording = false;
   const el = document.getElementById("hotkeyCap");
   if (el) el.classList.remove("recording");
-  try { await invoke("set_hotkey", { accel: cfg.hotkey || "CommandOrControl+Shift+V" }); } catch (e) {} // re-arm the previous binding
+  // re-arm the previous binding; a failure here must be audible (no silent hotkey-less state)
+  try { await invoke("set_hotkey", { accel: cfg.hotkey || "CommandOrControl+Shift+V" }); }
+  catch (e) { toast("快捷键恢复失败（当前无快捷键，请重新设置）：" + e); }
   renderHotkey();
 }
 async function commitHotkey(accel) {
   hkRecording = false;
   const el = document.getElementById("hotkeyCap");
   if (el) el.classList.remove("recording");
+  const prev = cfg.hotkey || "CommandOrControl+Shift+V";
   try { await invoke("set_hotkey", { accel }); cfg.hotkey = accel; toast("快捷键已更新 " + hotkeyGlyphs(accel).join("")); }
-  catch (e) { toast("设置失败：" + e); }
+  catch (e) {
+    // OS 级冲突等失败：回滚显示并重挂旧绑定；重挂也失败要如实说（当前无快捷键），
+    // 绝不留「快捷键静默失效」状态。
+    try { await invoke("set_hotkey", { accel: prev }); toast("设置失败（可能与其他应用冲突），已保留原快捷键：" + e); }
+    catch (e2) { toast("设置失败，原快捷键恢复也失败（当前无快捷键，请重新设置）：" + e2); }
+  }
   renderHotkey();
 }
 document.addEventListener("keydown", (e) => {
@@ -420,11 +513,12 @@ async function renderPairCode() {
 }
 {
   const pc = document.getElementById("pairCode");
-  if (pc) pc.onclick = () => {
+  if (pc) pc.onclick = async () => {
     if (pc.dataset.ok !== "1") return;
-    const r = document.createRange(); r.selectNodeContents(pc);
-    const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
-    toast("已选中配对码，按 ⌘C 复制");
+    // 配对码含 E2EE 根密钥：走 Rust 侧私密写入（macOS Concealed+Transient /
+    // Windows 排除监视），不进历史、不同步到其他设备、第三方剪贴板管理器也忽略。
+    try { await invoke("copy_secret_text", { text: pc.textContent }); toast("已复制配对码（私密模式：不进历史/不同步）"); }
+    catch (e) { toast("复制失败：" + e); }
   };
   const pi = document.getElementById("pairImport");
   if (pi) pi.onclick = async () => {
@@ -451,6 +545,13 @@ async function renderPairCode() {
   };
   const joinBtn = document.getElementById("pairJoinBtn");
   const joinStatus = document.getElementById("pairJoinStatus");
+  // 短码同样是私密写入：nameplate-secret 是 PAKE 口令，不该留在剪贴板历史/被同步。
+  if (codeEl) codeEl.onclick = async () => {
+    const t = (codeEl.textContent || "").trim();
+    if (!t) return;
+    try { await invoke("copy_secret_text", { text: t }); toast("已复制配对码（私密模式）"); }
+    catch (e) { toast("复制失败：" + e); }
+  };
   if (joinBtn) joinBtn.onclick = async () => {
     const code = (document.getElementById("pairJoinInput").value || "").trim();
     const dev = (document.getElementById("pairJoinDevice").value || "").trim();
@@ -536,17 +637,18 @@ document.getElementById("pin").onclick = togglePin;
 // drag-drop files into the stash
 async function handleDrop(paths) {
   if (!paths || !paths.length) { toast("拖入未识别到文件路径"); return; }
-  let n = 0, big = 0;
+  let n = 0, big = 0, lastErr = "";
   for (const p of paths) {
     try { await invoke("add_stash_path", { path: p }); n++; }
-    catch (err) { big++; }
+    catch (err) { big++; lastErr = String(err); }
   }
   if (n > 0) {
     if (tab !== "stash") document.querySelector('[data-tab="stash"]').click();
     lastRev = "";
-    toast("已加入收纳箱(" + n + ")");
+    toast("已加入收纳箱(" + n + ")" + (big > 0 ? "，" + big + " 个被跳过" : ""));
   } else if (big > 0) {
-    toast("添加失败（文件可能 >50MB）");
+    // 如实显示后端原因（超限 / 未配置 / 不可读），不再一律猜成「文件太大」
+    toast("添加失败：" + (lastErr || "未知原因"));
   }
 }
 function setDragHL(on) { const a = document.getElementById("app"); if (a) a.classList.toggle("dragover", !!on); }
@@ -601,7 +703,8 @@ function highlightSel() {
   if (selIndex >= 0 && cards[selIndex]) cards[selIndex].scrollIntoView({ block: "nearest" });
 }
 async function copyByKey(key, close, plain) {
-  try { await invoke(plain ? "copy_item_plain" : "copy_item", { key: Number(key) }); } catch (e) { return; }
+  try { await invoke(plain ? "copy_item_plain" : "copy_item", { key }); }
+  catch (e) { toast("复制失败：" + e); return; } // 静默失败是整类 bug 的根：全部要有声
   if (close) { try { await T.window.getCurrentWindow().hide(); } catch (e) {} }   // window vanishing IS the confirmation
   else { toast(plain ? "已复制（纯文本）" : "已复制到剪贴板"); }
 }
@@ -693,7 +796,7 @@ function nvRowHtml(r) {
     ? `<div class="nv-acts"><div class="nv-ab primary" data-dl="${esc(r.id)}">下载</div><div class="nv-ab" data-del="${esc(r.id)}">删除</div></div>`
     : `<div class="nv-acts"><div class="nv-ab primary" data-copy="${r.key}">复制</div><div class="nv-ab" data-pin="${r.key}">${r.pinned ? "取消置顶" : "📌 置顶"}</div></div>`;
   const rowAttr = r.type === "stash" ? `data-srow="${esc(r.id)}"` : `data-crow="${r.key}"`;
-  return `<div class="nv-it" ${rowAttr}>${nvBadge(r)}<div class="nv-mid"><div class="nv-t" title="${esc((r.title || "").slice(0, 500))}">${esc(r.title)}</div>${pv}<div class="nv-mt">${rel(r.ts)} · ${who}</div></div>${r.pinned ? '<div class="nv-pin">📌</div>' : ""}${acts}</div>`;
+  return `<div class="nv-it" ${rowAttr}>${nvBadge(r)}<div class="nv-mid"><div class="nv-t" title="${esc((r.title || "").slice(0, 500))}">${esc(r.title)}</div>${pv}<div class="nv-mt">${rel(r.ts)} · ${esc(who)}</div></div>${r.pinned ? '<div class="nv-pin">📌</div>' : ""}${acts}</div>`;
 }
 
 function nvUpdateCounts() {
@@ -724,12 +827,32 @@ function renderNvDevices() {
 
 function renderNotes() {
   const el = document.getElementById("nvList");
-  if (!el) return;
+  // notesview hidden (popover mode / settings sheet open): skip the full DOM rebuild AND
+  // the embedded <img> decode work — it re-renders from lastState on the next refresh
+  // after the layout flips back to window mode.
+  if (!el || el.offsetParent === null) return;
+  const st0 = el.scrollTop; // keep the user's scroll position across re-renders
   nvUpdateCounts();
   renderNvDevices();
   document.querySelectorAll("#nvSrcs .nv-src").forEach((x) => x.classList.toggle("active", x.dataset.f === nvFilter));
   const rows = nvRows();
-  if (!rows.length) { el.innerHTML = `<div class="nv-empty">没有内容</div>`; return; }
+  if (!rows.length) {
+    const unconfigured = !cfg.has_token || !cfg.has_group_key;
+    el.innerHTML = unconfigured ? `<div class="nv-empty">欢迎使用 Clipsync — 先链接你的第一台设备，剪贴板就开始同步了</div>` : `<div class="nv-empty">没有内容</div>`;
+    if (unconfigured) {
+      const cta = document.createElement("div");
+      cta.className = "mini";
+      cta.style.cssText = "margin:12px auto 0;display:inline-block;cursor:pointer;";
+      cta.textContent = "链接第一台设备 →";
+      cta.onclick = () => {
+        try { localStorage.setItem("focusSection", "pair"); } catch (_) {}
+        invoke("open_settings").catch(() => {});
+      };
+      const emptyEl = el.querySelector(".nv-empty");
+      if (emptyEl) emptyEl.appendChild(cta);
+    }
+    return;
+  }
   const showPin = (nvFilter === "all" || nvFilter === "pinned");
   let html = "";
   if (showPin) {
@@ -743,12 +866,19 @@ function renderNotes() {
     if (groups[g]) html += `<div class="nv-ghead">${g}</div>` + groups[g].map(nvRowHtml).join("");
   }
   el.innerHTML = html;
-  el.querySelectorAll("[data-copy]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); await invoke("copy_item", { key: Number(b.dataset.copy) }); toast("已复制到剪贴板"); });
-  el.querySelectorAll("[data-pin]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); await invoke("toggle_pin", { key: Number(b.dataset.pin) }); lastRev = ""; refresh(); });
+  el.querySelectorAll("[data-copy]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { await invoke("copy_item", { key: b.dataset.copy }); toast("已复制到剪贴板"); } catch (err) { toast("复制失败：" + err); } });
+  el.querySelectorAll("[data-pin]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { await invoke("toggle_pin", { key: b.dataset.pin }); lastRev = ""; refresh(); } catch (err) { toast("置顶失败：" + err); } });
   el.querySelectorAll("[data-dl]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { const p = await invoke("download_stash", { id: b.dataset.dl }); toast("已保存到 " + p); } catch (err) { toast("下载失败：" + err); } });
-  el.querySelectorAll("[data-del]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); await invoke("delete_stash", { id: b.dataset.del }); lastRev = ""; refresh(); });
-  el.querySelectorAll("[data-crow]").forEach((row) => row.onclick = async () => { await invoke("copy_item", { key: Number(row.dataset.crow) }); toast("已复制到剪贴板"); });
+  el.querySelectorAll("[data-del]").forEach((b) => b.onclick = async (e) => {
+    e.stopPropagation();
+    armConfirm(b, "确认删除？", async () => {
+      try { await invoke("delete_stash", { id: b.dataset.del }); lastRev = ""; refresh(); }
+      catch (err) { toast("删除未成功：" + err); }
+    });
+  });
+  el.querySelectorAll("[data-crow]").forEach((row) => row.onclick = async () => { try { await invoke("copy_item", { key: row.dataset.crow }); toast("已复制到剪贴板"); } catch (err) { toast("复制失败：" + err); } });
   el.querySelectorAll("[data-srow]").forEach((row) => row.onclick = async () => { try { const p = await invoke("download_stash", { id: row.dataset.srow }); toast("已保存到 " + p); } catch (err) { toast("下载失败：" + err); } });
+  el.scrollTop = st0;
 }
 
 // one-time: wire sidebar filter clicks (delegated — device rows render dynamically from
@@ -765,12 +895,24 @@ function renderNotes() {
   if (nvs) nvs.oninput = (e) => { search = e.target.value; renderNotes(); };
 })();
 
-// revision-gated polling: cheap get_revision each tick; only re-render on change
+// revision-gated polling: cheap get_revision each tick; only re-render on change.
+// lastRev commits ONLY after a successful refresh (a transient get_state failure then
+// retries next tick instead of stalling forever); single-flight so the interval and the
+// visibilitychange burst can't interleave/out-order refreshes.
+let tickRunning = false;
 async function tick() {
-  let rev;
-  try { rev = await invoke("get_revision"); } catch (e) { return; }
-  if (rev !== lastRev) { lastRev = rev; await refresh(); }
+  if (document.hidden || tickRunning) return; // 窗口不可见时暂停轮询（省电）；visible 时立即补一次
+  tickRunning = true;
+  try {
+    let rev;
+    try { rev = await invoke("get_revision"); } catch (e) { return; }
+    if (rev !== lastRev) {
+      const ok = await refresh();
+      if (ok) lastRev = rev;
+    }
+  } finally { tickRunning = false; }
 }
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { lastRev = ""; tick(); } });
 
 // boot
 if (IS_SETTINGS) {
@@ -793,6 +935,15 @@ if (IS_SETTINGS) {
   if (IS_SETTINGS) {
     try { applyConfigUI(); } catch (e) { console.error(e); }
     sheet.classList.add("show");
+    // 首启 CTA 等外部入口带来的版块定位：滚动到目标配置版块（默认在配对上）
+    try {
+      const fs = localStorage.getItem("focusSection");
+      if (fs) {
+        localStorage.removeItem("focusSection");
+        const sec = document.querySelector(`.cfg-sec[data-sec="${fs}"]`);
+        if (sec) sec.scrollIntoView({ block: "start" });
+      }
+    } catch (_) {}
   }
 })();
 if (!IS_SETTINGS) {

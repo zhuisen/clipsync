@@ -2,7 +2,7 @@
 
 跨设备端到端加密剪贴板同步 App（macOS + Windows）。菜单栏/托盘常驻、纯 VPS relay、强制 E2EE、文本 + 图片 + 共享文件。
 
-状态：**可用**（最新 **v0.3.0**）。Tauri 2 GUI + Rust 同步引擎；macOS `.dmg` / Windows NSIS 安装器见 [Releases](https://github.com/zhuisen/clipsync/releases)。
+状态：**可用**（最新 **v0.4.0**）。Tauri 2 GUI + Rust 同步引擎；macOS `.dmg` / Windows NSIS 安装器见 [Releases](https://github.com/zhuisen/clipsync/releases)。
 
 ## 功能
 - **剪贴板历史**：文本 + 图片；置顶（豁免保留上限 + 自动清理）、搜索、移到顶去重、重启持久化、RTF 富文本保留、键盘导航（↑↓ 选择 / Enter 复制 / Shift+Enter 纯文本 / ⌘·Ctrl+1–9 / Esc 收起）。
@@ -38,7 +38,7 @@ Rust workspace（2 crate）+ 1 个 Go relay。GUI app **内嵌**同步引擎（�
 - macOS：右键 Clipsync.app → 打开（或 `xattr -dr com.apple.quarantine /Applications/Clipsync.app`）。
 - Windows：SmartScreen「更多信息」→「仍要运行」。
 
-配置：首启用**配对码**从已有设备导入；或编辑 `config.json`（macOS `~/.config/clipsync/`，Windows `%USERPROFILE%\.config\clipsync\`）。同一 `account` + `group_key` + `relay` 的设备自动互通；各机 `device` 名必须**不同**（device_id = blake3(device 名)，同名会互相忽略）。
+配置：首启用**配对码**从已有设备导入；或编辑 `config.json`（macOS `~/.config/clipsync/`，Windows `%USERPROFILE%\.config\clipsync\`）。同一 `account` + `group_key` + `relay` 的设备自动互通；设备身份为首启生成并持久化的随机 UUID（`device_uuid` 字段），`device` 名只是花名册显示名——建议各机不同名以便辨认。
 
 「关于」页的检查更新需本机装有 [`gh`](https://cli.github.com/) 并 `gh auth login`（私有仓库用你的现有登录，无需单独 token）；未安装/未登录时降级为浏览器打开 releases 页。
 

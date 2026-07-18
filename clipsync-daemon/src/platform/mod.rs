@@ -75,4 +75,22 @@ pub trait Clipboard: Send + Sync {
     fn write_rich(&self, text: &str, _rtf: Option<&str>, write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
         self.write_text(text, write_token, expected_change)
     }
+    /// Write text tagged as PRIVATE/momentary, using the password-manager exclusion
+    /// signals: macOS org.nspasteboard.ConcealedType+TransientType; Windows
+    /// ExcludeClipboardContentFromMonitorProcessing + CanIncludeInClipboardHistory=0 +
+    /// CanUploadToCloudClipboard=0. Our own engine's snapshot marks such content
+    /// concealed/transient and SKIPS it — so a secret the app itself places on the
+    /// clipboard (the offline pair code, which carries the E2EE group_key) never enters
+    /// history or gets synced to other devices, and third-party clipboard managers that
+    /// honor the same signals ignore it too. No CAS: this is a user-initiated "copy"
+    /// button, clobbering the clipboard is the intent.
+    ///
+    /// ALL real backends MUST override this — the default is a DEGRADED fallback (plain
+    /// write with NO privacy guarantee: the content will be seen by the engine as an
+    /// ordinary clip unless the loop guard happens to catch it), kept only so the trait
+    /// stays object-safe for test doubles that don't exercise the private path.
+    fn write_concealed_text(&self, text: &str) -> WriteOutcome {
+        let cc = self.change_count();
+        self.write_text(text, [0u8; 16], cc)
+    }
 }

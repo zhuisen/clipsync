@@ -76,11 +76,16 @@ fn decode_png(png: &[u8]) -> Option<image::RgbaImage> {
 ///   DEFINED, so alpha-aware apps render transparency correctly (transparency preserved).
 /// - `.1` = CF_DIB (32bpp BI_RGB) with alpha composited over white + forced opaque, so
 ///   apps that read CF_DIB and honor the "undefined" 4th byte still get a VISIBLE image.
+/// The decoded RGBA plane is dropped after the V5 build (C2): a 64 MP image then peaks at
+/// ~512 MB (v5 + fallback) instead of ~768 MB (rgba + both DIBs).
 ///
 /// Returns None on decode failure / decompression bomb / degenerate size.
 pub fn png_to_clipboard_dibs(png: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let rgba = decode_png(png)?;
-    Some((rgba_to_dibv5(&rgba), rgba_to_dib_opaque(&rgba)))
+    let v5 = rgba_to_dibv5(&rgba);
+    drop(rgba); // free the decoded plane before building the fallback (peak-memory win)
+    let opaque = dibv5_to_dib_opaque(&v5);
+    Some((v5, opaque))
 }
 
 /// CF_DIBV5: BITMAPV5HEADER (124B) + BI_BITFIELDS + RGBA masks; bottom-up BGRA, real alpha.
@@ -124,14 +129,19 @@ fn rgba_to_dibv5(rgba: &image::RgbaImage) -> Vec<u8> {
     out
 }
 
-/// CF_DIB fallback: 32bpp BI_RGB, bottom-up, alpha composited over white + forced 255.
-fn rgba_to_dib_opaque(rgba: &image::RgbaImage) -> Vec<u8> {
-    let (w, h) = (rgba.width(), rgba.height());
-    let row_bytes = w as usize * 4;
-    let mut out = Vec::with_capacity(40 + row_bytes * h as usize);
+/// CF_DIB fallback built FROM the V5 pixels (no second decode, no live RGBA plane):
+/// 32bpp BI_RGB, bottom-up, alpha composited over white + forced 255. The 32bpp BI_RGB
+/// pixel layout is byte-identical to DIBV5's (B,G,R,A bottom-up), so this is a pure
+/// per-pixel blend over the existing buffer.
+fn dibv5_to_dib_opaque(v5: &[u8]) -> Vec<u8> {
+    let px = &v5[124..]; // skip BITMAPV5HEADER (124 bytes, built by rgba_to_dibv5)
+    let w = i32::from_le_bytes(v5[4..8].try_into().unwrap());
+    let h = i32::from_le_bytes(v5[8..12].try_into().unwrap());
+    let row_bytes = (w as usize) * 4;
+    let mut out = Vec::with_capacity(40 + px.len());
     out.extend_from_slice(&40u32.to_le_bytes()); // biSize (BITMAPINFOHEADER)
-    out.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
-    out.extend_from_slice(&(h as i32).to_le_bytes()); // biHeight (+ = bottom-up)
+    out.extend_from_slice(&w.to_le_bytes()); // biWidth
+    out.extend_from_slice(&h.to_le_bytes()); // biHeight (+ = bottom-up)
     out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
     out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
     out.extend_from_slice(&BI_RGB.to_le_bytes()); // biCompression
@@ -140,18 +150,15 @@ fn rgba_to_dib_opaque(rgba: &image::RgbaImage) -> Vec<u8> {
     out.extend_from_slice(&2835i32.to_le_bytes()); // biYPelsPerMeter
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
-    for y in (0..h).rev() {
-        for x in 0..w {
-            let p = rgba.get_pixel(x, y).0; // [R, G, B, A]
-            let a = p[3] as u32;
-            // composite over white so transparent regions don't render as a hole in
-            // apps that (nonstandardly) honor the CF_DIB 4th byte; store fully opaque.
-            let blend = |c: u8| (((c as u32) * a + 255 * (255 - a) + 127) / 255) as u8;
-            out.push(blend(p[2])); // B
-            out.push(blend(p[1])); // G
-            out.push(blend(p[0])); // R
-            out.push(255); // A = opaque
-        }
+    for p in px.chunks_exact(4) {
+        let (b, g, r, a) = (p[0], p[1], p[2], p[3] as u32);
+        // composite over white so transparent regions don't render as a hole in
+        // apps that (nonstandardly) honor the CF_DIB 4th byte; store fully opaque.
+        let blend = |c: u8| (((c as u32) * a + 255 * (255 - a) + 127) / 255) as u8;
+        out.push(blend(b)); // B
+        out.push(blend(g)); // G
+        out.push(blend(r)); // R
+        out.push(255); // A = opaque
     }
     out
 }
