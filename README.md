@@ -61,4 +61,6 @@ go -C clipsync-relay build -o clipsync-relay .
 `clipsync-relay` 部署在 VPS，systemd 常驻，监听 `:9099`。当前为 `ws://`（内容已 E2EE，relay 只见密文，明文仅暴露元数据）；生产建议套 Caddy + 域名出 `wss://`。详见 `vps-deploy` runbook。
 
 ## 已知边界 / 未做
-代码签名 / 公证（首启 Gatekeeper / SmartScreen 提示）· relay TLS(wss) · 大文件分块 · stash TTL · OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对（当前短码文本）· 设备列表为本地隐藏（非 relay 级 forget，跨设备不同步）· 早期 `docs/` 提到的 tusd / SQLite / Caddy 是规划项，当前 relay 是单一内存 WS hub。
+代码签名 / 公证（首启 Gatekeeper / SmartScreen 提示）· relay TLS(wss)（relay 二进制默认 ws://，wss 靠反代）· OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对（当前短码文本）· 设备列表为本地隐藏（非 relay 级 forget，跨设备不同步）· 早期 `docs/` 提到的 tusd / SQLite / Caddy 是规划项，当前 relay 是单一内存 WS hub。
+
+> 已落地（早期列为未做）：大文件 256KB 分块上传（v0.3.3，**v0.4.0+ 可断点续传**，扛住中途重连）· stash chunk-set TTL + 每账号配额（v0.4.0）。

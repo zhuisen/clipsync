@@ -83,7 +83,8 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 ## relay（`clipsync-relay`，Go）
 
 - 内存态 `account` 房间：`conns` + `stash` + `devices`（device_id → presence）。
-- 收 `hello` 加入房间、广播 `Devices`；收 `event` 广播给同房间所有连接（**含发送者**）+ 回 `Ack`；维护 cursor + last-clip 快照（新设备进来补发）；stash 转发 + 快照。
+- 收 `hello` 加入房间、广播 `Devices`；收 `event` 广播给同房间所有连接（**含发送者**）+ 回 `Ack`；维护 cursor + last-clip 快照（新设备进来补发）。
+- **stash（收纳箱）**：大文件走 v2 二进制分块帧（`[ver][id][seq][total][origin][nonce][ct]`，relay 只读路由头不解密），按 `seq` 去重、集齐所有 seq 才回 `stash_ack`、新设备进房补发部分重放；转发用 `deliverLossy`（慢消费者不拖慢上传）。每账号有 **字节 + 条数配额**（`maxChunkBytesPerAccount` / `maxChunkSetsPerAccount`，最旧的完成件先淘汰）+ **chunk-set TTL**（未完成上传闲置淘汰、完成件 7 天保留）+ origin 所有权绑定（防 slot-squatting）。
 - 设备名册随进程生命周期累积（在线/离线都留），**relay 重启即清空**。
 - 只解析路由所需字段，**从不解密内容**。
 
@@ -96,6 +97,10 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
    → 对端 apply_event: LWW 比较（输家进 history 不写剪贴板）→ write_rich 写本地剪贴板
       ↳ current_content_fp + image_fp 防回环；3s grace 保护本机刚复制内容；WriteOutcome 三态
 ```
+
+> **Bundle plaintext**：`image/png` 内容走**二进制打包**（`BUNDLE_BIN_V1`，非 base64-in-JSON），wire 体积从 ~1.78x 降到 ~1.33x；文本仍 JSON，读取端按首字节嗅探兼容旧 JSON。
+
+**收纳箱上传（客户端，可断点续传）**：`AddStash` 登记进 `State.uploads` journal（非一次性 detached 任务），由 select-loop 内的**协作式 pump** 分块下发——每 tick 限量 + 预留写队列空位（`WRITER_QUEUE_RESERVE`），确保上传期间 ping/pong/clip 永不被大文件饿死（否则会误触 30s writer-stall / 40s liveness watchdog 而中途重连、把上传切成半截）。writer 每 feed 一帧 bump 计数，drain 进度即刻刷新 liveness + 清 stall 标（满而在 drain 的队列=健康背压，不是死链）。每次(重)连把每个上传 **rewind 到 seq 0 幂等重发**（relay 按 seq 去重），`stash_ack` 退休 journal 条目；超 `MAX_UPLOAD_ATTEMPTS` 次重连或 `UPLOAD_DEADLINE` 未 ack 才标 Failed。**一次 relay 重连不再摧毁进行中的上传**。
 
 ## 构建 / 部署拓扑
 
@@ -110,4 +115,4 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 
 ## 已知边界 / 未做
 
-macOS 公证（notarization；本地稳定自签已做，见构建表）· Windows 签名 / SmartScreen · relay TLS(wss)（当前 ws；**hello 帧含 relay token 明文上行**，内容 E2EE 但 token/完整性/元数据未保护）· relay token 硬编码默认 `testtoken`（部署应换随机值）· config.json/history.json 落盘（Unix 创建即 0600 原子写；history.json 仍明文，静态加密未做）· 通用文件/虚拟文件剪贴板（stash 已按 256KB chunk 分块传输，普通文件粘贴未做）· stash TTL / 配额（当前 relay 内存无界）· OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对（当前短码文本）· 设备移除为本地隐藏（非 relay 级 forget）· 引擎宿主 API（无 stop/reconfigure，状态靠轮询；抽成 Snapslate helper 的前置）· 早期 `docs/` 提到的 tusd / SQLite / Caddy 是规划项，当前 relay 是单一内存 WS hub。
+macOS 公证（notarization；本地稳定自签已做，见构建表）· Windows 签名 / SmartScreen · relay TLS(wss)（当前 ws；**hello 帧含 relay token 明文上行**，内容 E2EE 但 token/完整性/元数据未保护）· relay token 硬编码默认 `testtoken`（部署应换随机值）· config.json/history.json 落盘（Unix 创建即 0600 原子写；history.json 仍明文，静态加密未做）· 通用文件/虚拟文件剪贴板（stash 已按 256KB chunk 分块传输，普通文件粘贴未做）· stash 配额/TTL 已上（chunk 上传每账号字节+条数上限 + chunk-set TTL，见 relay 节；legacy whole-item stash 路径的更细粒度淘汰待完善）· OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对（当前短码文本）· 设备移除为本地隐藏（非 relay 级 forget）· 引擎宿主 API（无 stop/reconfigure，状态靠轮询；抽成 Snapslate helper 的前置）· 早期 `docs/` 提到的 tusd / SQLite / Caddy 是规划项，当前 relay 是单一内存 WS hub。

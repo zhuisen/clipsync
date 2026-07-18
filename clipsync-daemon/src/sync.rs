@@ -110,6 +110,28 @@ fn writer_stall_expired(since: Option<std::time::Instant>, now: std::time::Insta
     since.is_some_and(|s| now.checked_duration_since(s).is_some_and(|d| d > WRITER_STALL_TIMEOUT))
 }
 
+/// A rising writer-fed count proves the link is DRAINING (alive): refresh the liveness clock
+/// and clear any stall mark so a full-but-draining queue (a bulk stash upload) is never
+/// mistaken for a half-open link — the false-positive that used to reconnect mid-upload and
+/// kill it. A genuinely dead link stops feeding → count freezes → liveness_expired still fires.
+/// Pure + testable; returns whether progress was observed since `last_fed`.
+fn note_writer_progress(
+    fed_now: u64,
+    last_fed: &mut u64,
+    last_rx: &mut std::time::Instant,
+    stalled: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if fed_now != *last_fed {
+        *last_fed = fed_now;
+        *last_rx = now;
+        *stalled = None;
+        true
+    } else {
+        false
+    }
+}
+
 /// Outcome of one try_send to the writer — every handoff in the session loop must handle
 /// all three uniformly (Full = maybe-backpressure, Closed = dead link NOW). Refused is the
 /// overflow path of enqueue_stash_del: the delete was NOT accepted at all (no tombstone,
@@ -264,9 +286,42 @@ fn set_conn(flags: &Option<Flags>, v: u32) {
 /// Max size of a single stash (收纳箱) item. Single source of truth — the Tauri
 /// UI references this same constant so the pre-send check can't drift.
 pub const MAX_STASH_BYTES: usize = 50 * 1024 * 1024;
-/// If the relay's stash_ack hasn't flipped an upload to Synced within this window, the sender
-/// stops showing "Uploading" and marks it Failed (retriable) instead of hanging forever.
-const UPLOAD_ACK_TIMEOUT_SECS: u64 = 90;
+/// A journaled stash upload resends every chunk on each (re)connect (the relay dedups by
+/// seq, so a full resend is idempotent) and is declared Failed only after this many reconnect
+/// cycles without a stash_ack — enough to ride out a flaky link, bounded so a truly doomed
+/// upload doesn't retry forever. Replaces the old one-shot upload that died with its session.
+const MAX_UPLOAD_ATTEMPTS: u32 = 8;
+/// Wall-time backstop (monotonic): an upload with no stash_ack within this budget is Failed
+/// even if the link never dropped (e.g. the relay silently never completes the set), so the
+/// item can't sit "上传中" forever. Replaces the old fixed 90s hard-fail.
+const UPLOAD_DEADLINE: Duration = Duration::from_secs(300);
+/// Concurrent in-flight uploads kept in the resume journal. Each holds its raw bytes (up to
+/// MAX_STASH_BYTES) for idempotent resend, so this bounds worst-case journal memory.
+const MAX_PENDING_UPLOADS: usize = 4;
+/// Chunks the upload pump hands to the writer per 250 ms poll tick — caps burst work.
+const UPLOAD_CHUNKS_PER_TICK: u32 = 8;
+/// Free slots kept reserved in the 16-slot writer queue: the upload pump stops enqueuing
+/// once capacity drops to this, so pings / pongs / clips ALWAYS keep a path out mid-upload.
+/// This is the direct fix for the ping-starvation that tripped the stall/liveness watchdogs
+/// and reconnected mid-upload — killing it (relay saw a truncated chunk prefix, never acked).
+const WRITER_QUEUE_RESERVE: usize = 6;
+
+/// One in-flight stash upload, journaled so it survives a mid-flight reconnect. `bytes` is the
+/// whole item (re-chunked on demand); `next_seq` is the next chunk to hand the writer THIS
+/// session and is rewound to 0 on every (re)connect (idempotent full resend — the relay dedups
+/// by seq). Retired by the relay's stash_ack; Failed after MAX_UPLOAD_ATTEMPTS / UPLOAD_DEADLINE.
+struct PendingUpload {
+    id: [u8; 16],
+    id_hex: String,
+    name: String,
+    mime: String,
+    created_ms: u64,
+    bytes: Vec<u8>,
+    total: u32,
+    next_seq: u32,
+    attempts: u32,
+    started: std::time::Instant,
+}
 /// Plaintext bytes per stash chunk (protocol-v2). Small frames let clip/ping
 /// interleave between chunks in the writer task — no head-of-line stall, no PONG
 /// starvation, and no big single-frame CPU spike.
@@ -329,6 +384,101 @@ fn remove_stash(stash: &Option<Stash>, id: &str) {
             v.retain(|e| e.id != id);
         }
     }
+}
+
+/// Hand journaled stash-upload chunks to the writer, bounded per tick and reserving queue
+/// headroom (WRITER_QUEUE_RESERVE) so a bulk upload never starves pings/pongs/clips. Advances
+/// each upload's `next_seq`; a fully-enqueued upload just waits for its stash_ack (or a
+/// reconnect rewind). Returns true iff the writer channel is gone (caller reconnects). This
+/// cooperative pump replaces the old detached upload task that was destroyed by any reconnect.
+fn pump_uploads(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<Message>, stash: &Option<Stash>) -> bool {
+    let mut budget = UPLOAD_CHUNKS_PER_TICK;
+    let mut i = 0;
+    while i < st.uploads.len() {
+        if budget == 0 {
+            break;
+        }
+        // Leave headroom in the bounded queue so latency-sensitive frames (ping/pong/clip)
+        // are never starved behind a bulk upload — the starvation that used to trip the
+        // 30s stall / 40s liveness watchdogs and reconnect mid-upload, killing it.
+        if out_tx.capacity() <= WRITER_QUEUE_RESERVE {
+            break;
+        }
+        let seq = st.uploads[i].next_seq;
+        let total = st.uploads[i].total;
+        if seq >= total {
+            i += 1; // fully handed to the writer this session; await stash_ack
+            continue;
+        }
+        let lo = seq as usize * STASH_CHUNK_BYTES;
+        let frame = {
+            let up = &st.uploads[i];
+            let hi = ((seq as usize + 1) * STASH_CHUNK_BYTES).min(up.bytes.len());
+            build_stash_chunk(
+                &st.device_id,
+                &st.keys.k_clip,
+                &up.id,
+                seq,
+                total,
+                &up.name,
+                &up.mime,
+                up.created_ms,
+                &up.bytes[lo..hi],
+            )
+        };
+        match frame {
+            None => {
+                // Chunk encryption failed — abandon this upload as Failed (retriable).
+                let id_hex = st.uploads[i].id_hex.clone();
+                fail_if_uploading(stash, &id_hex);
+                st.uploads.remove(i);
+            }
+            Some(f) => match writer_try_send(out_tx, Message::Binary(f), &mut st.writer_stalled_since) {
+                WriterSend::Ok => {
+                    st.uploads[i].next_seq += 1;
+                    budget -= 1;
+                }
+                WriterSend::Full => break, // capacity guard should prevent this; retry next tick
+                WriterSend::Closed => return true,
+                WriterSend::Refused => {}
+            },
+        }
+    }
+    false
+}
+
+/// On every (re)connect, rewind each journaled upload to seq 0 (idempotent full resend — the
+/// relay dedups by seq) and charge one reconnect attempt; an upload that has burned
+/// MAX_UPLOAD_ATTEMPTS reconnects without a stash_ack is declared Failed. This is what makes a
+/// stash upload survive a mid-flight reconnect instead of being lost as a truncated prefix.
+fn resume_uploads_on_reconnect(st: &mut State, stash: &Option<Stash>) {
+    st.uploads.retain(|up| {
+        if up.attempts >= MAX_UPLOAD_ATTEMPTS {
+            fail_if_uploading(stash, &up.id_hex);
+            warn!("stash upload {} gave up after {MAX_UPLOAD_ATTEMPTS} reconnects", up.id_hex);
+            false
+        } else {
+            true
+        }
+    });
+    for up in st.uploads.iter_mut() {
+        up.attempts += 1;
+        up.next_seq = 0;
+    }
+}
+
+/// Backstop sweep: an upload with no stash_ack within UPLOAD_DEADLINE is Failed even if the
+/// link never dropped (the reconnect counter only advances on reconnects). Monotonic-clocked.
+fn expire_stale_uploads(st: &mut State, stash: &Option<Stash>, now: std::time::Instant) {
+    st.uploads.retain(|up| {
+        if now.duration_since(up.started) > UPLOAD_DEADLINE {
+            fail_if_uploading(stash, &up.id_hex);
+            warn!("stash upload {} timed out after {UPLOAD_DEADLINE:?} without ack", up.id_hex);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 fn push_history(hist: &Option<History>, mut item: HistoryItem, cap: usize, autoclean_7d: bool) {
@@ -736,8 +886,13 @@ struct State {
     pending_barrier: Vec<(u64, ClipEvent)>,
     /// Last time any frame arrived from the relay — the liveness watchdog input. MONOTONIC
     /// (std::time::Instant): a wall-clock jump (NTP/manual set) must not be able to freeze
-    /// or fast-forward the half-open detection.
+    /// or fast-forward the half-open detection. Also refreshed by writer DRAIN progress: a
+    /// full-but-draining queue during a big upload is a live link, not a half-open one.
     last_rx: std::time::Instant,
+    /// In-flight stash uploads, journaled so they survive a mid-flight reconnect (rewound to
+    /// seq 0 and resent — the relay dedups by seq). Retired by stash_ack; Failed after
+    /// MAX_UPLOAD_ATTEMPTS reconnects or UPLOAD_DEADLINE. Bounded by MAX_PENDING_UPLOADS.
+    uploads: Vec<PendingUpload>,
 }
 
 impl State {
@@ -861,6 +1016,7 @@ pub async fn run(
         barrier_had_rejections: false,
         pending_barrier: Vec::new(),
         last_rx: std::time::Instant::now(),
+        uploads: Vec::new(),
     };
 
     let mut cmd_rx = cmd_rx;
@@ -922,6 +1078,13 @@ pub async fn run(
         // as the small queue doesn't fill, which chunking keeps true by sending small
         // frames). The task is scoped to this session: dropped + aborted on disconnect.
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Message>(16);
+        // Monotonic count of frames the writer has fed to the socket. A rising count proves
+        // the link is ALIVE and DRAINING — so a full-but-draining queue during a big upload is
+        // healthy backpressure, not a half-open link. The session loop reads this to refresh
+        // liveness + clear the stall mark, which stops a bulk upload self-inflicting a
+        // reconnect (the root cause of "收纳箱上传失败": a truncated chunk prefix, never acked).
+        let writer_fed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let writer_fed_task = writer_fed.clone();
         let writer = tokio::spawn(async move {
             while let Some(m) = out_rx.recv().await {
                 // Feed this frame, then greedily drain any others already queued and feed them
@@ -933,12 +1096,14 @@ pub async fn run(
                 if write.feed(m).await.is_err() {
                     break;
                 }
+                writer_fed_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 loop {
                     match out_rx.try_recv() {
                         Ok(next) => {
                             if write.feed(next).await.is_err() {
                                 return;
                             }
+                            writer_fed_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         Err(_) => break, // queue drained (or sender gone -> outer recv ends next)
                     }
@@ -954,6 +1119,13 @@ pub async fn run(
         let session_start = now_ms();
         st.last_rx = std::time::Instant::now();
         st.writer_stalled_since = None;
+        // Writer drain-progress high-water mark for THIS session (see writer_fed): the poll
+        // tick compares against it to treat a draining writer as proof-of-life.
+        let mut last_writer_fed: u64 = 0;
+        // Resume in-flight stash uploads across this (re)connect (rewind to seq 0; charge the
+        // reconnect attempt; Failed after MAX_UPLOAD_ATTEMPTS) so a reconnect no longer
+        // destroys a partial upload — the relay already holds the earlier chunks and dedups.
+        resume_uploads_on_reconnect(&mut st, &stash);
         // Every unacked event becomes eligible for the resend tick (first tick fires
         // immediately): retried until the relay's Ack retires it — never truncated by a
         // full queue, never blocking the session.
@@ -985,6 +1157,19 @@ pub async fn run(
                     }
                 }
                 _ = poll.tick() => {
+                    // Writer drain progress = the link is alive and a full-but-draining queue is
+                    // healthy backpressure (a bulk stash upload), NOT a half-open link: refresh
+                    // liveness and clear any stall mark so the 40s/30s watchdogs don't false-fire
+                    // and reconnect mid-upload. A genuinely dead link stops feeding -> the count
+                    // freezes -> liveness_expired still fires correctly after LIVENESS_TIMEOUT_MS.
+                    let fed = writer_fed.load(std::sync::atomic::Ordering::Relaxed);
+                    note_writer_progress(fed, &mut last_writer_fed, &mut st.last_rx, &mut st.writer_stalled_since, std::time::Instant::now());
+                    // Drive resumable stash uploads (bounded per tick + reserves queue headroom
+                    // for pings/clips). Closed writer -> reconnect (its journal survives; resent).
+                    if pump_uploads(&mut st, &out_tx, &stash) {
+                        warn!("writer gone during upload; reconnecting");
+                        break;
+                    }
                     // Persist the anti-replay watermark (~4s cadence, only when advanced).
                     st.wm_ticks = st.wm_ticks.wrapping_add(1);
                     if st.wm_ticks >= 16 && st.wm_dirty {
@@ -1054,7 +1239,12 @@ pub async fn run(
                     if dead { warn!("writer gone; reconnecting"); break; }
                 }
                 _ = watchdog.tick() => {
-                    if liveness_expired(st.last_rx, std::time::Instant::now()) {
+                    let now = std::time::Instant::now();
+                    // Backstop: fail an upload that has had no stash_ack within UPLOAD_DEADLINE
+                    // even if the link never dropped (the attempt counter only advances on
+                    // reconnects), so it can't sit "上传中" forever.
+                    expire_stale_uploads(&mut st, &stash, now);
+                    if liveness_expired(st.last_rx, now) {
                         warn!("no inbound frame for >{LIVENESS_TIMEOUT_MS}ms — half-open link, reconnecting");
                         break;
                     }
@@ -1064,43 +1254,39 @@ pub async fn run(
                         Some(EngineCmd::AddStash { name, mime, bytes }) => {
                             if bytes.len() > MAX_STASH_BYTES {
                                 warn!("stash item too large ({} bytes), skipped", bytes.len());
+                            } else if st.uploads.len() >= MAX_PENDING_UPLOADS {
+                                // Too many concurrent uploads: show the item Failed so the user
+                                // retries once the in-flight ones drain, never silently drop it.
+                                let id_hex = to_hex(&crypto::random_bytes::<16>());
+                                put_stash(&stash, StashEntry { id: id_hex, name, mime, bytes, origin: st.device_hex.clone(), ts_ms: now_ms(), status: StashStatus::Failed });
+                                warn!("too many in-flight stash uploads (>{MAX_PENDING_UPLOADS}); item shown Failed (retriable)");
                             } else {
                                 let id = crypto::random_bytes::<16>();
                                 let id_hex = to_hex(&id);
-                                // Optimistic local insert (Uploading) so the item shows
-                                // instantly; the relay's stash_ack on the final chunk flips
-                                // it to Synced, a send error flips it to Failed.
+                                let total = ((bytes.len() + STASH_CHUNK_BYTES - 1) / STASH_CHUNK_BYTES).max(1) as u32;
+                                // Optimistic local insert (Uploading) so the item shows instantly;
+                                // the relay's stash_ack retires the journal entry + flips Synced.
                                 put_stash(&stash, StashEntry { id: id_hex.clone(), name: name.clone(), mime: mime.clone(), bytes: bytes.clone(), origin: st.device_hex.clone(), ts_ms: now_ms(), status: StashStatus::Uploading });
-                                // Chunk + send in a DETACHED task so the select loop keeps
-                                // polling read.next(): the writer task drains 1 MiB chunks
-                                // concurrently and clip/ping interleave between them (no HOL,
-                                // no PONG starvation, no big single-frame CPU spike).
-                                let producer = out_tx.clone();
-                                let (k_clip, dev_id) = (st.keys.k_clip, st.device_id);
-                                let stash_h = stash.clone();
-                                let created_ms = now_ms(); // one timestamp for the whole item, on every chunk
-                                tokio::spawn(async move {
-                                    let total = ((bytes.len() + STASH_CHUNK_BYTES - 1) / STASH_CHUNK_BYTES).max(1) as u32;
-                                    for seq in 0..total {
-                                        let lo = seq as usize * STASH_CHUNK_BYTES;
-                                        let hi = ((seq as usize + 1) * STASH_CHUNK_BYTES).min(bytes.len());
-                                        match build_stash_chunk(&dev_id, &k_clip, &id, seq, total, &name, &mime, created_ms, &bytes[lo..hi]) {
-                                            Some(f) => {
-                                                if producer.send(Message::Binary(f)).await.is_err() {
-                                                    set_stash_status(&stash_h, &id_hex, StashStatus::Failed);
-                                                    return;
-                                                }
-                                            }
-                                            None => { set_stash_status(&stash_h, &id_hex, StashStatus::Failed); return; }
-                                        }
-                                    }
-                                    // Upload ACK timeout: the relay's stash_ack (via the read loop) flips us to
-                                    // Synced once all chunks land. If it never arrives — a dropped chunk, a dead
-                                    // link, or an old relay that ignores binary frames — don't sit at "Uploading"
-                                    // forever; flag Failed so the item is visibly retriable.
-                                    tokio::time::sleep(Duration::from_secs(UPLOAD_ACK_TIMEOUT_SECS)).await;
-                                    fail_if_uploading(&stash_h, &id_hex); // no-op if a stash_ack already flipped it Synced
+                                // Journal the upload (NOT a detached task): the cooperative pump
+                                // streams its chunks with backpressure + queue headroom, and a
+                                // reconnect resumes it from seq 0 instead of destroying it.
+                                st.uploads.push(PendingUpload {
+                                    id,
+                                    id_hex,
+                                    name,
+                                    mime,
+                                    created_ms: now_ms(), // one timestamp for the whole item, on every chunk
+                                    bytes,
+                                    total,
+                                    next_seq: 0,
+                                    attempts: 0,
+                                    started: std::time::Instant::now(),
                                 });
+                                // Kick the pump now so a healthy link streams immediately.
+                                if pump_uploads(&mut st, &out_tx, &stash) {
+                                    warn!("writer gone during upload; reconnecting");
+                                    break;
+                                }
                             }
                         }
                         Some(EngineCmd::DelStash { id }) => {
@@ -1443,7 +1629,10 @@ fn handle_server(
             st.pending_stash_del.retain(|(d, _)| d != &id);
         }
         ServerMsg::StashChunk { item } => accept_chunk_json(st, stash, &item),
-        ServerMsg::StashAck { id } => set_stash_status(stash, &id, StashStatus::Synced),
+        ServerMsg::StashAck { id } => {
+            set_stash_status(stash, &id, StashStatus::Synced);
+            st.uploads.retain(|u| u.id_hex != id); // upload confirmed: stop resending
+        }
     }
     Ok(())
 }
@@ -1938,6 +2127,7 @@ mod tests {
             barrier_had_rejections: false,
             pending_barrier: Vec::new(),
             last_rx: std::time::Instant::now(),
+            uploads: Vec::new(),
         }
     }
 
@@ -2901,6 +3091,132 @@ mod tests {
         assert!(!v.iter().any(|i| i.fp.as_deref() == Some("fp-1")), "the oldest UNPINNED item goes first");
         assert!(v.iter().any(|i| i.fp.as_deref() == Some("fp-2")), "a pinned item is exempt even though it is now oldest");
         assert!(v.iter().any(|i| i.fp.as_deref() == Some("fp-3")));
+    }
+
+    // ---------- resumable stash upload (收纳箱上传失败 root-cause fix) ----------
+
+    /// Extract the seq field (frame header bytes 17..21, big-endian) of each Binary frame the
+    /// pump enqueued — lets a test assert which chunks were sent, in order.
+    fn drain_binary_seqs(rx: &mut tokio::sync::mpsc::Receiver<Message>) -> Vec<u32> {
+        let mut seqs = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Message::Binary(f) = m {
+                seqs.push(u32::from_be_bytes([f[17], f[18], f[19], f[20]]));
+            }
+        }
+        seqs
+    }
+
+    fn queue_test_upload(st: &mut State, stash: &Option<Stash>, id: [u8; 16], bytes: Vec<u8>) {
+        let id_hex = to_hex(&id);
+        let total = ((bytes.len() + STASH_CHUNK_BYTES - 1) / STASH_CHUNK_BYTES).max(1) as u32;
+        put_stash(stash, StashEntry {
+            id: id_hex.clone(), name: "f.bin".into(), mime: "application/octet-stream".into(),
+            bytes: bytes.clone(), origin: st.device_hex.clone(), ts_ms: 0, status: StashStatus::Uploading,
+        });
+        st.uploads.push(PendingUpload {
+            id, id_hex, name: "f.bin".into(), mime: "application/octet-stream".into(),
+            created_ms: 0, bytes, total, next_seq: 0, attempts: 0, started: std::time::Instant::now(),
+        });
+    }
+
+    fn stash_status(stash: &Option<Stash>, idx: usize) -> StashStatus {
+        stash.as_ref().unwrap().lock().unwrap()[idx].status
+    }
+
+    #[test]
+    fn upload_pump_streams_every_chunk_once_in_order() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(64);
+        queue_test_upload(&mut st, &stash, [2u8; 16], vec![7u8; STASH_CHUNK_BYTES * 2 + 10]); // 3 chunks
+        assert!(!pump_uploads(&mut st, &tx, &stash), "healthy writer, not closed");
+        assert_eq!(drain_binary_seqs(&mut rx), vec![0, 1, 2], "each chunk enqueued once, in order");
+        assert_eq!(st.uploads[0].next_seq, 3, "next_seq advanced to total");
+    }
+
+    #[test]
+    fn upload_resends_from_zero_after_reconnect() {
+        // THE regression: a reconnect used to destroy an in-flight upload — the relay kept a
+        // truncated chunk prefix, never acked, and the sender timed out = "收纳箱上传失败".
+        // It must now resume (rewind to seq 0; the relay dedups by seq, so a full resend is
+        // idempotent) instead of being lost.
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(64);
+        queue_test_upload(&mut st, &stash, [2u8; 16], vec![7u8; STASH_CHUNK_BYTES * 2 + 10]); // 3 chunks
+        pump_uploads(&mut st, &tx, &stash);
+        assert_eq!(drain_binary_seqs(&mut rx), vec![0, 1, 2]);
+
+        resume_uploads_on_reconnect(&mut st, &stash); // simulate a mid-flight reconnect
+        assert_eq!(st.uploads[0].next_seq, 0, "rewound to seq 0 for a full idempotent resend");
+        assert_eq!(st.uploads[0].attempts, 1, "one reconnect charged");
+        assert_eq!(stash_status(&stash, 0), StashStatus::Uploading, "still Uploading, NOT Failed");
+
+        pump_uploads(&mut st, &tx, &stash);
+        assert_eq!(drain_binary_seqs(&mut rx), vec![0, 1, 2], "the WHOLE set is resent, not lost");
+    }
+
+    #[test]
+    fn upload_fails_only_after_max_reconnect_attempts() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        queue_test_upload(&mut st, &stash, [2u8; 16], vec![7u8; 10]); // 1 chunk
+        for _ in 0..MAX_UPLOAD_ATTEMPTS {
+            resume_uploads_on_reconnect(&mut st, &stash);
+            assert_eq!(st.uploads.len(), 1, "survives each reconnect up to the cap");
+            assert_eq!(stash_status(&stash, 0), StashStatus::Uploading);
+        }
+        resume_uploads_on_reconnect(&mut st, &stash); // one reconnect past the cap
+        assert!(st.uploads.is_empty(), "a doomed upload is retired after MAX_UPLOAD_ATTEMPTS");
+        assert_eq!(stash_status(&stash, 0), StashStatus::Failed, "and shown Failed (retriable)");
+    }
+
+    #[test]
+    fn stash_ack_retires_the_upload_journal() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        let id = [2u8; 16];
+        let id_hex = to_hex(&id);
+        queue_test_upload(&mut st, &stash, id, vec![7u8; 10]);
+        let ack = format!(r#"{{"type":"stash_ack","id":"{id_hex}"}}"#);
+        handle_server(&ack, &mut st, &crate::platform::mock::MockClipboard::new(), &None, &stash, &None, &None).unwrap();
+        assert!(st.uploads.is_empty(), "stash_ack retires the journal entry (stop resending)");
+        assert_eq!(stash_status(&stash, 0), StashStatus::Synced);
+    }
+
+    #[test]
+    fn upload_pump_reserves_queue_headroom_for_keepalive() {
+        // A bulk upload must NOT fill the writer queue: pings/pongs/clips need a slot or the
+        // 30s stall / 40s liveness watchdogs false-fire and reconnect mid-upload (the
+        // starvation that killed uploads). The pump stops at WRITER_QUEUE_RESERVE free slots.
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Message>(16); // production queue size
+        queue_test_upload(&mut st, &stash, [2u8; 16], vec![7u8; STASH_CHUNK_BYTES * 40]); // 40 chunks, never drained
+        for _ in 0..20 {
+            assert!(!pump_uploads(&mut st, &tx, &stash));
+            assert!(tx.capacity() >= WRITER_QUEUE_RESERVE, "reserve slots always kept free for keepalive");
+        }
+        assert!(st.uploads[0].next_seq < st.uploads[0].total, "backpressure held the rest for later");
+    }
+
+    #[test]
+    fn writer_drain_progress_refreshes_liveness_and_clears_stall() {
+        let mut last_fed = 5u64;
+        let old = std::time::Instant::now() - Duration::from_secs(60);
+        let mut last_rx = old;
+        let mut stalled = Some(old);
+        let now = std::time::Instant::now();
+        // count advanced -> link is alive: liveness refreshed, stall mark cleared
+        assert!(note_writer_progress(7, &mut last_fed, &mut last_rx, &mut stalled, now));
+        assert_eq!(last_fed, 7);
+        assert!(last_rx > old, "liveness clock refreshed by writer drain progress");
+        assert!(stalled.is_none(), "a draining writer is not a stall");
+        // no advance -> nothing changes (a truly frozen writer still trips liveness elsewhere)
+        let rx_before = last_rx;
+        assert!(!note_writer_progress(7, &mut last_fed, &mut last_rx, &mut stalled, std::time::Instant::now()));
+        assert_eq!(last_rx, rx_before, "no progress => liveness clock untouched");
     }
 
 }
