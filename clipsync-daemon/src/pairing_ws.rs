@@ -68,6 +68,7 @@ pub async fn host_link<F: FnOnce(String)>(
     bundle: PairBundle,
     on_code: F,
 ) -> Result<(), String> {
+    crate::install_crypto_provider(); // rustls provider must be set before any wss connect
     let (ws, _) = tokio_tungstenite::connect_async(pair_url)
         .await
         .map_err(|e| e.to_string())?;
@@ -163,6 +164,7 @@ pub async fn guest_link(pair_url: &str, code: &str) -> Result<PairBundle, String
         return Err("配对码不完整".into());
     }
 
+    crate::install_crypto_provider(); // rustls provider must be set before any wss connect
     let (ws, _) = tokio_tungstenite::connect_async(pair_url)
         .await
         .map_err(|e| e.to_string())?;

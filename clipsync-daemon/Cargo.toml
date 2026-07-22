@@ -14,7 +14,20 @@ path = "src/main.rs"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util", "signal"] }
-tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+# rustls (pure-Rust TLS) instead of native-tls: native-tls uses SChannel on Windows and Secure
+# Transport on macOS — different stacks whose large-write/buffering behavior differs; rustls
+# makes the wss RECORD layer byte-identical on every platform. Trust anchors come from BOTH the
+# OS store (native-roots — keeps corporate / AV TLS-inspection MITM proxies working and tracks
+# CA transitions via OS updates, which a bundled snapshot can't) AND the bundled Mozilla set
+# (webpki-roots — a deterministic baseline; an unreadable/empty OS store is non-fatal *because*
+# webpki-roots is also enabled — verified in tokio-tungstenite 0.24 tls.rs). `ring` (not the
+# aws-lc-rs default) is the CryptoProvider: it cross-compiles cleanly to windows-msvc via
+# cargo-xwin, whereas aws-lc-rs's C/NASM build does not.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+# Pin the rustls CryptoProvider to `ring` (default-features=false drops aws-lc-rs). rustls 0.23
+# auto-installs the sole compiled-in provider, so install_crypto_provider() is a guard, not
+# load-bearing today (see its doc). tls12 keeps TLS 1.2 for Caddy; TLS 1.3 is always compiled in.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -967,6 +967,8 @@ pub async fn run(
     flags: Option<Flags>,
     devices: Option<Devices>,
 ) -> anyhow::Result<()> {
+    // rustls needs its process-wide CryptoProvider installed before the first wss connect.
+    crate::install_crypto_provider();
     // The device identity is the persisted random UUID (stable across renames; two
     // same-hostname devices no longer collide into ignoring each other). The label stays
     // what it always was: a display name for the roster.
@@ -1359,8 +1361,18 @@ async fn connect_retry(
         {
             Ok(Ok((ws, _))) => return Ok(ws),
             Ok(Err(e)) => {
-                warn!("connect attempt {i} failed: {e}");
-                last = Some(e.to_string());
+                let es = e.to_string();
+                // A rejected TLS cert is TERMINAL, not transient: the reconnect loop would retry
+                // it forever and just look "offline". Surface it distinctly so a trust problem
+                // (corporate/AV TLS-inspection proxy with a private root, stale bundled roots in an
+                // old build, or a wrong relay host) is diagnosable instead of silent.
+                let low = es.to_ascii_lowercase();
+                if low.contains("certificate") || low.contains("unknownissuer") || low.contains("invalid peer cert") {
+                    warn!("connect attempt {i}: relay TLS certificate REJECTED ({e}) — not trusted; will keep retrying but won't succeed until the trust chain is fixed (TLS-inspection proxy? outdated app? wrong relay host?)");
+                } else {
+                    warn!("connect attempt {i} failed: {e}");
+                }
+                last = Some(es);
             }
             Err(_) => {
                 warn!("connect attempt {i} timed out after 8s — relay unreachable (proxy/firewall? e.g. Clash TUN intercepting {url})");
