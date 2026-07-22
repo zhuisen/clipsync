@@ -938,20 +938,70 @@ async fn add_stash_folder(state: State<'_, AppState>) -> Result<usize, String> {
     Ok(1)
 }
 
+fn downloads_dir() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .map(|h| PathBuf::from(h).join("Downloads"))
+}
+
 #[tauri::command]
-fn download_stash(state: State<AppState>, id: String) -> Result<String, String> {
+async fn download_stash(state: State<'_, AppState>, id: String) -> Result<String, String> {
     let entry = state
         .stash
         .lock()
         .ok()
         .and_then(|v| v.iter().find(|s| s.id == id).cloned())
         .ok_or("not found")?;
-    // A folder item auto-extracts to ~/Downloads/<folder>/ (zip-slip guarded); a plain file
-    // (incl. a user-uploaded regular .zip) is written as-is.
-    if entry.mime == FOLDER_ZIP_MIME {
-        extract_folder_zip(&entry.name, &entry.bytes)
+    let is_folder = entry.mime == FOLDER_ZIP_MIME;
+    let name = entry.name;
+    let bytes = entry.bytes;
+
+    // 1) Convenient path: auto-save into ~/Downloads (a folder auto-extracts). Off the UI thread.
+    let auto = {
+        let (n, b, folder) = (name.clone(), bytes.clone(), is_folder);
+        tokio::task::spawn_blocking(move || {
+            if folder { extract_folder_zip(&n, &b) } else { save_to_downloads(&n, &b) }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    };
+    if let Ok(p) = auto {
+        return Ok(p);
+    }
+
+    // 2) Auto path failed (e.g. macOS won't let this build write ~/Downloads without a granted
+    //    Downloads-folder permission). Fall back to a native Save panel: macOS grants access to
+    //    whatever location the USER picks via the panel (powerbox), with no folder-permission
+    //    prompt and no dependence on the app's code signature.
+    if is_folder {
+        let mut dlg = rfd::AsyncFileDialog::new().set_title("选择解压到的位置");
+        if let Some(d) = downloads_dir() {
+            dlg = dlg.set_directory(d);
+        }
+        let Some(dir) = dlg.pick_folder().await else {
+            return Err("已取消".into());
+        };
+        let dir = dir.path().to_path_buf();
+        tokio::task::spawn_blocking(move || extract_folder_zip_into(&dir, &name, &bytes))
+            .await
+            .map_err(|e| e.to_string())?
     } else {
-        save_to_downloads(&entry.name, &entry.bytes)
+        let mut dlg = rfd::AsyncFileDialog::new().set_file_name(&name);
+        if let Some(d) = downloads_dir() {
+            dlg = dlg.set_directory(d);
+        }
+        let Some(f) = dlg.save_file().await else {
+            return Err("已取消".into());
+        };
+        let path = f.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            std::fs::write(&path, &bytes)
+                .map(|_| path.display().to_string())
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 }
 
