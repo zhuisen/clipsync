@@ -53,12 +53,20 @@ function ensureToolbar() {
     si.value = search;
     si.oninput = (e) => { search = e.target.value; selIndex = -1; renderList(lastState); };
   } else {
-    tr.innerHTML = `<div class="mini" id="addBtn">➕ 添加文件</div>`;
+    tr.innerHTML = `<div class="mini" id="addBtn">➕ 添加文件</div><div class="mini" id="addFolderBtn">📁 添加文件夹</div>`;
     document.getElementById("addBtn").onclick = async () => {
       try {
         const n = await invoke("add_stash");
         if (n > 0) toast("已加入收纳箱(" + n + ")，同步中");
         else toast("未添加（文件超过 50MB 上限或不可读）"); // 后端跳过超限文件时此前零反馈
+      }
+      catch (e) { toast("添加失败：" + e); }
+    };
+    document.getElementById("addFolderBtn").onclick = async () => {
+      try {
+        const n = await invoke("add_stash_folder");
+        if (n > 0) toast("文件夹已打包加入收纳箱，同步中");
+        else toast("未选择文件夹");
       }
       catch (e) { toast("添加失败：" + e); }
     };
@@ -162,16 +170,21 @@ function renderList(st) {
     list.scrollTop = st0;
   } else {
     const items = st.stash.slice().reverse();
-    if (items.length === 0) { list.innerHTML = emptyHtml("收纳箱是空的", "添加文件/图片，所有设备都能看到并下载。"); return; }
+    if (items.length === 0) { list.innerHTML = emptyHtml("收纳箱是空的", "添加文件/文件夹/图片，所有设备都能看到并下载。"); return; }
     list.innerHTML = items.map((s) => {
       const isImg = s.mime.startsWith("image/");
-      const badge = isImg ? `<div class="badge img">${s.image ? `<img src="${esc(s.image)}"/>` : ""}</div>` : `<div class="badge file">📄</div>`;
+      const isFolder = s.mime === "application/x-clipsync-folder+zip";
+      const badge = isImg ? `<div class="badge img">${s.image ? `<img src="${esc(s.image)}"/>` : ""}</div>`
+        : isFolder ? `<div class="badge file">📁</div>` : `<div class="badge file">📄</div>`;
       const st = s.status === "uploading" ? ` · <span class="stash-st up">⏳ 上传中</span>`
         : s.status === "failed" ? ` · <span class="stash-st fail">⚠️ 上传失败</span>` : "";
-      return `<div class="card">${badge}<div class="card-main"><div class="card-title">${esc(s.name)}</div><div class="card-meta">${human(s.size)} · ${esc(s.device || "设备")} · ${rel(s.ts)}${st}</div></div><div class="card-act"><div class="card-btn primary" data-dl="${esc(s.id)}">下载</div><div class="card-btn" data-del="${esc(s.id)}">删除</div></div></div>`;
+      const dl = isFolder
+        ? `<div class="card-btn primary" data-dl="${esc(s.id)}" data-folder="1">解压下载</div>`
+        : `<div class="card-btn primary" data-dl="${esc(s.id)}">下载</div>`;
+      return `<div class="card">${badge}<div class="card-main"><div class="card-title">${esc(s.name)}</div><div class="card-meta">${human(s.size)} · ${esc(s.device || "设备")} · ${rel(s.ts)}${st}</div></div><div class="card-act">${dl}<div class="card-btn" data-del="${esc(s.id)}">删除</div></div></div>`;
     }).join("");
     list.querySelectorAll("[data-dl]").forEach((el) => el.onclick = async () => {
-      try { const p = await invoke("download_stash", { id: el.dataset.dl }); toast("已保存到 " + p); } catch (e) { toast("下载失败：" + e); }
+      try { const p = await invoke("download_stash", { id: el.dataset.dl }); toast((el.dataset.folder ? "已解压到 " : "已保存到 ") + p); } catch (e) { toast("下载失败：" + e); }
     });
     list.querySelectorAll("[data-del]").forEach((el) => el.onclick = async () => {
       armConfirm(el, "确认删除？", async () => {

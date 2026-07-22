@@ -9,7 +9,7 @@ use clipsync_daemon::sync::{self, CmdTx, Devices, EngineCmd, EngineFlags, Flags,
 use clipsync_daemon::{config, crypto, model, pairing_ws};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
@@ -643,6 +643,170 @@ fn toggle_pin(state: State<AppState>, key: String) {
 /// running yet, so a raw `cmd_tx.send` would surface an opaque "sending on a closed channel".
 const NOT_CONFIGURED_MSG: &str = "尚未配置设备，请先在配置面板填写或用配对码链接后再使用收纳箱";
 
+/// Marker MIME for a stash item that is a zipped FOLDER (vs a user-uploaded plain .zip). It
+/// rides in the existing per-item mime field (already carried through the chunk protocol to the
+/// receiver), so folder support needs NO protocol change: the receiver auto-extracts only items
+/// carrying this marker; a normal .zip the user added stays a plain download.
+const FOLDER_ZIP_MIME: &str = "application/x-clipsync-folder+zip";
+/// Hard ceiling on the total UNCOMPRESSED bytes of a folder we'll zip — bounds memory/time
+/// before compression runs (the compressed result is separately capped at MAX_STASH_BYTES).
+const MAX_FOLDER_UNCOMPRESSED: u64 = 500 * 1024 * 1024;
+
+/// Zip a directory tree into an in-memory archive (deflate). Entries are stored under the
+/// directory's own name (`<folder>/<relative path>`) so it extracts to one named folder.
+/// Only REGULAR files are archived: symlinks are skipped (no loops / no escaping the tree) and
+/// FIFOs/sockets/device files are skipped (reading a FIFO would block forever). Empty
+/// subdirectories are preserved via explicit directory entries. The uncompressed total is
+/// bounded (MAX_FOLDER_UNCOMPRESSED). Limitation: a non-UTF-8 entry name (possible on Linux;
+/// effectively never on the macOS/Windows targets) is lossily encoded via to_string_lossy.
+fn zip_dir_to_bytes(root: &Path) -> Result<Vec<u8>, String> {
+    let top = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("文件夹名无效")?
+        .to_string();
+    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::<u8>::new()));
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut total: u64 = 0;
+    let mut file_count = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for ent in std::fs::read_dir(&dir).map_err(|e| format!("读取目录失败: {e}"))? {
+            let path = ent.map_err(|e| e.to_string())?.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() {
+                continue; // skip symlinks: no cyclic loops, no escaping the tree
+            }
+            let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
+            let name = format!("{top}/{}", rel.to_string_lossy().replace('\\', "/"));
+            if meta.is_dir() {
+                // Explicit directory entry so EMPTY subdirs survive on the receiver (non-empty
+                // ones are implied by their files, but this keeps folder-in == folder-out).
+                zw.add_directory(name, opts).map_err(|e| e.to_string())?;
+                stack.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                continue; // skip FIFOs / sockets / device files — reading one blocks forever
+            }
+            total = total.saturating_add(meta.len());
+            if total > MAX_FOLDER_UNCOMPRESSED {
+                return Err(format!(
+                    "文件夹过大（未压缩 > {}MB）",
+                    MAX_FOLDER_UNCOMPRESSED / (1024 * 1024)
+                ));
+            }
+            zw.start_file(name, opts).map_err(|e| e.to_string())?;
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            use std::io::Write;
+            zw.write_all(&bytes).map_err(|e| e.to_string())?;
+            file_count += 1;
+        }
+    }
+    if file_count == 0 {
+        return Err("文件夹是空的（或只含空子目录）".into());
+    }
+    Ok(zw.finish().map_err(|e| e.to_string())?.into_inner())
+}
+
+/// Extract a folder-zip into `~/Downloads/<folder>/` (uniquified on collision), with zip-slip
+/// protection: `enclosed_name()` returns None for any entry that escapes the root (`..`,
+/// absolute, or a Windows drive prefix), so a hostile archive can't write outside the dir.
+/// Returns the extraction directory. Only ever called on our own FOLDER_ZIP_MIME items.
+fn extract_folder_zip(name: &str, bytes: &[u8]) -> Result<String, String> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map_err(|_| "no home".to_string())?;
+    extract_folder_zip_into(&PathBuf::from(&home).join("Downloads"), name, bytes)
+}
+
+/// Core of `extract_folder_zip`, parameterized on the destination parent so it's testable
+/// without touching process env or the real ~/Downloads.
+fn extract_folder_zip_into(downloads: &Path, name: &str, bytes: &[u8]) -> Result<String, String> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("folder").replace(':', "_");
+    let base = base.strip_suffix(".zip").unwrap_or(&base);
+    let base = match base.trim() {
+        "" | "." | ".." => "folder",
+        b => b,
+    };
+    std::fs::create_dir_all(downloads).map_err(|e| e.to_string())?;
+    // Extract into a hidden TEMP dir first, then atomically rename into place: a mid-extraction
+    // failure (disk full, illegal name on the target OS, zip-bomb abort) never leaves a
+    // half-written folder, and a retry doesn't accumulate "(2)"/"(3)" partial copies.
+    let mut tmp = downloads.join(format!(".clipsync-extract-{base}-{}", now_ms()));
+    let mut t = 0u32;
+    while tmp.exists() {
+        t += 1;
+        tmp = downloads.join(format!(".clipsync-extract-{base}-{}-{t}", now_ms()));
+        if t > 999 {
+            return Err("临时解压目录冲突".into());
+        }
+    }
+    if let Err(e) = extract_all_into(&tmp, bytes) {
+        std::fs::remove_dir_all(&tmp).ok();
+        return Err(e);
+    }
+    // Uniquify the FINAL name right before the rename (minimize the collision window):
+    // <base>, <base> (2), <base> (3), … — never clobber an existing folder.
+    let mut dest = downloads.join(base);
+    let mut n = 2;
+    while dest.exists() {
+        dest = downloads.join(format!("{base} ({n})"));
+        n += 1;
+        if n > 999 {
+            std::fs::remove_dir_all(&tmp).ok();
+            return Err("目标位置已有过多同名副本".into());
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        std::fs::remove_dir_all(&tmp).ok();
+        return Err(e.to_string());
+    }
+    Ok(dest.display().to_string())
+}
+
+/// Extract every SAFE entry of a folder-zip into `dest`, with zip-slip protection and a total
+/// uncompressed-byte cap. The cap limits the ACTUAL decompressed stream (via Read::take), so a
+/// lying zip header can't overrun it — defense-in-depth against a zip bomb from a peer whose
+/// key was compromised (peers are otherwise E2EE-trusted).
+fn extract_all_into(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Read;
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let mut written: u64 = 0;
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
+        // zip-slip guard: None = the entry escapes the root, skip it.
+        let Some(rel) = f.enclosed_name() else { continue };
+        // strip the archive's top-level "<folder>/" so we don't double-nest under dest.
+        let rel: PathBuf = rel.components().skip(1).collect();
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out = dest.join(&rel);
+        if f.is_dir() {
+            std::fs::create_dir_all(&out).ok();
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let allow = MAX_FOLDER_UNCOMPRESSED.saturating_sub(written);
+        let mut w = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+        // read at most `allow + 1` real bytes: exceeding `allow` means we've blown the cap.
+        let n = std::io::copy(&mut f.by_ref().take(allow + 1), &mut w).map_err(|e| e.to_string())?;
+        written = written.saturating_add(n);
+        if written > MAX_FOLDER_UNCOMPRESSED {
+            return Err(format!(
+                "解压内容过大（> {}MB），已中止",
+                MAX_FOLDER_UNCOMPRESSED / (1024 * 1024)
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn add_stash(state: State<'_, AppState>) -> Result<usize, String> {
     if !state.configured {
@@ -667,29 +831,71 @@ async fn add_stash(state: State<'_, AppState>) -> Result<usize, String> {
     Ok(n)
 }
 
+/// Turn a dropped/picked path into a stash payload (name, mime, bytes): a FOLDER is zipped into
+/// one item marked FOLDER_ZIP_MIME (receiver auto-extracts); a plain file keeps its bytes +
+/// guessed mime. Blocking (fs + deflate) — callers run it via spawn_blocking so the UI can't
+/// freeze on a large item. `is_dir()` follows a symlinked top-level path (intended); inner
+/// symlinks are skipped by the zip.
+fn read_or_zip_path(path: &str) -> Result<(String, String, Vec<u8>), String> {
+    let p = Path::new(path);
+    if p.is_dir() {
+        let folder = p.file_name().and_then(|n| n.to_str()).unwrap_or("folder");
+        Ok((format!("{folder}.zip"), FOLDER_ZIP_MIME.to_string(), zip_dir_to_bytes(p)?))
+    } else {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+        let mime = guess_mime(&name);
+        Ok((name, mime, bytes))
+    }
+}
+
 #[tauri::command]
-fn add_stash_path(state: State<AppState>, path: String) -> Result<(), String> {
-    // Stamp the drop time FIRST — before the (possibly slow, up to 50MB) file read — so the drag
-    // re-arm sees "a drop landed" even when the read runs past its 200ms wait. Intent is the drop
-    // happening, not the read succeeding.
+async fn add_stash_path(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    // Stamp the drop time FIRST — before the (possibly slow) read/zip — so the drag re-arm sees
+    // "a drop landed" even when the work runs past its 200ms wait. Intent is the drop happening.
     state.last_drop_at.store(now_ms(), Ordering::Relaxed);
     if !state.configured {
         return Err(NOT_CONFIGURED_MSG.into());
     }
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    // Read/zip OFF the executor: Tauri runs sync commands on the main thread, so zipping a large
+    // dropped folder inline would freeze the popover UI (the picker path offloads the same way).
+    let (name, mime, bytes) = tokio::task::spawn_blocking(move || read_or_zip_path(&path))
+        .await
+        .map_err(|e| e.to_string())??;
     if bytes.len() > sync::MAX_STASH_BYTES {
-        return Err(format!("文件过大(>{}MB)", sync::MAX_STASH_BYTES / (1024 * 1024)));
+        return Err(format!("过大(>{}MB)", sync::MAX_STASH_BYTES / (1024 * 1024)));
     }
-    let name = PathBuf::from(&path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file")
-        .to_string();
-    let mime = guess_mime(&name);
     state
         .cmd_tx
         .send(EngineCmd::AddStash { name, mime, bytes })
         .map_err(|_| NOT_CONFIGURED_MSG.to_string()) // engine not running (also covers a present-but-malformed group_key)
+}
+
+/// Pick a FOLDER via the native dialog, zip it, and add it as one stash item (auto-extracted
+/// on download). The file-picker button (`add_stash`) can't select directories on all
+/// platforms, so folder-add is its own command + button.
+#[tauri::command]
+async fn add_stash_folder(state: State<'_, AppState>) -> Result<usize, String> {
+    if !state.configured {
+        return Err(NOT_CONFIGURED_MSG.into());
+    }
+    let Some(dir) = rfd::AsyncFileDialog::new().pick_folder().await else {
+        return Ok(0);
+    };
+    let path = dir.path().to_path_buf();
+    let folder = path.file_name().and_then(|n| n.to_str()).unwrap_or("folder").to_string();
+    // Zip off the async executor — a large folder walk + compress must not block the UI loop.
+    let bytes = tokio::task::spawn_blocking(move || zip_dir_to_bytes(&path))
+        .await
+        .map_err(|e| e.to_string())??;
+    if bytes.len() > sync::MAX_STASH_BYTES {
+        return Err(format!("文件夹压缩后过大(>{}MB)", sync::MAX_STASH_BYTES / (1024 * 1024)));
+    }
+    state
+        .cmd_tx
+        .send(EngineCmd::AddStash { name: format!("{folder}.zip"), mime: FOLDER_ZIP_MIME.to_string(), bytes })
+        .map_err(|_| NOT_CONFIGURED_MSG.to_string())?;
+    Ok(1)
 }
 
 #[tauri::command]
@@ -700,7 +906,13 @@ fn download_stash(state: State<AppState>, id: String) -> Result<String, String> 
         .ok()
         .and_then(|v| v.iter().find(|s| s.id == id).cloned())
         .ok_or("not found")?;
-    save_to_downloads(&entry.name, &entry.bytes)
+    // A folder item auto-extracts to ~/Downloads/<folder>/ (zip-slip guarded); a plain file
+    // (incl. a user-uploaded regular .zip) is written as-is.
+    if entry.mime == FOLDER_ZIP_MIME {
+        extract_folder_zip(&entry.name, &entry.bytes)
+    } else {
+        save_to_downloads(&entry.name, &entry.bytes)
+    }
 }
 
 /// Delete a stash item: a thin passthrough to the engine, which owns the local removal +
@@ -1462,6 +1674,7 @@ fn main() {
             toggle_pin,
             add_stash,
             add_stash_path,
+            add_stash_folder,
             download_stash,
             delete_stash,
             get_config,
@@ -1751,6 +1964,112 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::allowed_repo_url;
+    use super::{extract_folder_zip_into, zip_dir_to_bytes, FOLDER_ZIP_MIME};
+    use std::path::PathBuf;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "clipsync_ft_{tag}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|x| x.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn folder_zip_roundtrip_preserves_tree_and_bytes() {
+        let root = tmp_dir("rt");
+        let src = root.join("myfolder");
+        std::fs::create_dir_all(src.join("sub/deep")).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello world").unwrap();
+        std::fs::write(src.join("sub/b.bin"), [0u8, 1, 2, 3, 255]).unwrap();
+        std::fs::write(src.join("sub/deep/c.md"), b"# nested").unwrap();
+
+        let bytes = zip_dir_to_bytes(&src).unwrap();
+        assert!(!bytes.is_empty());
+
+        let downloads = root.join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let dest = extract_folder_zip_into(&downloads, "myfolder.zip", &bytes).unwrap();
+        let dest = PathBuf::from(dest);
+        assert_eq!(dest, downloads.join("myfolder"), "extracts into a single named folder");
+        assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"hello world");
+        assert_eq!(std::fs::read(dest.join("sub/b.bin")).unwrap(), [0u8, 1, 2, 3, 255]);
+        assert_eq!(std::fs::read(dest.join("sub/deep/c.md")).unwrap(), b"# nested");
+        assert_eq!(FOLDER_ZIP_MIME, "application/x-clipsync-folder+zip"); // marker is stable
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn extract_uniquifies_on_collision_never_clobbers() {
+        let root = tmp_dir("col");
+        let src = root.join("dup");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("f.txt"), b"v2").unwrap();
+        let bytes = zip_dir_to_bytes(&src).unwrap();
+
+        let downloads = root.join("Downloads");
+        // a pre-existing folder with the same name + a sentinel file that must survive
+        std::fs::create_dir_all(downloads.join("dup")).unwrap();
+        std::fs::write(downloads.join("dup/keep.txt"), b"original").unwrap();
+
+        let dest = extract_folder_zip_into(&downloads, "dup.zip", &bytes).unwrap();
+        assert_eq!(PathBuf::from(&dest), downloads.join("dup (2)"), "collides -> suffixed copy");
+        assert_eq!(std::fs::read(downloads.join("dup/keep.txt")).unwrap(), b"original", "original untouched");
+        assert_eq!(std::fs::read(PathBuf::from(&dest).join("f.txt")).unwrap(), b"v2");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn zip_slip_entry_cannot_escape_extraction_root() {
+        // Hand-craft an archive whose entry name tries to traverse up out of the folder.
+        // enclosed_name() must reject it, so nothing is written outside `dest`.
+        use std::io::Write;
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::<u8>::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("evil/../../escape.txt", opts).unwrap(); // ".." traversal
+        zw.write_all(b"pwned").unwrap();
+        zw.start_file("evil/ok.txt", opts).unwrap(); // a legit sibling that SHOULD extract
+        zw.write_all(b"fine").unwrap();
+        let bytes = zw.finish().unwrap().into_inner();
+
+        let root = tmp_dir("slip");
+        let downloads = root.join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let dest = PathBuf::from(extract_folder_zip_into(&downloads, "evil.zip", &bytes).unwrap());
+        assert!(!downloads.join("escape.txt").exists(), "traversal entry must NOT escape");
+        assert!(!root.join("escape.txt").exists());
+        assert!(!dest.join("escape.txt").exists(), "the ../.. entry is rejected, not written");
+        // "evil/../../escape.txt" escapes the root, so enclosed_name() returns None and the
+        // entry is skipped entirely. The legit sibling "evil/ok.txt" extracts normally.
+        assert_eq!(std::fs::read(dest.join("ok.txt")).unwrap(), b"fine");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn empty_subdir_survives_roundtrip() {
+        let root = tmp_dir("empty");
+        let src = root.join("f");
+        std::fs::create_dir_all(src.join("emptydir")).unwrap(); // deliberately empty
+        std::fs::create_dir_all(src.join("full")).unwrap();
+        std::fs::write(src.join("full/x.txt"), b"x").unwrap();
+        let bytes = zip_dir_to_bytes(&src).unwrap();
+        let downloads = root.join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let dest = PathBuf::from(extract_folder_zip_into(&downloads, "f.zip", &bytes).unwrap());
+        assert!(dest.join("emptydir").is_dir(), "empty subdir preserved (explicit dir entry)");
+        assert!(dest.join("full/x.txt").exists());
+        // atomic extract leaves no leftover temp dir in Downloads
+        let leftover: Vec<_> = std::fs::read_dir(&downloads).unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".clipsync-extract"))
+            .collect();
+        assert!(leftover.is_empty(), "temp extract dir renamed away, none left behind");
+        std::fs::remove_dir_all(&root).ok();
+    }
 
     #[test]
     fn open_url_accepts_only_the_project_repo() {

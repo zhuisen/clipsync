@@ -21,6 +21,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
 clipsync-daemon = { path = "../clipsync-daemon" }
 rfd = "0.15"
 base64 = "0.22"
+# Folder stash: a dropped/picked directory is zipped in-memory to one stash item and
+# auto-extracted on download. default-features off + only `deflate` keeps the compression
+# backend pure-Rust (miniz_oxide) — bzip2/zstd pull C and break the cargo-xwin Windows build.
+zip = { version = "2", default-features = false, features = ["deflate"] }
 # About page: `open` launches the project homepage / release page in the browser.
 # The update check shells out to the user's local `gh` CLI (their existing GitHub
 # login) — no token, no HTTP client dependency.
