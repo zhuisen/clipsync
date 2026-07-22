@@ -945,6 +945,26 @@ fn downloads_dir() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join("Downloads"))
 }
 
+/// Reveal a just-saved file/folder in the OS file manager (Finder / Explorer), selecting it.
+/// This makes a successful download UNMISTAKABLE — the root cause of the "download succeeded
+/// but looked like it failed" reports was that success was invisible (a byte-identical re-
+/// download writes nothing, and a 2s toast was the only signal). Best-effort: any failure here
+/// never affects the download result.
+fn reveal_in_file_manager(path: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = path;
+    }
+}
+
 #[tauri::command]
 async fn download_stash(state: State<'_, AppState>, id: String) -> Result<String, String> {
     let entry = state
@@ -967,14 +987,14 @@ async fn download_stash(state: State<'_, AppState>, id: String) -> Result<String
         .map_err(|e| e.to_string())?
     };
     if let Ok(p) = auto {
+        reveal_in_file_manager(&p); // show it in Finder — success must be visible
         return Ok(p);
     }
 
-    // 2) Auto path failed (e.g. macOS won't let this build write ~/Downloads without a granted
-    //    Downloads-folder permission). Fall back to a native Save panel: macOS grants access to
-    //    whatever location the USER picks via the panel (powerbox), with no folder-permission
-    //    prompt and no dependence on the app's code signature.
-    if is_folder {
+    // 2) Auto path failed (rare — e.g. ~/Downloads genuinely not writable). Fall back to a native
+    //    Save panel: macOS/Windows grant access to whatever location the USER picks via the panel
+    //    (powerbox), with no folder-permission prompt and no dependence on the code signature.
+    let saved = if is_folder {
         let mut dlg = rfd::AsyncFileDialog::new().set_title("选择解压到的位置");
         if let Some(d) = downloads_dir() {
             dlg = dlg.set_directory(d);
@@ -1002,7 +1022,11 @@ async fn download_stash(state: State<'_, AppState>, id: String) -> Result<String
         })
         .await
         .map_err(|e| e.to_string())?
+    };
+    if let Ok(p) = &saved {
+        reveal_in_file_manager(p);
     }
+    saved
 }
 
 /// Delete a stash item: a thin passthrough to the engine, which owns the local removal +

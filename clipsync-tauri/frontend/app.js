@@ -184,7 +184,14 @@ function renderList(st) {
       return `<div class="card">${badge}<div class="card-main"><div class="card-title">${esc(s.name)}</div><div class="card-meta">${human(s.size)} · ${esc(s.device || "设备")} · ${rel(s.ts)}${st}</div></div><div class="card-act">${dl}<div class="card-btn" data-del="${esc(s.id)}">删除</div></div></div>`;
     }).join("");
     list.querySelectorAll("[data-dl]").forEach((el) => el.onclick = async () => {
-      try { const p = await invoke("download_stash", { id: el.dataset.dl }); toast((el.dataset.folder ? "已解压到 " : "已保存到 ") + p); } catch (e) { toast("下载失败：" + e); }
+      if (el.dataset.busy) return; // ignore re-clicks while this download is in flight
+      el.dataset.busy = "1";
+      const label = el.textContent; el.textContent = "保存中…";
+      try {
+        const p = await invoke("download_stash", { id: el.dataset.dl });
+        toast((el.dataset.folder ? "已解压到 " : "已保存到 ") + p + " · 已在访达中打开");
+      } catch (e) { toast("下载失败：" + e); }
+      finally { delete el.dataset.busy; el.textContent = label; }
     });
     list.querySelectorAll("[data-del]").forEach((el) => el.onclick = async () => {
       armConfirm(el, "确认删除？", async () => {
