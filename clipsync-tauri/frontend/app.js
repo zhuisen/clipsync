@@ -1,6 +1,23 @@
 // clipsync front-end — talks to the Rust backend via window.__TAURI__
 const T = window.__TAURI__;
 const invoke = (c, a) => T.core.invoke(c, a);
+// Single download handler for ALL entry points (main card / sidebar button / sidebar row):
+// guards against re-clicks while in flight (a download can clone a large item per click), and
+// distinguishes a fresh save from a byte-identical re-download so a working download never looks
+// like a failure. The backend also reveals the file in Finder/Explorer on success.
+async function runDownload(el, id, isFolder, btn) {
+  if (!id || el.dataset.busy) return;
+  el.dataset.busy = "1";
+  let label;
+  if (btn) { label = el.textContent; el.textContent = "保存中…"; }
+  try {
+    const r = await invoke("download_stash", { id });
+    const p = (r && r.path) || "";
+    if (r && r.already_present) toast("已在下载文件夹（内容相同，未重复保存）：" + p);
+    else toast((isFolder ? "已解压到 " : "已保存到 ") + p);
+  } catch (e) { toast("下载失败：" + e); }
+  finally { delete el.dataset.busy; if (btn) el.textContent = label; }
+}
 // This same page is loaded in two windows: the main panel ("main") and the standalone
 // settings window ("settings"). The settings window renders config-only.
 let IS_SETTINGS = false;
@@ -183,16 +200,7 @@ function renderList(st) {
         : `<div class="card-btn primary" data-dl="${esc(s.id)}">下载</div>`;
       return `<div class="card">${badge}<div class="card-main"><div class="card-title">${esc(s.name)}</div><div class="card-meta">${human(s.size)} · ${esc(s.device || "设备")} · ${rel(s.ts)}${st}</div></div><div class="card-act">${dl}<div class="card-btn" data-del="${esc(s.id)}">删除</div></div></div>`;
     }).join("");
-    list.querySelectorAll("[data-dl]").forEach((el) => el.onclick = async () => {
-      if (el.dataset.busy) return; // ignore re-clicks while this download is in flight
-      el.dataset.busy = "1";
-      const label = el.textContent; el.textContent = "保存中…";
-      try {
-        const p = await invoke("download_stash", { id: el.dataset.dl });
-        toast((el.dataset.folder ? "已解压到 " : "已保存到 ") + p + " · 已在访达中打开");
-      } catch (e) { toast("下载失败：" + e); }
-      finally { delete el.dataset.busy; el.textContent = label; }
-    });
+    list.querySelectorAll("[data-dl]").forEach((el) => el.onclick = () => runDownload(el, el.dataset.dl, !!el.dataset.folder, true));
     list.querySelectorAll("[data-del]").forEach((el) => el.onclick = async () => {
       armConfirm(el, "确认删除？", async () => {
         try { await invoke("delete_stash", { id: el.dataset.del }); lastRev = ""; refresh(); }
@@ -888,7 +896,7 @@ function renderNotes() {
   el.innerHTML = html;
   el.querySelectorAll("[data-copy]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { await invoke("copy_item", { key: b.dataset.copy }); toast("已复制到剪贴板"); } catch (err) { toast("复制失败：" + err); } });
   el.querySelectorAll("[data-pin]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { await invoke("toggle_pin", { key: b.dataset.pin }); lastRev = ""; refresh(); } catch (err) { toast("置顶失败：" + err); } });
-  el.querySelectorAll("[data-dl]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { const p = await invoke("download_stash", { id: b.dataset.dl }); toast("已保存到 " + p); } catch (err) { toast("下载失败：" + err); } });
+  el.querySelectorAll("[data-dl]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); runDownload(b, b.dataset.dl, !!b.dataset.folder, true); });
   el.querySelectorAll("[data-del]").forEach((b) => b.onclick = async (e) => {
     e.stopPropagation();
     armConfirm(b, "确认删除？", async () => {
@@ -897,7 +905,7 @@ function renderNotes() {
     });
   });
   el.querySelectorAll("[data-crow]").forEach((row) => row.onclick = async () => { try { await invoke("copy_item", { key: row.dataset.crow }); toast("已复制到剪贴板"); } catch (err) { toast("复制失败：" + err); } });
-  el.querySelectorAll("[data-srow]").forEach((row) => row.onclick = async () => { try { const p = await invoke("download_stash", { id: row.dataset.srow }); toast("已保存到 " + p); } catch (err) { toast("下载失败：" + err); } });
+  el.querySelectorAll("[data-srow]").forEach((row) => row.onclick = () => runDownload(row, row.dataset.srow, false, false));
   el.scrollTop = st0;
 }
 

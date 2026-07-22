@@ -252,11 +252,26 @@ fn guess_mime(name: &str) -> String {
     .to_string()
 }
 
-fn save_to_downloads(name: &str, bytes: &[u8]) -> Result<String, String> {
+fn save_to_downloads(name: &str, bytes: &[u8]) -> Result<(String, bool), String> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .map_err(|_| "no home".to_string())?;
     save_to_dir(&PathBuf::from(&home).join("Downloads"), name, bytes)
+}
+
+/// Write `bytes` to `target` ATOMICALLY: write a temp file in the same directory, then rename
+/// it into place (rename is atomic on the same filesystem). A crash / disk-full / mid-write I/O
+/// error leaves the temp file, never a half-written target, and never a torn overwrite of an
+/// existing file (the reader either sees the whole old file or the whole new one).
+fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = target.parent().ok_or("bad target path")?;
+    let tmp = dir.join(format!(".clipsync-tmp-{}-{}", now_ms(), std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        std::fs::remove_file(&tmp).ok();
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// Pick a non-colliding path in `dir`: `name`, then `name (2)`, `name (3)`, … with the counter
@@ -284,12 +299,13 @@ fn unique_target(dir: &Path, name: &str) -> PathBuf {
     }
 }
 
-/// Core of `save_to_downloads`, parameterized on the destination dir for tests. Collision policy:
-/// a DIFFERENT same-named file is saved as "<name> (2).ext" rather than overwritten — a
-/// same-named file that is open/locked (e.g. a PDF open in a viewer on Windows) can't be
-/// overwritten (the write fails = "下载失败"), and clobbering an unrelated file is wrong anyway.
-/// A byte-identical existing file (re-downloading the SAME item) needs no write at all.
-fn save_to_dir(dir: &Path, name: &str, bytes: &[u8]) -> Result<String, String> {
+/// Core of `save_to_downloads`, parameterized on the destination dir for tests. Returns
+/// `(path, already_present)`: `already_present == true` means a byte-identical file was already
+/// there (a re-download of the SAME item) so nothing was written — the caller tells the user
+/// "already in Downloads" instead of "saved", which is exactly the silent-no-op that made a
+/// successful re-download look like a failure. Collision policy: a DIFFERENT same-named file is
+/// saved as "<name> (2).ext", never overwritten. The write is atomic (temp + rename).
+fn save_to_dir(dir: &Path, name: &str, bytes: &[u8]) -> Result<(String, bool), String> {
     // basename only — never let a remote name traverse out of Downloads. THEN neutralize ':':
     // a Windows drive-relative name like `C:evil.exe` has no slash, so basename keeps it whole,
     // but `Path::join` with a drive-prefixed component would escape into the CWD-relative drive
@@ -303,17 +319,17 @@ fn save_to_dir(dir: &Path, name: &str, bytes: &[u8]) -> Result<String, String> {
     let target = dir.join(base);
     let target = if target.exists() {
         // Size-gate the (possibly large) content read: a different size is already conclusive.
-        let identical = std::fs::metadata(&target).map(|m| m.len()) .ok() == Some(bytes.len() as u64)
+        let identical = std::fs::metadata(&target).map(|m| m.len()).ok() == Some(bytes.len() as u64)
             && std::fs::read(&target).map(|cur| cur == bytes).unwrap_or(false);
         if identical {
-            return Ok(target.display().to_string()); // same item already saved — nothing to do
+            return Ok((target.display().to_string(), true)); // same item already there — no write
         }
         unique_target(dir, base)
     } else {
         target
     };
-    std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
-    Ok(target.display().to_string())
+    write_atomic(&target, bytes)?;
+    Ok((target.display().to_string(), false))
 }
 
 // Minimal XML escaping for the LaunchAgent plist (macOS paths may legally contain & < > ").
@@ -965,8 +981,17 @@ fn reveal_in_file_manager(path: &str) {
     }
 }
 
+/// What a successful download did, so the UI can distinguish "saved a new file" from "the same
+/// file was already there" (a re-download no-op) — the latter is what made a working download
+/// look broken. `path` is the file (or extracted folder) the user should look at.
+#[derive(Serialize)]
+struct DownloadResult {
+    path: String,
+    already_present: bool,
+}
+
 #[tauri::command]
-async fn download_stash(state: State<'_, AppState>, id: String) -> Result<String, String> {
+async fn download_stash(state: State<'_, AppState>, id: String) -> Result<DownloadResult, String> {
     let entry = state
         .stash
         .lock()
@@ -978,23 +1003,28 @@ async fn download_stash(state: State<'_, AppState>, id: String) -> Result<String
     let bytes = entry.bytes;
 
     // 1) Convenient path: auto-save into ~/Downloads (a folder auto-extracts). Off the UI thread.
-    let auto = {
+    //    Normalize both arms to (path, already_present); a folder extract is always a fresh write.
+    let auto: Result<(String, bool), String> = {
         let (n, b, folder) = (name.clone(), bytes.clone(), is_folder);
         tokio::task::spawn_blocking(move || {
-            if folder { extract_folder_zip(&n, &b) } else { save_to_downloads(&n, &b) }
+            if folder {
+                extract_folder_zip(&n, &b).map(|p| (p, false))
+            } else {
+                save_to_downloads(&n, &b)
+            }
         })
         .await
         .map_err(|e| e.to_string())?
     };
-    if let Ok(p) = auto {
-        reveal_in_file_manager(&p); // show it in Finder — success must be visible
-        return Ok(p);
+    if let Ok((path, already_present)) = auto {
+        reveal_in_file_manager(&path); // show it in Finder/Explorer — success must be visible
+        return Ok(DownloadResult { path, already_present });
     }
 
     // 2) Auto path failed (rare — e.g. ~/Downloads genuinely not writable). Fall back to a native
     //    Save panel: macOS/Windows grant access to whatever location the USER picks via the panel
     //    (powerbox), with no folder-permission prompt and no dependence on the code signature.
-    let saved = if is_folder {
+    let path = if is_folder {
         let mut dlg = rfd::AsyncFileDialog::new().set_title("选择解压到的位置");
         if let Some(d) = downloads_dir() {
             dlg = dlg.set_directory(d);
@@ -1005,7 +1035,7 @@ async fn download_stash(state: State<'_, AppState>, id: String) -> Result<String
         let dir = dir.path().to_path_buf();
         tokio::task::spawn_blocking(move || extract_folder_zip_into(&dir, &name, &bytes))
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())??
     } else {
         let mut dlg = rfd::AsyncFileDialog::new().set_file_name(&name);
         if let Some(d) = downloads_dir() {
@@ -1016,17 +1046,13 @@ async fn download_stash(state: State<'_, AppState>, id: String) -> Result<String
         };
         let path = f.path().to_path_buf();
         tokio::task::spawn_blocking(move || {
-            std::fs::write(&path, &bytes)
-                .map(|_| path.display().to_string())
-                .map_err(|e| e.to_string())
+            write_atomic(&path, &bytes).map(|_| path.display().to_string())
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??
     };
-    if let Ok(p) = &saved {
-        reveal_in_file_manager(p);
-    }
-    saved
+    reveal_in_file_manager(&path);
+    Ok(DownloadResult { path, already_present: false })
 }
 
 /// Delete a stash item: a thin passthrough to the engine, which owns the local removal +
@@ -2190,8 +2216,9 @@ mod tests {
     #[test]
     fn save_no_collision_keeps_original_name() {
         let dir = tmp_dir("save_nc");
-        let p = save_to_dir(&dir, "report.pdf", b"pdf-bytes").unwrap();
+        let (p, already) = save_to_dir(&dir, "report.pdf", b"pdf-bytes").unwrap();
         assert_eq!(PathBuf::from(&p), dir.join("report.pdf"));
+        assert!(!already, "a fresh save is not 'already present'");
         assert_eq!(std::fs::read(dir.join("report.pdf")).unwrap(), b"pdf-bytes");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2202,11 +2229,12 @@ mod tests {
         // the download — save "report (2).pdf" instead, and never clobber the existing file.
         let dir = tmp_dir("save_col");
         std::fs::write(dir.join("report.pdf"), b"ORIGINAL").unwrap();
-        let p = save_to_dir(&dir, "report.pdf", b"NEW-DOWNLOAD").unwrap();
+        let (p, already) = save_to_dir(&dir, "report.pdf", b"NEW-DOWNLOAD").unwrap();
         assert_eq!(PathBuf::from(&p), dir.join("report (2).pdf"), "counter goes before the extension");
+        assert!(!already);
         assert_eq!(std::fs::read(dir.join("report.pdf")).unwrap(), b"ORIGINAL", "existing file untouched");
         assert_eq!(std::fs::read(dir.join("report (2).pdf")).unwrap(), b"NEW-DOWNLOAD");
-        let p3 = save_to_dir(&dir, "report.pdf", b"THIRD").unwrap();
+        let (p3, _) = save_to_dir(&dir, "report.pdf", b"THIRD").unwrap();
         assert_eq!(PathBuf::from(&p3), dir.join("report (3).pdf"), "again-different bumps to (3)");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2215,8 +2243,9 @@ mod tests {
     fn save_collision_identical_content_is_noop() {
         let dir = tmp_dir("save_id");
         std::fs::write(dir.join("a.txt"), b"same").unwrap();
-        let p = save_to_dir(&dir, "a.txt", b"same").unwrap();
+        let (p, already) = save_to_dir(&dir, "a.txt", b"same").unwrap();
         assert_eq!(PathBuf::from(&p), dir.join("a.txt"), "re-download of identical content keeps the name");
+        assert!(already, "identical re-download reports already_present so the UI can say so");
         assert!(!dir.join("a (2).txt").exists(), "no pile-up copy for an identical re-download");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2225,7 +2254,7 @@ mod tests {
     fn save_extensionless_name_uniquifies() {
         let dir = tmp_dir("save_noext");
         std::fs::write(dir.join("README"), b"x").unwrap();
-        let p = save_to_dir(&dir, "README", b"y").unwrap();
+        let (p, _) = save_to_dir(&dir, "README", b"y").unwrap();
         assert_eq!(PathBuf::from(&p), dir.join("README (2)"), "no extension -> counter appended");
         std::fs::remove_dir_all(&dir).ok();
     }
