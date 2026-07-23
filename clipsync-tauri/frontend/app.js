@@ -63,12 +63,8 @@ function ensureToolbar() {
   toolbarTab = tab;
   const tr = document.getElementById("toolrow");
   if (tab === "clip") {
-    // count moved into the seg-tab label; 清空 moved to 配置 → 存储 (out of the quick-paste path)
-    tr.innerHTML =
-      `<div class="search"><svg width="13" height="13" viewBox="0 0 13 13"><circle cx="5" cy="5" r="4" fill="none" stroke="currentColor" stroke-width="1.5"/><line x1="8" y1="8" x2="12" y2="12" stroke="currentColor" stroke-width="1.5"/></svg><input id="searchInput" placeholder="搜索文本…"/></div>`;
-    const si = document.getElementById("searchInput");
-    si.value = search;
-    si.oninput = (e) => { search = e.target.value; selIndex = -1; renderList(lastState); };
+    // search is now persistent in the popover header (design 03, search-first); clip toolrow is empty.
+    tr.innerHTML = "";
   } else {
     tr.innerHTML = `<div class="mini" id="addBtn">➕ 添加文件</div><div class="mini" id="addFolderBtn">📁 添加文件夹</div>`;
     document.getElementById("addBtn").onclick = async () => {
@@ -100,7 +96,7 @@ function renderConn(status) {
     const n = (cfg.devices || []).filter((d) => d.online && !d.is_self).length;
     if (n > 0) text += ` · ${n} 台设备`;
   }
-  for (const id of ["connStatus", "connStatus2"]) {   // popover pill + notesview sidebar pill
+  for (const id of ["connStatus", "connStatus2", "connStatus3"]) {   // popover / notesview sidebar / quick-settings
     const el = document.getElementById(id);
     if (!el) continue;
     el.className = "sync-pill " + s[0];
@@ -116,7 +112,7 @@ async function refresh() {
   // 引擎异常（如设备身份持久化失败）优先于一切连接状态显示——离线 ≠ 网络问题。
   // 持久 chip + title 承载详情（不在此 toast——refresh 高频触发会刷屏）。
   if (st.engine_error) {
-    for (const id of ["connStatus", "connStatus2"]) {
+    for (const id of ["connStatus", "connStatus2", "connStatus3"]) {
       const el = document.getElementById(id);
       if (!el) continue;
       el.className = "sync-pill off";
@@ -249,7 +245,11 @@ const sheet = document.getElementById("sheet");
 function openConfigPanel() {
   invoke("open_settings").catch(() => {});
 }
-document.getElementById("openConfig").onclick = openConfigPanel;
+// popover ⚙ → in-place quick settings (design 04); everywhere else → full settings window (design 02)
+document.getElementById("openConfig").onclick = () => {
+  if (document.body.classList.contains("popover")) openQuickSettings();
+  else openConfigPanel();
+};
 document.getElementById("closeConfig").onclick = () => {
   cancelHotkeyCapture();
   if (IS_SETTINGS) { try { T.window.getCurrentWindow().close(); } catch (e) {} }
@@ -277,6 +277,11 @@ document.addEventListener("keydown", (e) => {
   } else if (e.shiftKey && k === "p") {
     e.preventDefault();
     if (!IS_SETTINGS) togglePin();
+  } else if (k === "f" && !e.shiftKey) {
+    if (IS_SETTINGS || sheet.classList.contains("show")) return; // no clipboard search in the settings window
+    e.preventDefault();
+    const si = document.getElementById(document.body.classList.contains("popover") ? "searchInput" : "nvSearch");
+    if (si) si.focus();
   }
 });
 // custom title-bar ✕ on the settings window
@@ -292,6 +297,7 @@ document.addEventListener("keydown", (e) => {
 function resetToMain() {
   cancelHotkeyCapture();
   sheet.classList.remove("show");
+  document.body.classList.remove("qs-open");   // dismiss in-place quick settings (popover)
   search = "";
   selIndex = -1;
   if (tab !== "clip") {
@@ -319,12 +325,15 @@ if (!IS_SETTINGS) {
   }
 }
 
-// config section nav — show ONE short section at a time so it fits a small window
-document.querySelectorAll("#cfgNav .cfg-tab").forEach((t) => t.onclick = () => {
-  const sec = t.dataset.sec;
-  document.querySelectorAll("#cfgNav .cfg-tab").forEach((x) => x.classList.toggle("active", x === t));
+// config section nav (settings window side-nav, design 02) — one section at a time + title
+function activateSection(sec) {
+  const tab = document.querySelector(`#cfgNav .cfg-tab[data-sec="${sec}"]`);
+  document.querySelectorAll("#cfgNav .cfg-tab").forEach((x) => x.classList.toggle("active", x === tab));
   document.querySelectorAll(".cfg-sec").forEach((s) => s.classList.toggle("active", s.dataset.sec === sec));
-});
+  const title = document.getElementById("cfgTitle");
+  if (title && tab) title.textContent = tab.textContent;
+}
+document.querySelectorAll("#cfgNav .cfg-tab").forEach((t) => t.onclick = () => activateSection(t.dataset.sec));
 
 function setToggle(id, on) { document.getElementById(id).classList.toggle("on", !!on); }
 function applyConfigUI() {
@@ -334,11 +343,12 @@ function applyConfigUI() {
   setToggle("t-launch", cfg.launch_at_login);
   document.getElementById("retention").value = cfg.retention || 200;
   document.getElementById("retentionVal").textContent = cfg.retention || 200;
+  updateSliderFill();
   renderDevices();
   renderPairCode();
-  document.querySelectorAll("#themeSeg .theme-opt").forEach((o) => o.classList.toggle("active", o.dataset.theme === (cfg.theme || "dark")));
+  document.querySelectorAll("#themeSeg .seg-opt").forEach((o) => o.classList.toggle("active", o.dataset.theme === (cfg.theme || "dark")));
   const pm = cfg.panel_mode || "window";
-  document.querySelectorAll("#modeSeg .theme-opt").forEach((o) => o.classList.toggle("active", o.dataset.mode === pm));
+  document.querySelectorAll("#modeSeg .seg-opt").forEach((o) => o.classList.toggle("active", o.dataset.mode === pm));
   document.body.classList.toggle("popover", pm === "popover");
   const warn = document.getElementById("cfgWarn");
   if (!cfg.has_token || !cfg.has_group_key) {
@@ -349,18 +359,29 @@ function applyConfigUI() {
   const e2eeSub = document.getElementById("e2eeSub");
   if (e2ee && e2eeSub) {
     if (cfg.has_group_key) {
-      e2ee.textContent = "🔒"; e2ee.className = "e2ee on";
-      e2eeSub.textContent = "已启用 · XChaCha20-Poly1305，中转服务器只见密文";
+      e2ee.innerHTML = '<span class="lock-ico"></span>已启用'; e2ee.className = "pill-status green";
+      e2eeSub.textContent = "XChaCha20-Poly1305 · 中转服务器只见密文";
     } else {
-      e2ee.textContent = "⚠️"; e2ee.className = "e2ee off";
+      e2ee.textContent = "未加密"; e2ee.className = "pill-status amber";
       e2eeSub.textContent = "未配置密钥 — 同步未加密";
     }
   }
   // about / update section
   setToggle("t-autoupdate", cfg.auto_update_check);
-  { const vn = document.getElementById("verNum"); if (vn && appVer) vn.textContent = "v" + appVer; }
+  if (appVer) { for (const id of ["verNum", "cfgSideVer", "qsVer"]) { const e = document.getElementById(id); if (e) e.textContent = "v" + appVer; } }
+  // settings-window sidebar footer status: online count + E2EE
+  { const ss = document.getElementById("cfgSideStatus");
+    if (ss) { const on = (cfg.devices || []).filter((d) => d.online).length;
+      ss.className = "sync-pill online"; ss.textContent = `${on} 台在线 · ${cfg.has_group_key ? "端到端加密" : "未加密"}`; } }
   applyTheme(cfg.theme || "dark");
   renderHotkey();
+}
+// paint the retention slider's filled track (blue) + white thumb (design: 存储 卡)
+function updateSliderFill() {
+  const r = document.getElementById("retention");
+  if (!r) return;
+  const pct = ((Number(r.value) - Number(r.min)) / (Number(r.max) - Number(r.min))) * 100;
+  r.style.background = `linear-gradient(to right, var(--cs-blue) 0%, var(--cs-blue) ${pct}%, rgba(255,255,255,0.14) ${pct}%, rgba(255,255,255,0.14) 100%)`;
 }
 function renderDevices() {
   const el = document.getElementById("deviceList");
@@ -375,20 +396,34 @@ function renderDevices() {
     // 直发即可：失败也无妨，下一次渲染天然再试（自愈语义）。renderDevices 是同步函数。
     invoke("set_config", { patch: { hidden_devices: hidden } }).then(() => { cfg.hidden_devices = hidden; }).catch(() => {});
   }
-  const list = all.filter((d) => d.online || !hidden.includes(d.device_id));
-  if (!list.length) {
-    el.innerHTML = `<div class="row"><div class="row-main"><div class="row-sub">同账号 + 同 group_key 的设备会自动出现在这里。</div></div></div>`;
+  const visible = all.filter((d) => d.online || !hidden.includes(d.device_id));
+  if (!visible.length) {
+    el.innerHTML = `<div class="dev-empty"><div class="row-sub">同账号 + 同 group_key 的设备会自动出现在这里。</div></div>`;
     return;
   }
-  el.innerHTML = list.map((d) => {
-    const dot = d.online ? `<div class="dot on"></div>` : `<div class="dot off"></div>`;
-    const name = esc(d.label || "设备") + (d.is_self ? " · 这台" : "");
-    const status = d.online ? "在线" : (d.last_seen ? rel(d.last_seen) : "离线");
+  // fold same-name offline duplicates of an online device into one collapsed 「N 条旧记录」 row
+  // (design 02: 同名设备的历史配对默认折叠, humanized time — not flattened into the main list).
+  const onlineNames = new Set(visible.filter((d) => d.online).map((d) => d.label || "设备"));
+  const stale = visible.filter((d) => !d.online && !d.is_self && onlineNames.has(d.label || "设备"));
+  const staleIds = new Set(stale.map((d) => d.device_id));
+  const primary = visible.filter((d) => !staleIds.has(d.device_id));
+  const rowHtml = (d) => {
+    const name = esc(d.label || "设备");
+    const self = d.is_self ? `<span class="dev-self">这台</span>` : "";
+    const stat = d.online
+      ? `<div class="dev-stat on"><span class="d"></span>在线</div>`
+      : `<div class="dev-stat off"><span class="d"></span>${d.last_seen ? esc(rel(d.last_seen)) : "离线"}</div>`;
     // remove (forget) only offline, non-self devices — a live device can't be removed
     const del = (!d.online && !d.is_self && d.device_id)
       ? `<div class="dev-del" data-del-dev="${esc(d.device_id)}" title="从列表移除（该设备再次上线会重新出现）">✕</div>` : "";
-    return `<div class="row">${dot}<div class="row-main"><div class="row-label">${name}</div></div><div class="row-sub">${status}</div>${del}</div>`;
-  }).join("");
+    return `<div class="dev-row${d.online ? "" : " offline"}"><div class="dev-box"><span class="dev-ic"></span></div><div class="dev-name"><span class="nm">${name}</span>${self}</div>${stat}${del}</div>`;
+  };
+  let html = `<div class="group">${primary.map(rowHtml).join("")}</div>`;
+  if (stale.length) {
+    const names = stale.map((d) => esc(d.label || "设备")).join("、");
+    html += `<div class="dev-stale"><div class="dev-stale-main"><div class="dev-stale-t">${stale.length} 条旧记录</div><div class="dev-stale-s">同名设备的历史配对（${names}），默认折叠</div></div><div class="btn ghost" id="devStaleClear">清理</div></div>`;
+  }
+  el.innerHTML = html;
   el.querySelectorAll("[data-del-dev]").forEach((b) => b.onclick = async (e) => {
     e.stopPropagation();
     const id = b.dataset.delDev;
@@ -400,6 +435,12 @@ function renderDevices() {
       toast("已从列表移除");
     } // 失败时 patchCfg 已回滚并提示——不再叠加「已移除」的假成功提示
   });
+  const sc = document.getElementById("devStaleClear");
+  if (sc) sc.onclick = async () => {
+    const hid = (cfg.hidden_devices || []).slice();
+    stale.forEach((d) => { if (d.device_id && !hid.includes(d.device_id)) hid.push(d.device_id); });
+    if (await patchCfg({ hidden_devices: hid })) { renderDevices(); toast("已清理旧记录"); }
+  };
 }
 async function patchCfg(p) {
   const prev = {};
@@ -427,19 +468,19 @@ bindToggle("t-autoclean", "autoclean_7d");
 bindToggle("t-launch", "launch_at_login");
 
 const ret = document.getElementById("retention");
-ret.oninput = () => { document.getElementById("retentionVal").textContent = ret.value; };
+ret.oninput = () => { document.getElementById("retentionVal").textContent = ret.value; updateSliderFill(); };
 ret.onchange = async () => { await patchCfg({ retention: Number(ret.value) }); };
 
-document.querySelectorAll("#themeSeg .theme-opt").forEach((o) => o.onclick = async () => {
-  document.querySelectorAll("#themeSeg .theme-opt").forEach((x) => x.classList.remove("active"));
+document.querySelectorAll("#themeSeg .seg-opt").forEach((o) => o.onclick = async () => {
+  document.querySelectorAll("#themeSeg .seg-opt").forEach((x) => x.classList.remove("active"));
   o.classList.add("active");
   applyTheme(o.dataset.theme);
   await patchCfg({ theme: o.dataset.theme });
 });
 
 // floating mode (big window vs menu-bar popover)
-document.querySelectorAll("#modeSeg .theme-opt").forEach((o) => o.onclick = async () => {
-  document.querySelectorAll("#modeSeg .theme-opt").forEach((x) => x.classList.remove("active"));
+document.querySelectorAll("#modeSeg .seg-opt").forEach((o) => o.onclick = async () => {
+  document.querySelectorAll("#modeSeg .seg-opt").forEach((x) => x.classList.remove("active"));
   o.classList.add("active");
   const m = o.dataset.mode;
   cfg.panel_mode = m;
@@ -565,11 +606,18 @@ async function renderPairCode() {
   const hostBtn = document.getElementById("pairHostBtn");
   const codeEl = document.getElementById("pairShortCode");
   const hostStatus = document.getElementById("pairHostStatus");
+  const copyBtn = document.getElementById("pairCopyBtn");
   if (hostBtn) hostBtn.onclick = async () => {
-    if (codeEl) { codeEl.style.display = "none"; codeEl.textContent = ""; }
+    if (codeEl) codeEl.textContent = "";   // box stays laid out (design: 生成/码/复制 三件套一行)
     if (hostStatus) hostStatus.textContent = "正在生成配对码…";
     try { await invoke("pair_host_start"); }
     catch (e) { if (hostStatus) hostStatus.textContent = "失败：" + e; }
+  };
+  if (copyBtn) copyBtn.onclick = async () => {
+    const t = (codeEl && codeEl.textContent || "").trim();
+    if (!t) { toast("请先生成配对码"); return; }
+    try { await invoke("copy_secret_text", { text: t }); toast("已复制配对码（私密模式）"); }
+    catch (e) { toast("复制失败：" + e); }
   };
   const joinBtn = document.getElementById("pairJoinBtn");
   const joinStatus = document.getElementById("pairJoinStatus");
@@ -593,13 +641,13 @@ async function renderPairCode() {
   };
   if (T && T.event) {
     T.event.listen("pair-code", (e) => {
-      if (codeEl) { codeEl.textContent = e.payload || ""; codeEl.style.display = "block"; }
+      if (codeEl) codeEl.textContent = e.payload || "";
       if (hostStatus) hostStatus.textContent = "把这个码输入到新设备（2 分钟内有效）";
     });
     T.event.listen("pair-result", (e) => {
       const ok = e.payload && e.payload.ok;
       if (hostStatus) hostStatus.textContent = ok ? "✓ 新设备已链接" : ("失败：" + ((e.payload && e.payload.error) || ""));
-      if (!ok && codeEl) codeEl.style.display = "none";
+      if (!ok && codeEl) codeEl.textContent = "";
     });
   }
 }
@@ -849,7 +897,7 @@ function renderNvDevices() {
   const grp = document.getElementById("nvDevGrp");
   if (grp) grp.style.display = names.length ? "" : "none";
   dv.innerHTML = names.map((n) =>
-    `<div class="nv-src" data-f="dev:${esc(n)}"><span class="nv-ic">🖥</span><span class="nv-n">${esc(n)}</span><span class="nv-c">${counts[n]}</span></div>`
+    `<div class="nv-src" data-f="dev:${esc(n)}"><span class="nv-ic"><span class="dev-ic"></span></span><span class="nv-n">${esc(n)}</span><span class="nv-c">${counts[n]}</span></div>`
   ).join("");
 }
 
@@ -861,6 +909,14 @@ function renderNotes() {
   if (!el || el.offsetParent === null) return;
   const st0 = el.scrollTop; // keep the user's scroll position across re-renders
   nvUpdateCounts();
+  { // status-bar counts (design 01): 今天 N 条 · 全部 M 条
+    const nc = document.getElementById("nvCounts");
+    if (nc) {
+      const allRows = (lastState.history || []).concat(lastState.stash || []);
+      const today = allRows.filter((r) => nvTimeBucket(r.ts) === "今天").length;
+      nc.textContent = `今天 ${today} 条 · 全部 ${allRows.length} 条`;
+    }
+  }
   renderNvDevices();
   document.querySelectorAll("#nvSrcs .nv-src").forEach((x) => x.classList.toggle("active", x.dataset.f === nvFilter));
   const rows = nvRows();
@@ -921,6 +977,9 @@ function renderNotes() {
   });
   const nvs = document.getElementById("nvSearch");
   if (nvs) nvs.oninput = (e) => { search = e.target.value; renderNotes(); };
+  // persistent popover search (design 03 header — search-first, not remounted per tab)
+  const si = document.getElementById("searchInput");
+  if (si) si.oninput = (e) => { search = e.target.value; selIndex = -1; renderList(lastState); };
 })();
 
 // revision-gated polling: cheap get_revision each tick; only re-render on change.
@@ -940,7 +999,14 @@ async function tick() {
     }
   } finally { tickRunning = false; }
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) { lastRev = ""; tick(); } });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  lastRev = ""; tick();
+  // popover opens focused on search (design: 弹窗打开即聚焦搜索框)
+  if (!IS_SETTINGS && document.body.classList.contains("popover") && !document.body.classList.contains("qs-open")) {
+    const si = document.getElementById("searchInput"); if (si) setTimeout(() => si.focus(), 30);
+  }
+});
 
 // boot
 if (IS_SETTINGS) {
@@ -968,8 +1034,7 @@ if (IS_SETTINGS) {
       const fs = localStorage.getItem("focusSection");
       if (fs) {
         localStorage.removeItem("focusSection");
-        const sec = document.querySelector(`.cfg-sec[data-sec="${fs}"]`);
-        if (sec) sec.scrollIntoView({ block: "start" });
+        if (document.querySelector(`#cfgNav .cfg-tab[data-sec="${fs}"]`)) activateSection(fs);
       }
     } catch (_) {}
   }
@@ -980,11 +1045,71 @@ if (!IS_SETTINGS) {
   setInterval(tick, 300); // revision check is cheap (no image encoding) — poll often so stash/clip sync feels live
 }
 
-// keep the device list live while the config sheet is open (always true in the settings window)
+// Keep the device roster live EVERYWHERE (not only when the settings sheet is open): the main
+// window's bottom status pill shows "已同步 · N 台设备" from cfg.devices, so it must refresh in
+// the main/popover views too — otherwise the count is frozen at the boot value (empty if the
+// engine hadn't yet learned its peers at boot) and reads as "0 devices". renderConn is called
+// every 300ms by refresh() and picks up the freshened cfg.devices; renderDevices (the settings
+// list) is only re-rendered when that sheet is actually visible.
 setInterval(async () => {
-  if (!sheet.classList.contains("show")) return;
   try {
     const c = await invoke("get_config");
-    if (c) { cfg.devices = c.devices; cfg.hidden_devices = c.hidden_devices; renderDevices(); }
+    if (!c) return;
+    cfg.devices = c.devices;
+    cfg.hidden_devices = c.hidden_devices;
+    if (lastState) renderConn(lastState.engine_error ? 0 : lastState.sync_status); // update the pill count now
+    if (sheet.classList.contains("show")) renderDevices();
   } catch (e) {}
 }, 2000);
+
+// ---- 04 popover quick settings (macOS only): in-place page reached from the popover ⚙.
+// Toggles hot-apply to the SAME config keys; jumps open the full settings window. ----
+function openQuickSettings() {
+  document.body.classList.add("qs-open");
+  try { applyQuickUI(); } catch (e) {}
+}
+function applyQuickUI() {
+  setToggle("qs-sync", cfg.sync_enabled);
+  setToggle("qs-image", cfg.image_sync);
+  setToggle("qs-launch", cfg.launch_at_login);
+  const pm = cfg.panel_mode || "window";
+  document.querySelectorAll("#qsModeSeg .seg-opt").forEach((o) => o.classList.toggle("active", o.dataset.mode === pm));
+  const on = (cfg.devices || []).filter((d) => d.online).length;
+  const qh = document.querySelector("#qsDevices .qs-hint"); if (qh) qh.textContent = `${on} 台在线`;
+  if (appVer) { const qv = document.getElementById("qsVer"); if (qv) qv.textContent = "v" + appVer; }
+}
+{
+  const qsBack = document.getElementById("qsBack");
+  if (qsBack) qsBack.onclick = () => document.body.classList.remove("qs-open");
+  const qsOpenFull = document.getElementById("qsOpenFull");
+  if (qsOpenFull) qsOpenFull.onclick = () => { document.body.classList.remove("qs-open"); openConfigPanel(); };
+  const qsDevices = document.getElementById("qsDevices");
+  if (qsDevices) qsDevices.onclick = () => { try { localStorage.setItem("focusSection", "devices"); } catch (_) {} document.body.classList.remove("qs-open"); openConfigPanel(); };
+  const qsPair = document.getElementById("qsPair");
+  if (qsPair) qsPair.onclick = () => { try { localStorage.setItem("focusSection", "pair"); } catch (_) {} document.body.classList.remove("qs-open"); openConfigPanel(); };
+  const qsBind = (id, key) => { const el = document.getElementById(id); if (!el) return;
+    el.onclick = async () => { const v = !el.classList.contains("on"); setToggle(id, v); await patchCfg({ [key]: v }); }; };
+  qsBind("qs-sync", "sync_enabled");
+  qsBind("qs-image", "image_sync");
+  qsBind("qs-launch", "launch_at_login");
+  document.querySelectorAll("#qsModeSeg .seg-opt").forEach((o) => o.onclick = async () => {
+    document.querySelectorAll("#qsModeSeg .seg-opt").forEach((x) => x.classList.remove("active"));
+    o.classList.add("active");
+    const m = o.dataset.mode; cfg.panel_mode = m;
+    document.body.classList.toggle("popover", m === "popover");
+    if (m !== "popover") document.body.classList.remove("qs-open"); // left popover → close quick settings
+    try { await invoke("set_panel_mode", { mode: m }); } catch (e) { toast("切换失败：" + e); }
+  });
+}
+
+// ---- Windows custom window controls (─ □ ✕). No-op on macOS (elements are .win-only). ----
+{
+  const each = (sel, fn) => document.querySelectorAll(sel).forEach((b) => b.onclick = fn);
+  each("[data-win-min]", () => { try { T.window.getCurrentWindow().minimize(); } catch (e) {} });
+  each("[data-win-max]", async () => { try { const w = T.window.getCurrentWindow(); (await w.isMaximized()) ? await w.unmaximize() : await w.maximize(); } catch (e) {} });
+  each("[data-win-close]", () => { try { IS_SETTINGS ? T.window.getCurrentWindow().close() : T.window.getCurrentWindow().hide(); } catch (e) {} });
+}
+
+// settings-window sidebar version (set once app_version resolves, even before applyConfigUI)
+(async () => { try { if (!appVer) appVer = await invoke("app_version"); } catch (e) {}
+  if (appVer) { for (const id of ["cfgSideVer", "qsVer"]) { const e = document.getElementById(id); if (e) e.textContent = "v" + appVer; } } })();

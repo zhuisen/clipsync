@@ -9,48 +9,44 @@
 </head>
 <body>
   <div id="app">
-    <!-- custom title bar for the (decorationless) settings window — drag + ✕ close -->
-    <div class="settings-bar" data-tauri-drag-region>
-      <span class="settings-title">设置</span>
-      <div class="settings-close" id="settingsClose" title="关闭 (⌘W)">✕</div>
-    </div>
+    <!-- breathing neon rim (D2) — pointer-events:none so it never blocks clicks -->
+    <div class="rim" aria-hidden="true"></div>
+    <!-- macOS window drag strip (native traffic lights overlay here in popover) -->
     <div class="titlebar" data-tauri-drag-region></div>
+
     <div class="body">
-      <!-- compact single-column layout (menu-bar popover mode) -->
+      <!-- ============ 03 menu-bar popover (search-first) — body.popover ============ -->
       <div class="compact">
         <div class="phead" data-tauri-drag-region>
-          <span class="logo-mark" data-tauri-drag-region>
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
-          </span>
-          <div class="phead-txt" data-tauri-drag-region>
-            <div class="logo" data-tauri-drag-region>Clipsync</div>
-            <div class="sync-pill off" id="connStatus" title="同步状态">离线</div>
+          <div class="search">
+            <svg class="mag" width="13" height="13" viewBox="0 0 13 13"><circle cx="5" cy="5" r="4" fill="none" stroke="currentColor" stroke-width="1.5"/><line x1="8" y1="8" x2="12" y2="12" stroke="currentColor" stroke-width="1.5"/></svg>
+            <input id="searchInput" placeholder="搜索剪贴板…" />
           </div>
-          <div class="phead-actions">
-            <div class="iconbtn" id="pin" title="置顶 · 保持打开 (⌘⇧P)">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M15 2H9a2 2 0 0 0-1.4 3.4L9 7v4l-2 2v1h10v-1l-2-2V7l1.4-1.6A2 2 0 0 0 15 2z"/></svg>
-            </div>
-            <div class="iconbtn" id="openConfig" title="设置 (⌘,)">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-            </div>
-          </div>
+          <!-- pin kept for wiring (⌘⇧P / always-on-top); hidden per design 03 -->
+          <div class="iconbtn" id="pin" style="display:none" title="置顶 · 保持打开 (⌘⇧P)">📌</div>
+          <div class="iconbtn gear" id="openConfig" title="快速设置">⚙︎</div>
         </div>
-        <div class="pdiv"></div>
         <div class="seg">
           <div class="seg-item active" data-tab="clip">剪贴板</div>
           <div class="seg-item" data-tab="stash">收纳箱 (0)</div>
         </div>
         <div class="toolrow" id="toolrow"></div>
         <div class="list" id="list"></div>
+        <div class="pfoot">
+          <div class="sync-pill off" id="connStatus" title="同步状态">离线</div>
+          <div class="grow"></div>
+          <span class="kc mac-only">⏎</span><span class="kc win-only">Enter</span>
+          <span class="kc-lbl">粘贴</span>
+        </div>
       </div>
 
-      <!-- 2-pane Notes-style browser (large-window mode): sources sidebar + grouped list -->
+      <!-- ============ 01 main window (nav) — body:not(.popover) ============ -->
       <div class="notesview">
         <div class="nv-side" data-tauri-drag-region>
+          <div class="nv-tl" data-tauri-drag-region></div>
           <div class="nv-brand" data-tauri-drag-region>
-            <span class="logo-mark"></span>
-            <span class="logo">Clipsync</span>
-            <span class="sync-pill off" id="connStatus2" title="同步状态">离线</span>
+            <img class="brand-ico" src="appicon.png" alt="Clipsync" />
+            <span class="brand-name">Clipsync</span>
           </div>
           <div class="nv-srcs" id="nvSrcs">
             <div class="nv-src active" data-f="all"><span class="nv-ic">📋</span><span class="nv-n">全部</span><span class="nv-c"></span></div>
@@ -58,33 +54,53 @@
             <div class="nv-grp">类型</div>
             <div class="nv-src" data-f="text"><span class="nv-ic">🔤</span><span class="nv-n">文本</span><span class="nv-c"></span></div>
             <div class="nv-src" data-f="url"><span class="nv-ic">🔗</span><span class="nv-n">链接</span><span class="nv-c"></span></div>
-            <div class="nv-src" data-f="img"><span class="nv-ic">🖼</span><span class="nv-n">图片</span><span class="nv-c"></span></div>
+            <div class="nv-src" data-f="img"><span class="nv-ic">🖼️</span><span class="nv-n">图片</span><span class="nv-c"></span></div>
             <div class="nv-src" data-f="stash"><span class="nv-ic">📥</span><span class="nv-n">收纳箱</span><span class="nv-c"></span></div>
             <div class="nv-grp" id="nvDevGrp" style="display:none;">设备</div>
             <div id="nvDevices"></div>
+          </div>
+          <div class="nv-foot">
+            <div class="sync-pill off" id="connStatus2" title="同步状态">离线</div>
           </div>
         </div>
         <div class="nv-main">
           <div class="nv-top" data-tauri-drag-region>
             <div class="nv-search">
-              <svg width="13" height="13" viewBox="0 0 13 13"><circle cx="5" cy="5" r="4" fill="none" stroke="currentColor" stroke-width="1.5"/><line x1="8" y1="8" x2="12" y2="12" stroke="currentColor" stroke-width="1.5"/></svg>
+              <svg class="mag" width="13" height="13" viewBox="0 0 13 13"><circle cx="5" cy="5" r="4" fill="none" stroke="currentColor" stroke-width="1.5"/><line x1="8" y1="8" x2="12" y2="12" stroke="currentColor" stroke-width="1.5"/></svg>
               <input id="nvSearch" placeholder="搜索剪贴板…"/>
+              <span class="kc mac-only">⌘F</span><span class="kc win-only">Ctrl+F</span>
             </div>
             <div class="nv-actions">
               <div class="pill icon" id="pin2" title="置顶 · 保持打开 (⌘⇧P)">📌</div>
               <div class="pill" id="openConfig2" title="设置 (⌘,)">配置</div>
             </div>
+            <div class="win-controls win-only" id="winCtlMain">
+              <div class="wc min" data-win-min title="最小化">─</div>
+              <div class="wc max" data-win-max title="最大化">□</div>
+              <div class="wc close" data-win-close title="关闭">✕</div>
+            </div>
           </div>
           <div class="nv-list" id="nvList"></div>
+          <div class="nv-statusbar">
+            <span class="kc mac-only">↑↓</span><span class="kc win-only">↑↓</span><span class="kc-lbl">选择</span>
+            <span class="kc mac-only">⏎</span><span class="kc win-only">Enter</span><span class="kc-lbl">粘贴</span>
+            <span class="kc mac-only">⌘P</span><span class="kc win-only">Ctrl+P</span><span class="kc-lbl">置顶</span>
+            <div class="grow"></div>
+            <span class="nv-counts" id="nvCounts"></span>
+          </div>
         </div>
       </div>
 
-      <!-- config: in-place full-bleed view (replaces the clipboard view; no modal
-           card, no scrim, no 100vh). Reuses .body's flex chain so it fills the
-           real window box. Keeps id="sheet" + .show toggle so app.js is unchanged. -->
+      <!-- ============ 02 settings window (side-nav, 6 sections) — #sheet ============ -->
       <div class="cfgview" id="sheet">
-        <div class="cfg-bar">
-          <div class="cfg-back" id="closeConfig" title="返回剪贴板">‹</div>
+        <div class="cfg-side" data-tauri-drag-region>
+          <div class="cfg-side-brand">
+            <img class="brand-ico lg" src="appicon.png" alt="Clipsync" />
+            <div class="cfg-side-id">
+              <div class="brand-name">Clipsync</div>
+              <div class="brand-ver" id="cfgSideVer">…</div>
+            </div>
+          </div>
           <div class="cfg-nav" id="cfgNav">
             <div class="cfg-tab active" data-sec="sync">同步</div>
             <div class="cfg-tab" data-sec="devices">设备</div>
@@ -93,151 +109,214 @@
             <div class="cfg-tab" data-sec="pair">配对</div>
             <div class="cfg-tab" data-sec="about">关于</div>
           </div>
+          <div class="cfg-side-foot">
+            <div class="sync-pill online" id="cfgSideStatus">端到端加密</div>
+          </div>
         </div>
 
-        <div id="cfgWarn" class="warn" style="display:none;"></div>
-
-        <div class="cfg-body">
-          <div class="cfg-sec active" data-sec="sync">
-            <div class="group">
-              <div class="row">
-                <div class="row-main"><div class="row-label">同步剪贴板</div><div class="row-sub">在所有设备间保持剪贴板一致</div></div>
-                <button class="toggle" id="t-sync"><span class="knob"></span></button>
-              </div>
-              <div class="row">
-                <div class="row-main"><div class="row-label">同步图片与文件</div><div class="row-sub">关闭后只同步文本</div></div>
-                <button class="toggle" id="t-image"><span class="knob"></span></button>
-              </div>
-              <div class="row">
-                <div class="row-main"><div class="row-label">端到端加密</div><div class="row-sub" id="e2eeSub">所有内容加密，中转服务器只见密文</div></div>
-                <div class="e2ee" id="e2eeBadge">🔒</div>
-              </div>
-              <div class="row">
-                <div class="row-main"><div class="row-label">登录时启动</div><div class="row-sub">开机登录后自动运行并连接同步</div></div>
-                <button class="toggle" id="t-launch"><span class="knob"></span></button>
-              </div>
+        <div class="cfg-content">
+          <div class="cfg-head" data-tauri-drag-region>
+            <div class="cfg-title" id="cfgTitle">同步</div>
+            <div class="cfg-x" id="closeConfig" title="关闭 (⌘W)">✕</div>
+            <div class="win-controls win-only">
+              <div class="wc min" data-win-min title="最小化">─</div>
+              <div class="wc close" data-win-close title="关闭">✕</div>
             </div>
           </div>
 
-          <div class="cfg-sec" data-sec="devices">
-            <div class="group" id="deviceList"></div>
-          </div>
+          <div id="cfgWarn" class="warn" style="display:none;"></div>
 
-          <div class="cfg-sec" data-sec="storage">
-            <div class="group">
-              <div class="row">
-                <div class="row-main"><div class="row-label">保留上限</div><div class="row-sub">超过后自动删除最旧条目</div></div>
-                <div class="slider-wrap">
-                  <input type="range" min="20" max="500" step="10" class="slider" id="retention" />
-                  <div class="slider-val" id="retentionVal">200</div>
+          <div class="cfg-body">
+            <!-- ---- 同步 ---- -->
+            <div class="cfg-sec active" data-sec="sync">
+              <div class="group">
+                <div class="row">
+                  <div class="row-main"><div class="row-label">同步剪贴板</div><div class="row-sub">在所有设备间保持剪贴板一致</div></div>
+                  <button class="toggle" id="t-sync"><span class="knob"></span></button>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">同步图片与文件</div><div class="row-sub">关闭后只同步文本</div></div>
+                  <button class="toggle" id="t-image"><span class="knob"></span></button>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">端到端加密</div><div class="row-sub" id="e2eeSub">XChaCha20-Poly1305 · 中转服务器只见密文</div></div>
+                  <div class="pill-status green" id="e2eeBadge"><span class="lock-ico"></span>已启用</div>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label"><span class="mac-only">登录时启动</span><span class="win-only">开机自启动</span></div><div class="row-sub">开机登录后自动运行并连接同步</div></div>
+                  <button class="toggle" id="t-launch"><span class="knob"></span></button>
                 </div>
               </div>
-              <div class="row">
-                <div class="row-main"><div class="row-label">自动清理 7 天前条目</div></div>
-                <button class="toggle" id="t-autoclean"><span class="knob"></span></button>
-              </div>
-              <div class="row">
-                <div class="row-main"><div class="row-label">清空剪贴板历史</div><div class="row-sub">删除全部历史条目（含置顶）；收纳箱不受影响</div></div>
-                <div class="mini danger" id="clearHistoryBtn">清空</div>
-              </div>
             </div>
-          </div>
 
-          <div class="cfg-sec" data-sec="appearance">
-            <div class="group">
-              <div class="row">
-                <div class="row-main"><div class="row-label">主题</div></div>
-                <div class="theme-seg" id="themeSeg">
-                  <div class="theme-opt" data-theme="light">浅色</div>
-                  <div class="theme-opt" data-theme="dark">深色</div>
-                  <div class="theme-opt" data-theme="system">跟随系统</div>
-                </div>
-              </div>
-              <div class="row">
-                <div class="row-main"><div class="row-label">悬浮模式</div><div class="row-sub">大窗口 / 菜单栏点开的小面板（点别处自动收起）</div></div>
-                <div class="theme-seg" id="modeSeg">
-                  <div class="theme-opt" data-mode="window">大窗口</div>
-                  <div class="theme-opt" data-mode="popover">菜单栏弹窗</div>
-                </div>
-              </div>
-              <div class="row">
-                <div class="row-main"><div class="row-label">唤起面板</div><div class="row-sub">点击右侧按键后按下新组合（需含 ⌘/Ctrl/⌥/⇧）</div></div>
-                <div class="keycaps" id="hotkeyCap" title="点击录制快捷键"></div>
-              </div>
+            <!-- ---- 设备 ---- -->
+            <div class="cfg-sec" data-sec="devices">
+              <div id="deviceList"></div>
             </div>
-          </div>
 
-          <div class="cfg-sec" data-sec="pair">
-            <div class="group">
-              <div class="row">
-                <div class="row-main">
-                  <div class="row-label">链接新设备</div>
-                  <div class="row-sub">在这台已配置的设备上生成一次性配对码，到新设备输入即可自动加入同步组（密钥经加密握手传输，配对码本身不含明文密钥）</div>
-                  <div class="mini" id="pairHostBtn" style="margin-top:8px;">生成配对码</div>
-                  <div class="paircode" id="pairShortCode" title="点击复制（私密模式）" style="display:none;margin-top:10px;font-size:22px;letter-spacing:3px;text-align:center;"></div>
-                  <div class="row-sub" id="pairHostStatus" style="margin-top:6px;"></div>
+            <!-- ---- 存储 ---- -->
+            <div class="cfg-sec" data-sec="storage">
+              <div class="group">
+                <div class="row">
+                  <div class="row-main"><div class="row-label">保留上限</div><div class="row-sub">超过后自动删除最旧条目</div></div>
+                  <div class="slider-wrap">
+                    <input type="range" min="20" max="500" step="10" class="slider" id="retention" />
+                    <div class="slider-val" id="retentionVal">200</div>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">自动清理 7 天前条目</div></div>
+                  <button class="toggle" id="t-autoclean"><span class="knob"></span></button>
+                </div>
+              </div>
+              <div class="danger-block">
+                <div class="section-label danger">危险操作</div>
+                <div class="danger-card">
+                  <div class="row-main"><div class="row-label">清空剪贴板历史</div><div class="row-sub">删除全部历史条目（含置顶）；收纳箱不受影响</div></div>
+                  <div class="btn danger-confirm" id="clearHistoryBtn">清空</div>
                 </div>
               </div>
             </div>
-            <div class="group">
-              <div class="row">
-                <div class="row-main">
-                  <div class="row-label">输入配对码（新设备）</div>
-                  <div class="row-sub">在新设备粘贴/输入上面的配对码，自动获取配置并重启生效；设备名需与其它设备不同</div>
-                  <input id="pairJoinInput" class="pair-input" placeholder="XXXXX-YYYYYY" style="text-transform:uppercase;" />
-                  <input id="pairJoinDevice" class="pair-input" placeholder="本机名称（留空用主机名）" />
-                  <div class="mini" id="pairJoinBtn" style="margin-top:8px;">链接并重启</div>
-                  <div class="row-sub" id="pairJoinStatus" style="margin-top:6px;"></div>
+
+            <!-- ---- 外观 ---- -->
+            <div class="cfg-sec" data-sec="appearance">
+              <div class="group">
+                <div class="row">
+                  <div class="row-main"><div class="row-label">主题</div></div>
+                  <div class="segmented" id="themeSeg">
+                    <div class="seg-opt" data-theme="light">浅色</div>
+                    <div class="seg-opt" data-theme="dark">深色</div>
+                    <div class="seg-opt" data-theme="system">跟随系统</div>
+                  </div>
+                </div>
+                <div class="row mac-only">
+                  <div class="row-main"><div class="row-label">悬浮模式</div><div class="row-sub">菜单栏弹窗点击别处自动收起</div></div>
+                  <div class="segmented" id="modeSeg">
+                    <div class="seg-opt" data-mode="window">大窗口</div>
+                    <div class="seg-opt" data-mode="popover">菜单栏弹窗</div>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">唤起面板</div><div class="row-sub"><span class="mac-only">点击按键区按下新组合（需含 ⌘/Ctrl/⌥/⇧）</span><span class="win-only">点击按键区按下新组合（需含 Ctrl/Alt/Shift/Win）</span></div></div>
+                  <div class="keycaps" id="hotkeyCap" title="点击录制快捷键"></div>
                 </div>
               </div>
             </div>
-            <details class="group">
-              <summary class="row-label" style="cursor:pointer;padding:2px 0;">高级：离线配对码（含明文密钥，勿外传）</summary>
-              <div class="row">
-                <div class="row-main">
-                  <div class="row-sub">本机配对码 — 点击复制（私密模式：不进剪贴板历史/不同步），到新设备粘贴导入</div>
-                  <div class="paircode" id="pairCode" title="点击复制（私密模式）">…</div>
+
+            <!-- ---- 配对 ---- -->
+            <div class="cfg-sec" data-sec="pair">
+              <div class="pair-block">
+                <div class="section-label">本机 · 生成配对码</div>
+                <div class="group pad">
+                  <div class="pair-desc">生成一次性配对码，新设备输入后自动加入同步组。密钥经加密握手传输，配对码本身不含明文密钥。</div>
+                  <div class="pair-hostrow">
+                    <div class="btn primary" id="pairHostBtn">生成配对码</div>
+                    <div class="paircode short" id="pairShortCode" title="点击复制（私密模式）"></div>
+                    <div class="btn ghost" id="pairCopyBtn">复制</div>
+                  </div>
+                  <div class="pair-status" id="pairHostStatus"></div>
                 </div>
               </div>
-              <div class="row">
-                <div class="row-main">
-                  <div class="row-sub">导入离线配对码 — 粘贴上面的码，写入配置并重启</div>
+              <div class="pair-block">
+                <div class="section-label">新设备 · 输入配对码</div>
+                <div class="group pad">
+                  <div class="pair-desc">粘贴配对码，自动获取配置并重启生效。设备名需与其它设备不同。</div>
+                  <div class="pair-inputs">
+                    <input id="pairJoinInput" class="pair-input" placeholder="XXXXX-YYYYYY" style="text-transform:uppercase;" />
+                    <input id="pairJoinDevice" class="pair-input" placeholder="本机名称（留空用主机名）" />
+                  </div>
+                  <div class="btn primary" id="pairJoinBtn">链接并重启</div>
+                  <div class="pair-status" id="pairJoinStatus"></div>
+                </div>
+              </div>
+              <details class="pair-adv">
+                <summary><span class="adv-arrow"></span>高级：离线配对码<span class="adv-warn">含明文密钥，勿外传</span></summary>
+                <div class="adv-body">
+                  <div class="pair-sub">本机配对码 — 点击复制（私密模式：不进历史/不同步），到新设备粘贴导入</div>
+                  <div class="paircode danger" id="pairCode" title="点击复制（私密模式）">…</div>
+                  <div class="pair-sub">导入离线配对码 — 粘贴上面的码，写入配置并重启</div>
                   <input id="pairInput" class="pair-input" placeholder="clipsync1:…" />
                   <input id="pairDevice" class="pair-input" placeholder="本机名称（留空用主机名）" />
-                  <div class="mini" id="pairImport" style="margin-top:8px;">导入并重启</div>
+                  <div class="btn primary" id="pairImport" style="margin-top:8px;">导入并重启</div>
+                </div>
+              </details>
+            </div>
+
+            <!-- ---- 关于 ---- -->
+            <div class="cfg-sec" data-sec="about">
+              <div class="about-head">
+                <img class="about-ico" src="appicon.png" alt="Clipsync" />
+                <div class="about-name">Clipsync</div>
+                <div class="about-tag">跨设备端到端加密剪贴板同步</div>
+              </div>
+              <div class="group">
+                <div class="row">
+                  <div class="row-main"><div class="row-label">版本</div><div class="row-sub ok" id="verState">已是最新</div></div>
+                  <div class="ver-wrap"><span class="ver-num" id="verNum">…</span><div class="btn ghost-blue" id="checkUpdate">检查更新</div></div>
+                </div>
+                <div class="row" id="updateRow" style="display:none;">
+                  <div class="row-main"><div class="row-sub" id="updateMsg"></div></div>
+                  <a class="about-link" id="updateLink" href="#" style="display:none;">下载</a>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">自动检查更新</div><div class="row-sub">每 12 小时静默检查一次，发现新版本才通知</div></div>
+                  <button class="toggle" id="t-autoupdate"><span class="knob"></span></button>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">项目主页</div></div>
+                  <a class="about-link" id="homeLink" href="#">github.com/zhuisen/clipsync</a>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">版权</div></div>
+                  <div class="row-sub muted">© 2026 Clipsync</div>
                 </div>
               </div>
-            </details>
+            </div>
           </div>
+        </div>
+      </div>
 
-          <div class="cfg-sec" data-sec="about">
-            <div class="about-head">
-              <div class="about-name">Clipsync</div>
-              <div class="about-tag">跨设备端到端加密剪贴板同步</div>
-            </div>
-            <div class="group">
-              <div class="row">
-                <div class="row-main"><div class="row-label">版本</div></div>
-                <div class="ver-wrap"><span class="ver-num" id="verNum">…</span><div class="mini" id="checkUpdate">检查更新</div></div>
-              </div>
-              <div class="row" id="updateRow" style="display:none;">
-                <div class="row-main"><div class="row-sub" id="updateMsg"></div></div>
-                <a class="about-link" id="updateLink" href="#" style="display:none;">下载</a>
-              </div>
-              <div class="row">
-                <div class="row-main"><div class="row-label">自动检查更新</div><div class="row-sub">每 12 小时用本机 GitHub 登录静默查一次，发现新版本才通知你。</div></div>
-                <button class="toggle" id="t-autoupdate"><span class="knob"></span></button>
-              </div>
-              <div class="row">
-                <div class="row-main"><div class="row-label">项目主页</div></div>
-                <a class="about-link" id="homeLink" href="#">github.com/zhuisen/clipsync</a>
-              </div>
-              <div class="row">
-                <div class="row-main"><div class="row-label">版权</div></div>
-                <div class="row-sub" style="margin-top:0;">© 2026 Clipsync</div>
-              </div>
+      <!-- ============ 04 popover quick-settings — body.popover.qs-open ============ -->
+      <div class="qsview" id="qsheet">
+        <div class="qs-head" data-tauri-drag-region>
+          <div class="iconbtn back" id="qsBack" title="返回">‹</div>
+          <div class="qs-title">设置</div>
+          <div class="grow"></div>
+          <div class="qs-ver" id="qsVer">…</div>
+        </div>
+        <div class="qs-card">
+          <div class="qs-row">
+            <div class="qs-label">同步剪贴板</div>
+            <button class="toggle sm" id="qs-sync"><span class="knob"></span></button>
+          </div>
+          <div class="qs-row">
+            <div class="qs-label">同步图片与文件</div>
+            <button class="toggle sm" id="qs-image"><span class="knob"></span></button>
+          </div>
+          <div class="qs-row">
+            <div class="qs-label">登录时启动</div>
+            <button class="toggle sm" id="qs-launch"><span class="knob"></span></button>
+          </div>
+          <div class="qs-row">
+            <div class="qs-label">悬浮模式</div>
+            <div class="segmented sm" id="qsModeSeg">
+              <div class="seg-opt" data-mode="window">大窗口</div>
+              <div class="seg-opt" data-mode="popover">菜单栏弹窗</div>
             </div>
           </div>
+        </div>
+        <div class="qs-card">
+          <div class="qs-jump" id="qsDevices">
+            <div class="qs-label">设备</div><div class="grow"></div><div class="qs-hint">3 台在线</div><div class="qs-arrow">›</div>
+          </div>
+          <div class="qs-jump" id="qsPair">
+            <div class="qs-label">配对新设备</div><div class="grow"></div><div class="qs-hint">生成配对码</div><div class="qs-arrow">›</div>
+          </div>
+        </div>
+        <div class="btn ghost-blue block" id="qsOpenFull">打开完整设置窗口</div>
+        <div class="qs-foot">
+          <div class="sync-pill off" id="connStatus3">离线</div>
+          <span class="qs-e2ee">· 端到端加密</span>
         </div>
       </div>
     </div>

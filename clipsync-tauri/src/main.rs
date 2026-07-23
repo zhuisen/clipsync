@@ -78,7 +78,7 @@ fn apply_panel_mode(win: &tauri::WebviewWindow, popover: bool, saved: Option<(f6
     // user-resized size, falling back to the default (also when a stale narrow size from
     // an older single-column build would break the 2-pane browser).
     let (w, h) = if popover {
-        (330.0, 440.0)
+        (340.0, 440.0) // design 03: menu-bar popover width 340
     } else {
         match saved {
             Some((sw, sh)) if sw >= 720.0 => (sw, sh),
@@ -1409,8 +1409,8 @@ async fn open_settings(app: tauri::AppHandle) {
     #[allow(unused_mut)]
     let mut b = tauri::WebviewWindowBuilder::new(&app, "settings", tauri::WebviewUrl::App("index.html".into()))
         .title("Clipsync 设置")
-        .inner_size(520.0, 680.0)
-        .min_inner_size(460.0, 460.0)
+        .inner_size(780.0, 640.0) // design 02: settings window 780×640
+        .min_inner_size(560.0, 480.0)
         .resizable(true)
         .center();
     #[cfg(target_os = "macos")]
