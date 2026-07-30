@@ -1,6 +1,6 @@
 # Clipsync 架构
 
-> 当前状态文档（v0.6.1）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
+> 当前状态文档（v0.7.0）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
 > 设计/研究的历史记录见 `docs/` 下其它时点性文件（`architecture_decision_3way_*` 等）。
 
 ## 总体形态
@@ -91,7 +91,9 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 
 - 内存态 `account` 房间：`conns` + `stash` + `devices`（device_id → presence）。
 - 收 `hello` 加入房间、广播 `Devices`；收 `event` 广播给同房间所有连接（**含发送者**）+ 回 `Ack`；维护 cursor + last-clip 快照（新设备进来补发）。
-- **stash（收纳箱）**：大文件走 v2 二进制分块帧（`[ver][id][seq][total][origin][nonce][ct]`，relay 只读路由头不解密），按 `seq` 去重、集齐所有 seq 才回 `stash_ack`、新设备进房补发部分重放；转发用 `deliverLossy`（慢消费者不拖慢上传）。每账号有 **字节 + 条数配额**（`maxChunkBytesPerAccount` / `maxChunkSetsPerAccount`，最旧的完成件先淘汰）+ **chunk-set TTL**（未完成上传闲置淘汰、完成件 7 天保留）+ origin 所有权绑定（防 slot-squatting）。
+- **stash（收纳箱）**：大文件走 v2 二进制分块帧（`[ver][id][seq][total][origin][nonce][ct]`，relay 只读路由头不解密），按 `seq` 去重、集齐所有 seq 才回 `stash_ack`、进房补发已存分片。每账号有 **字节 + 条数配额**（`maxChunkBytesPerAccount` / `maxChunkSetsPerAccount`，最旧的完成件先淘汰）+ **chunk-set TTL**（未完成上传闲置淘汰、完成件 **24h** 保留）+ origin 所有权绑定（防 slot-squatting）。
+- **★ 转发是 lossy、补发是可靠 —— 二者必须配对使用**：实时转发用 `deliverLossyBin`（**非阻塞**，一个慢设备不该拖慢所有人的上传），发送队列只有 64 帧，所以**大件必然丢帧**（100 MiB = 400 帧；实测一次 100 MiB 传输丢了 148/400）。补救是「对端 (re)connect 时按存量重放」，而重放走 `deliverBin`（**阻塞 15s 预算，可靠**）。v0.7.0 前没有任何东西触发这个重连，于是大件对**已连接**的设备永远装不满、静默卡住——接收端现在会在分片停滞 20s 后主动重连补齐（`CHUNK_REPAIR_STALL_MS`，每套上限 3 次）。改动其中任何一侧前先想清楚另一侧。
+- **配额是按宿主内存定的，不是按客户端愿望**：stash 全在内存，relay 与其它服务共用一台 2 GB VPS，所有上限由 `clientMaxItemBytes` 派生（`stashChunkMaxTotal` 曾被手写成 50 MiB 时代的值，导致客户端提到 100 MiB 后每个分片都被静默丢弃）。`TestAccountQuotasStayHostSized` 钉住这些关系。
 - 设备名册随进程生命周期累积（在线/离线都留），**relay 重启即清空**。
 - 只解析路由所需字段，**从不解密内容**。
 

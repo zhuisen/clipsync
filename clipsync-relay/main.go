@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -32,17 +33,30 @@ import (
 const stashChunkBinVer = 2
 const stashChunkHdrLen = 1 + 16 + 4 + 4 + 16 + 24
 
+// Largest item a current client will upload — MAX_STASH_BYTES in clipsync-daemon/src/sync.rs.
+// EVERY relay bound below is DERIVED from it rather than hand-typed, because hand-typing is
+// exactly how this broke once: when the client cap went 50 -> 100 MiB, the chunk-count ceiling
+// stayed at the 50 MiB value, so every chunk of a 100 MiB item was dropped and the upload hung
+// until the client's idle deadline. TestAccountQuotasStayHostSized pins the relationship.
+const clientMaxItemBytes = 100 << 20
+
+// Plaintext bytes per chunk — STASH_CHUNK_BYTES on the client side.
+const stashChunkPlainBytes = 256 * 1024
+
 // Per-chunk + per-item caps (DoS): a legit chunk is <= 256 KiB slice + AEAD/header overhead,
-// and an item is <= 50 MiB (client MAX_STASH_BYTES) => <= ~264 chunks. Reject anything bigger
+// and an item is <= clientMaxItemBytes => the chunk-count ceiling below. Reject anything bigger
 // BEFORE copying/storing it, so a single 64 MiB frame (the WS read limit) can't be parked in
 // the chunk-set map.
-const stashChunkMaxFrame = stashChunkHdrLen + 256*1024 + 4096
+const stashChunkMaxFrame = stashChunkHdrLen + stashChunkPlainBytes + 4096
 
 // The legacy JSON chunk envelope base64s the data twice (~1.8x) + JSON overhead, so a legit
 // 256 KiB slice is ~0.5 MiB on the wire. Cap it higher than that but far below the 64 MiB WS
 // read limit, so an old/hostile client can't park a giant JSON chunk in memory either.
-const stashChunkMaxJSONFrame = 3 * (stashChunkHdrLen + 256*1024 + 4096)
-const stashChunkMaxTotal = 50*1024*1024/(256*1024) + 64
+const stashChunkMaxJSONFrame = 3 * (stashChunkHdrLen + stashChunkPlainBytes + 4096)
+
+// Chunk-count ceiling for one set: the client's largest item plus slack for a future bump.
+// +64 keeps a small client-side increase from needing a relay redeploy.
+const stashChunkMaxTotal = clientMaxItemBytes/stashChunkPlainBytes + 64
 
 // A chunk set that receives NO new chunk within this window (inactivity, not total age) is
 // evicted — an abandoned upload (uploader died, or a chunk dropped and never retried). A slow
@@ -58,9 +72,15 @@ var (
 	// the largest legit frame (lastClip / whole-item stash fanout ~= the 64 MiB read limit)
 	// so normal bursts never hit it.
 	maxConnQueueBytes int64 = 128 << 20 // 128 MiB
-	// Aggregate chunk bytes per account (JSON+binary sets): 100 complete 50 MiB sets would
-	// otherwise pin ~5 GiB inside a single room even with the set-count cap.
-	maxChunkBytesPerAccount = 1 << 30 // 1 GiB
+	// Aggregate chunk bytes per account (JSON+binary sets): 100 complete 100 MiB sets would
+	// otherwise pin ~10 GiB inside a single room even with the set-count cap.
+	//
+	// Sized against the HOST, not against what a client might wish for: this relay shares a
+	// 2 GB VPS with other services and stash lives entirely in RAM, so the old 1 GiB budget
+	// was already larger than the box's free memory — an account could OOM the machine and
+	// take the co-tenants down with it. 256 MiB comfortably holds two max-size (100 MiB)
+	// items plus churn, and the oldest complete set is evicted first when the budget is hit.
+	maxChunkBytesPerAccount = 256 << 20 // 256 MiB
 )
 
 // Background sweep cadence: expired chunk sets must become unreachable WITHOUT waiting for
@@ -79,8 +99,10 @@ const (
 	// beyond that the oldest data is long stale and the account is likely being abused.
 	maxStashItemsPerAccount = 500
 	// Aggregate bytes of acc.stash per account. Bounds worst-case RAM an account can pin
-	// via the JSON stash path.
-	maxStashBytesPerAccount = 512 << 20 // 512 MiB
+	// via the JSON stash path. Also host-sized (see maxChunkBytesPerAccount): 512 MiB on top
+	// of the chunk budget could still exhaust a 2 GB box. Current clients never use this path
+	// (everything ships chunked), so this is purely a bound for legacy/foreign peers.
+	maxStashBytesPerAccount = 128 << 20 // 128 MiB
 	// Single-item cap for the JSON stash path. Must stay below the 64 MiB WS read limit
 	// (a bigger item can never arrive in one frame anyway) and small enough that the
 	// 500-item cap can't multiply out past the byte quota meaningfully.
@@ -88,9 +110,12 @@ const (
 	// Chunk sets (v1 JSON / v2 binary) per account, INCLUDING complete ones — a complete
 	// set is the stored stash item, but "stored" must not mean "unbounded".
 	maxChunkSetsPerAccount = 100
-	// Complete chunk sets expire after 7 days (swept by the same lazy mechanism as the
+	// Complete chunk sets expire after 24h (swept by the same lazy mechanism as the
 	// incomplete-set idle TTL above); incomplete sets still die after chunkSetTTLMs idle.
-	chunkSetCompleteTTLMs = 7 * 24 * 60 * 60 * 1000
+	// Cut from 7 days when the item cap doubled to 100 MiB: a completed set is pinned RAM on
+	// a memory-tight host, and its only job is to reach devices that were offline when it was
+	// sent. A day covers "my other machine was asleep"; anything staler is re-sent by hand.
+	chunkSetCompleteTTLMs = 24 * 60 * 60 * 1000
 	// Hub-level caps: bounded account map (256 rooms is far above any single-user relay's
 	// legit need) and bounded presence map per account. Devices beyond the cap evict the
 	// least-recently-seen OFFLINE entry (an online entry is never evicted from under a
@@ -1288,7 +1313,20 @@ func (h *hub) handleStashChunkBinary(acc *account, sender *conn, accName string,
 	seq := binary.BigEndian.Uint32(frame[17:21])
 	total := binary.BigEndian.Uint32(frame[21:25])
 	origin := hex.EncodeToString(frame[25:41])
-	if total == 0 || total > stashChunkMaxTotal || seq >= total {
+	if total == 0 || seq >= total {
+		return // malformed header — nothing meaningful to report back
+	}
+	if total > stashChunkMaxTotal {
+		// Silently dropping this used to make an oversize item look like a black hole: the
+		// sender streamed every chunk and then sat on "上传中" until its idle deadline with no
+		// idea why. Answer once (on the first chunk, so a 400-chunk item doesn't generate 400
+		// error frames) — the sender's log then names the real reason immediately.
+		if seq == 0 {
+			deliver(sender, mustJSON(map[string]any{
+				"type":    "error",
+				"message": fmt.Sprintf("stash_chunk rejected: item too large (%d chunks, max %d)", total, stashChunkMaxTotal),
+			}))
+		}
 		return
 	}
 	// The header origin travels inside the AEAD AAD (tamper-proof end-to-end), and it must

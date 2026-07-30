@@ -228,6 +228,9 @@ struct ChunkAccum {
     last_ms: u64, // last chunk arrival — TTL evicts on INACTIVITY so a slow upload survives
     parts: Vec<Option<Vec<u8>>>,
     have: u32,
+    /// Reconnect-to-repair cycles already spent on this set (see CHUNK_REPAIR_STALL_MS).
+    /// Bounded so a set the relay genuinely cannot complete can't reconnect us forever.
+    repairs: u32,
 }
 
 pub type Stash = Arc<Mutex<Vec<StashEntry>>>;
@@ -285,19 +288,36 @@ fn set_conn(flags: &Option<Flags>, v: u32) {
 
 /// Max size of a single stash (收纳箱) item. Single source of truth — the Tauri
 /// UI references this same constant so the pre-send check can't drift.
-pub const MAX_STASH_BYTES: usize = 50 * 1024 * 1024;
+/// Largest single stash item. NOTE this is a MEMORY budget, not just a policy number: a stash
+/// item is held whole in RAM by every device (`StashEntry.bytes`), by the sender's resume
+/// journal while uploading, and by the relay until its chunk set expires — so raising it has to
+/// be paid for on all three. 100 MiB is matched by the relay's per-account chunk quota
+/// (`maxChunkBytesPerAccount`) and completed-set TTL; don't raise one without the others.
+pub const MAX_STASH_BYTES: usize = 100 * 1024 * 1024;
 /// A journaled stash upload resends every chunk on each (re)connect (the relay dedups by
 /// seq, so a full resend is idempotent) and is declared Failed only after this many reconnect
 /// cycles without a stash_ack — enough to ride out a flaky link, bounded so a truly doomed
 /// upload doesn't retry forever. Replaces the old one-shot upload that died with its session.
 const MAX_UPLOAD_ATTEMPTS: u32 = 8;
-/// Wall-time backstop (monotonic): an upload with no stash_ack within this budget is Failed
-/// even if the link never dropped (e.g. the relay silently never completes the set), so the
-/// item can't sit "上传中" forever. Replaces the old fixed 90s hard-fail.
-const UPLOAD_DEADLINE: Duration = Duration::from_secs(300);
+/// Backstop for an upload that is going NOWHERE (monotonic): if neither a chunk has been handed
+/// to the writer nor the stash_ack has arrived within this idle budget, the item is Failed so it
+/// can't sit "上传中" forever (e.g. the relay silently never completes the set).
+///
+/// Deliberately measured from the last PROGRESS, not from the upload's start. A wall-clock
+/// budget is really a minimum-bandwidth requirement in disguise: at the old fixed 300s, a
+/// MAX_STASH_BYTES item demanded >341 KB/s of uplink or it was declared Failed mid-flight
+/// while still uploading fine — which made large items unusable on an ordinary home uplink.
+/// The relay's own chunk-set TTL already works this way ("evicts on INACTIVITY, so a
+/// slow-but-active upload survives"); this mirrors it. A slow upload now finishes; a stuck
+/// one still dies, because a stuck upload is exactly one that stops making progress.
+const UPLOAD_IDLE_DEADLINE: Duration = Duration::from_secs(300);
 /// Concurrent in-flight uploads kept in the resume journal. Each holds its raw bytes (up to
 /// MAX_STASH_BYTES) for idempotent resend, so this bounds worst-case journal memory.
-const MAX_PENDING_UPLOADS: usize = 4;
+/// Lowered 4 -> 2 when MAX_STASH_BYTES went 50 -> 100 MiB: the product is what matters, so
+/// worst-case journal memory stays at ~200 MiB instead of doubling to 400 MiB. Uploads past
+/// the cap are shown Failed (retriable) rather than dropped, and they serialize anyway —
+/// the pump's per-tick budget is shared, so more in flight never means more throughput.
+const MAX_PENDING_UPLOADS: usize = 2;
 /// Chunks the upload pump hands to the writer per 250 ms poll tick — caps burst work.
 const UPLOAD_CHUNKS_PER_TICK: u32 = 8;
 /// Free slots kept reserved in the 16-slot writer queue: the upload pump stops enqueuing
@@ -321,15 +341,19 @@ struct PendingUpload {
     next_seq: u32,
     attempts: u32,
     started: std::time::Instant,
+    /// Last time this upload actually moved: a chunk handed to the writer, or a (re)connect
+    /// rewind. Drives UPLOAD_IDLE_DEADLINE so a slow-but-progressing upload is never failed.
+    last_progress: std::time::Instant,
 }
 /// Plaintext bytes per stash chunk (protocol-v2). Small frames let clip/ping
 /// interleave between chunks in the writer task — no head-of-line stall, no PONG
 /// starvation, and no big single-frame CPU spike.
 pub const STASH_CHUNK_BYTES: usize = 256 * 1024;
-/// WebSocket message/frame cap. tungstenite defaults (64 MiB message, 16 MiB
-/// frame) reject a large stash item: a MAX_STASH_BYTES file inflates to ~1.8x on
-/// the wire (StashPlain.data base64 -> encrypt -> ct base64 again). 128 MiB
-/// comfortably carries a 50 MiB file (~89 MiB wire) with headroom.
+/// WebSocket message/frame cap. Stash items ship as 256 KiB protocol-v2 chunk frames, so this
+/// no longer has to carry a whole item — it bounds the remaining big single frames (legacy
+/// whole-item stash from an old peer, lastClip fanout), which inflate ~1.8x on the wire
+/// (base64 -> encrypt -> base64). 128 MiB leaves headroom above the relay's own 64 MiB read
+/// limit, i.e. we never reject a frame the relay was willing to forward.
 const MAX_WS_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 
 fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
@@ -436,6 +460,7 @@ fn pump_uploads(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<Message>, sta
             Some(f) => match writer_try_send(out_tx, Message::Binary(f), &mut st.writer_stalled_since) {
                 WriterSend::Ok => {
                     st.uploads[i].next_seq += 1;
+                    st.uploads[i].last_progress = std::time::Instant::now();
                     budget -= 1;
                 }
                 WriterSend::Full => break, // capacity guard should prevent this; retry next tick
@@ -464,16 +489,24 @@ fn resume_uploads_on_reconnect(st: &mut State, stash: &Option<Stash>) {
     for up in st.uploads.iter_mut() {
         up.attempts += 1;
         up.next_seq = 0;
+        // A reconnect IS progress: the resend starts over from seq 0, so don't carry the
+        // pre-drop idle clock into the new session and fail an upload that just resumed.
+        up.last_progress = std::time::Instant::now();
     }
 }
 
-/// Backstop sweep: an upload with no stash_ack within UPLOAD_DEADLINE is Failed even if the
-/// link never dropped (the reconnect counter only advances on reconnects). Monotonic-clocked.
+/// Backstop sweep: an upload that has made NO progress (no chunk enqueued, no ack) within
+/// UPLOAD_IDLE_DEADLINE is Failed even if the link never dropped — the reconnect counter only
+/// advances on reconnects, so a silently-never-completing relay needs its own escape hatch.
+/// Monotonic-clocked, and idle-based so a large item on a slow uplink is not killed mid-flight.
 fn expire_stale_uploads(st: &mut State, stash: &Option<Stash>, now: std::time::Instant) {
     st.uploads.retain(|up| {
-        if now.duration_since(up.started) > UPLOAD_DEADLINE {
+        if now.duration_since(up.last_progress) > UPLOAD_IDLE_DEADLINE {
             fail_if_uploading(stash, &up.id_hex);
-            warn!("stash upload {} timed out after {UPLOAD_DEADLINE:?} without ack", up.id_hex);
+            warn!(
+                "stash upload {} stalled — no progress for {UPLOAD_IDLE_DEADLINE:?} (sent {}/{} chunks)",
+                up.id_hex, up.next_seq, up.total
+            );
             false
         } else {
             true
@@ -1250,6 +1283,13 @@ pub async fn run(
                         warn!("no inbound frame for >{LIVENESS_TIMEOUT_MS}ms — half-open link, reconnecting");
                         break;
                     }
+                    // A stalled partial item means the relay dropped forwarded chunks (lossy by
+                    // design). Reconnect: join-time replay resends every chunk it stored, and
+                    // that path IS backpressured, so the item finally lands.
+                    if let Some((id, have, total)) = take_chunk_repair(&mut st, now_ms()) {
+                        warn!("stash item {id} stuck at {have}/{total} chunks — reconnecting to have the relay replay it");
+                        break;
+                    }
                 }
                 cmd = async { match cmd_rx.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
                     match cmd {
@@ -1283,6 +1323,7 @@ pub async fn run(
                                     next_seq: 0,
                                     attempts: 0,
                                     started: std::time::Instant::now(),
+                                    last_progress: std::time::Instant::now(),
                                 });
                                 // Kick the pump now so a healthy link streams immediately.
                                 if pump_uploads(&mut st, &out_tx, &stash) {
@@ -1677,6 +1718,43 @@ fn build_stash_chunk(
 /// dropped and never resent) so their plaintext doesn't sit in memory forever.
 const INCOMING_CHUNK_TTL_MS: u64 = 5 * 60 * 1000;
 
+/// A partial inbound chunk set that has been quiet this long is presumed to be missing chunks
+/// the relay already dropped, and we reconnect to have them replayed.
+///
+/// The relay forwards live chunks NON-blockingly (`deliverLossyBin`) so one slow device can't
+/// pace everyone's upload: when a burst outruns the 64-frame conn queue, chunks are dropped by
+/// design and the relay's contract is "the consumer catches up on (re)connect", where replay is
+/// backpressured and reliable. Nothing ever triggered that reconnect, so the repair path was
+/// dead code and a big item simply never arrived at an already-connected device — the receiver
+/// sat on a partial set forever. This closes the loop. It only shows up on large items because
+/// a set has to exceed the queue to lose anything (100 MiB = 400 frames vs a 64-frame queue).
+const CHUNK_REPAIR_STALL_MS: u64 = 20 * 1000;
+
+/// Reconnect-to-repair cycles allowed per chunk set before we stop trying (the set then ages
+/// out via INCOMING_CHUNK_TTL_MS). Prevents a reconnect loop against a set the relay can't
+/// complete — e.g. the uploader died mid-item, so the missing chunks do not exist anywhere.
+const MAX_CHUNK_REPAIRS: u32 = 3;
+
+/// True iff some partial reassembly has stalled long enough to be worth a repair reconnect.
+/// Charges the attempt to every set it applies to, so one reconnect repairs them all together
+/// and the bound is per set, not per reconnect.
+fn take_chunk_repair(st: &mut State, now: u64) -> Option<(String, u32, u32)> {
+    let mut victim = None;
+    for (id, a) in st.incoming_chunks.iter_mut() {
+        if a.have < a.total
+            && a.repairs < MAX_CHUNK_REPAIRS
+            && now.saturating_sub(a.last_ms) > CHUNK_REPAIR_STALL_MS
+        {
+            a.repairs += 1;
+            a.last_ms = now; // the replay restarts the clock; don't re-fire on the next tick
+            if victim.is_none() {
+                victim = Some((id.clone(), a.have, a.total));
+            }
+        }
+    }
+    victim
+}
+
 #[allow(clippy::too_many_arguments)]
 fn buffer_chunk(st: &mut State, stash: &Option<Stash>, id_hex: String, origin_hex: String, seq: u32, total: u32, name: String, mime: String, ts_ms: u64, bytes: Vec<u8>) {
     // cap chunk count so a malicious `total` can't pre-allocate a giant Vec
@@ -1696,6 +1774,7 @@ fn buffer_chunk(st: &mut State, stash: &Option<Stash>, id_hex: String, origin_he
             last_ms: now,
             parts: (0..total).map(|_| None).collect(),
             have: 0,
+            repairs: 0,
         });
         if acc.total != total || (seq as usize) >= acc.parts.len() {
             return; // inconsistent total / out-of-range seq for this id
@@ -2008,6 +2087,36 @@ fn apply_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stash item cap is a memory budget shared by three places that each hold the item
+    /// WHOLE: every device's `StashEntry.bytes`, the sender's resume journal (one copy per
+    /// in-flight upload), and the relay until the chunk set expires. Raising MAX_STASH_BYTES
+    /// alone silently multiplies the journal's worst case, so pin the product here: whoever
+    /// raises the item cap has to lower MAX_PENDING_UPLOADS (or consciously accept more RAM).
+    #[test]
+    fn upload_journal_worst_case_memory_stays_bounded() {
+        const JOURNAL_BUDGET_BYTES: usize = 200 * 1024 * 1024;
+        assert!(
+            MAX_PENDING_UPLOADS * MAX_STASH_BYTES <= JOURNAL_BUDGET_BYTES,
+            "worst-case upload journal is {} MiB (MAX_PENDING_UPLOADS={} x MAX_STASH_BYTES={} MiB), \
+             over the {} MiB budget — lower MAX_PENDING_UPLOADS or raise the budget deliberately",
+            MAX_PENDING_UPLOADS * MAX_STASH_BYTES / 1024 / 1024,
+            MAX_PENDING_UPLOADS,
+            MAX_STASH_BYTES / 1024 / 1024,
+            JOURNAL_BUDGET_BYTES / 1024 / 1024,
+        );
+    }
+
+    /// A stash item ships as `ceil(len / STASH_CHUNK_BYTES)` frames and the inbound validator
+    /// rejects any header claiming more than `MAX_STASH_BYTES / STASH_CHUNK_BYTES + 64`, so a
+    /// max-size item must stay inside that ceiling — otherwise our own uploads would be
+    /// rejected by the peer's validator the moment the cap is raised.
+    #[test]
+    fn max_size_item_chunk_count_passes_inbound_validator() {
+        let total = MAX_STASH_BYTES.div_ceil(STASH_CHUNK_BYTES);
+        let validator_ceiling = MAX_STASH_BYTES / STASH_CHUNK_BYTES + 64;
+        assert!(total <= validator_ceiling, "{total} chunks exceeds validator ceiling {validator_ceiling}");
+    }
 
     fn entry(id: &str, status: StashStatus) -> StashEntry {
         StashEntry { id: id.into(), name: "f".into(), mime: "text/plain".into(), bytes: vec![1], origin: "dev".into(), ts_ms: 0, status }
@@ -3128,8 +3237,93 @@ mod tests {
         });
         st.uploads.push(PendingUpload {
             id, id_hex, name: "f.bin".into(), mime: "application/octet-stream".into(),
-            created_ms: 0, bytes, total, next_seq: 0, attempts: 0, started: std::time::Instant::now(),
+            created_ms: 0, bytes, total, next_seq: 0, attempts: 0,
+            started: std::time::Instant::now(), last_progress: std::time::Instant::now(),
         });
+    }
+
+    /// Regression for the trap that made a raised item cap unusable: the backstop used to be a
+    /// wall-clock budget from upload start, i.e. a hidden minimum-bandwidth requirement (a
+    /// 100 MiB item needed >341 KB/s of uplink or it was failed WHILE STILL UPLOADING). It must
+    /// key off the last progress instead, so a slow-but-moving upload survives indefinitely.
+    #[test]
+    fn slow_but_progressing_upload_is_not_expired() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        queue_test_upload(&mut st, &stash, [2u8; 16], vec![7u8; STASH_CHUNK_BYTES * 3]);
+
+        // Started long ago (a big item on a slow link) but a chunk just went out.
+        let now = std::time::Instant::now();
+        let long_ago = now - (UPLOAD_IDLE_DEADLINE * 4);
+        st.uploads[0].started = long_ago;
+        st.uploads[0].last_progress = now;
+
+        expire_stale_uploads(&mut st, &stash, now);
+        assert_eq!(st.uploads.len(), 1, "an upload making progress must never be failed on age alone");
+        assert_eq!(stash_status(&stash, 0), StashStatus::Uploading);
+    }
+
+    /// The other half of the invariant: a genuinely stuck upload (no chunk enqueued, no ack)
+    /// must still be failed, so an item can't sit "上传中" forever.
+    #[test]
+    fn stalled_upload_is_still_expired() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        queue_test_upload(&mut st, &stash, [2u8; 16], vec![7u8; STASH_CHUNK_BYTES * 3]);
+
+        let now = std::time::Instant::now();
+        st.uploads[0].last_progress = now - (UPLOAD_IDLE_DEADLINE + Duration::from_secs(1));
+
+        expire_stale_uploads(&mut st, &stash, now);
+        assert!(st.uploads.is_empty(), "no progress past the idle deadline must fail the upload");
+        assert_eq!(stash_status(&stash, 0), StashStatus::Failed);
+    }
+
+    fn accum(have: u32, total: u32, last_ms: u64, repairs: u32) -> ChunkAccum {
+        ChunkAccum {
+            total, name: "f.bin".into(), mime: "application/octet-stream".into(), ts_ms: 0,
+            last_ms, parts: (0..total).map(|_| None).collect(), have, repairs,
+        }
+    }
+
+    /// A large item can lose forwarded chunks (the relay's live forward is lossy by design), and
+    /// the documented repair — "the consumer catches up on (re)connect" — was never triggered,
+    /// so the item silently never arrived. A quiet partial set must ask for a reconnect.
+    #[test]
+    fn stalled_partial_chunk_set_requests_a_repair_reconnect() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let now = 1_000_000u64;
+        st.incoming_chunks.insert("aa".into(), accum(64, 400, now - CHUNK_REPAIR_STALL_MS - 1, 0));
+
+        let got = take_chunk_repair(&mut st, now).expect("stalled partial set must ask for repair");
+        assert_eq!((got.1, got.2), (64, 400));
+        assert_eq!(st.incoming_chunks["aa"].repairs, 1, "the attempt must be charged");
+        assert!(take_chunk_repair(&mut st, now).is_none(), "clock restarts — no re-fire next tick");
+    }
+
+    /// Still-arriving and already-complete sets must never trigger a reconnect (that would
+    /// interrupt healthy transfers and rewind in-flight uploads to seq 0).
+    #[test]
+    fn active_or_complete_chunk_sets_never_trigger_repair() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let now = 1_000_000u64;
+        st.incoming_chunks.insert("fresh".into(), accum(10, 400, now - 1_000, 0));
+        st.incoming_chunks.insert("done".into(), accum(400, 400, now - 60_000, 0));
+        assert!(take_chunk_repair(&mut st, now).is_none());
+    }
+
+    /// A set the relay cannot complete (uploader died, chunks exist nowhere) must not reconnect
+    /// us forever; after MAX_CHUNK_REPAIRS it is left to age out via INCOMING_CHUNK_TTL_MS.
+    #[test]
+    fn chunk_repair_reconnects_are_bounded() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let mut now = 1_000_000u64;
+        st.incoming_chunks.insert("aa".into(), accum(64, 400, now - CHUNK_REPAIR_STALL_MS - 1, 0));
+        for _ in 0..MAX_CHUNK_REPAIRS {
+            assert!(take_chunk_repair(&mut st, now).is_some());
+            now += CHUNK_REPAIR_STALL_MS + 1;
+        }
+        assert!(take_chunk_repair(&mut st, now).is_none(), "must stop after MAX_CHUNK_REPAIRS");
     }
 
     fn stash_status(stash: &Option<Stash>, idx: usize) -> StashStatus {

@@ -1139,3 +1139,39 @@ func TestAllocNameplate_AlphabetAndReachability(t *testing.T) {
 		t.Fatalf("the full alphabet must be reachable, saw %d/%d", len(seen), len(nameplateAlphabet))
 	}
 }
+
+// The relay stores stash entirely in RAM, so its per-account quotas are sized against the HOST,
+// not against client wishes. Two invariants must hold together, and they pull in opposite
+// directions — pin both so a future change to either end trips here instead of in production:
+//
+//  1. the chunk budget must still fit the client's largest item (a 100 MiB item that can never
+//     be stored is a feature that silently doesn't work), and
+//  2. the worst case an account can pin (chunk budget + legacy JSON stash budget) must stay
+//     well under the memory of the 2 GB VPS this relay shares with other services.
+func TestAccountQuotasStayHostSized(t *testing.T) {
+	const hostBudgetBytes = 512 << 20 // must leave room for co-tenants on a 2 GB box
+
+	// The one that actually bit us: a 100 MiB item is 400 chunks, but the chunk-count ceiling
+	// was still hand-typed for 50 MiB (264), so every chunk was dropped with no error and the
+	// sender hung until its idle deadline. The relay MUST accept the client's largest item.
+	if need := (clientMaxItemBytes + stashChunkPlainBytes - 1) / stashChunkPlainBytes; stashChunkMaxTotal < need {
+		t.Fatalf("stashChunkMaxTotal=%d rejects the client's largest item (needs %d chunks for %d MiB) — "+
+			"uploads of that size hang instead of failing fast", stashChunkMaxTotal, need, clientMaxItemBytes>>20)
+	}
+
+	if maxChunkBytesPerAccount < 2*clientMaxItemBytes {
+		t.Fatalf("chunk budget %d MiB cannot hold two max-size (%d MiB) items; a single upload "+
+			"plus churn would evict itself", maxChunkBytesPerAccount>>20, clientMaxItemBytes>>20)
+	}
+	if worst := maxChunkBytesPerAccount + maxStashBytesPerAccount; worst > hostBudgetBytes {
+		t.Fatalf("one account can pin %d MiB (chunks %d + legacy stash %d), over the %d MiB host "+
+			"budget — the relay is in-memory and shares the box",
+			worst>>20, maxChunkBytesPerAccount>>20, maxStashBytesPerAccount>>20, hostBudgetBytes>>20)
+	}
+	// A completed set is pinned RAM whose only job is to reach devices that were offline when
+	// it was sent; a week of that on a memory-tight host is what we walked back from.
+	if chunkSetCompleteTTLMs > 48*60*60*1000 {
+		t.Fatalf("completed chunk sets pinned for %dh — too long for an in-memory relay",
+			chunkSetCompleteTTLMs/3600000)
+	}
+}

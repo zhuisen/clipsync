@@ -254,6 +254,7 @@ clipsync-daemon-windows-x64.exe --clipboard windows --relay ws://<relay>:9099/ws
 | v0.5.4 | 07-22 | 下载健壮性收尾：原子写 + already_present 提示 + 全入口防抖（codex + Fable 评审） |
 | v0.6.0 | 07-24 | **D2 霓虹描边界面焕新** + 设备数实时显示（主窗口不再冻在启动值） |
 | v0.6.1 | 07-24 | Windows 不再重复原生 chrome：删自绘 ─□✕ + 侧栏品牌头（原生标题栏已提供）；文档同步到现状 |
+| v0.7.0 | 07-30 | **收纳箱单件上限 50→100MB**，并修好大件真正卡住的三个原因：relay 分片数上限还是 50MB 时代的值（静默丢弃）、转发丢帧后无人触发补发重连、上传死线是墙钟（等于隐藏的带宽门槛）。relay 配额按宿主内存收紧 |
 
 **v0.6.1 时点仍缺**：macOS 公证 / Windows 代码签名 · OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对 ·
 relay 级设备 forget（当前本地隐藏）· 普通文件粘贴 / 虚拟文件 · 引擎宿主 API（无 stop/reconfigure）。
