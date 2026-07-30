@@ -109,7 +109,11 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 
 > **Bundle plaintext**：`image/png` 内容走**二进制打包**（`BUNDLE_BIN_V1`，非 base64-in-JSON），wire 体积从 ~1.78x 降到 ~1.33x；文本仍 JSON，读取端按首字节嗅探兼容旧 JSON。
 
-**收纳箱上传（客户端，可断点续传）**：`AddStash` 登记进 `State.uploads` journal（非一次性 detached 任务），由 select-loop 内的**协作式 pump** 分块下发——每 tick 限量 + 预留写队列空位（`WRITER_QUEUE_RESERVE`），确保上传期间 ping/pong/clip 永不被大文件饿死（否则会误触 30s writer-stall / 40s liveness watchdog 而中途重连、把上传切成半截）。writer 每 feed 一帧 bump 计数，drain 进度即刻刷新 liveness + 清 stall 标（满而在 drain 的队列=健康背压，不是死链）。每次(重)连把每个上传 **rewind 到 seq 0 幂等重发**（relay 按 seq 去重），`stash_ack` 退休 journal 条目；超 `MAX_UPLOAD_ATTEMPTS` 次重连或 `UPLOAD_DEADLINE` 未 ack 才标 Failed。**一次 relay 重连不再摧毁进行中的上传**。
+**收纳箱上传（客户端，可断点续传）**：`AddStash` 登记进 `State.uploads` journal（非一次性 detached 任务），由 select-loop 内的**协作式 pump** 分块下发——每 tick 限量 + 预留写队列空位（`WRITER_QUEUE_RESERVE`），确保上传期间 ping/pong/clip 永不被大文件饿死（否则会误触 30s writer-stall / 40s liveness watchdog 而中途重连、把上传切成半截）。writer 每 feed 一帧 bump 计数，drain 进度即刻刷新 liveness + 清 stall 标（满而在 drain 的队列=健康背压，不是死链）。每次(重)连把每个上传 **rewind 到 seq 0 幂等重发**（relay 按 seq 去重），`stash_ack` 退休 journal 条目；超 `MAX_UPLOAD_ATTEMPTS` 次重连、或 **`UPLOAD_IDLE_DEADLINE` 内毫无进展**（不是"未 ack"）才标 Failed。**一次 relay 重连不再摧毁进行中的上传**。
+
+> **死线按「最后一次进展」计时，不是按墙钟**（v0.7.0）。进展 = 一个分片被交给 writer，或一次重连 rewind。旧版从上传开始计墙钟，等于一道**隐藏的带宽门槛**：100 MiB 的件要求持续 >341 KB/s，否则**正常传着却被判 Failed**——单件上限一提就暴露。慢而有进展的上传现在能一直传完；真卡住的（分片发完了 relay 始终不 ack）照样会失败，因为卡住的定义就是不再有进展。与 relay 自己的 chunk-set TTL 同范式（按 INACTIVITY 淘汰）。
+>
+> **单件上限 = `MAX_STASH_BYTES` 100 MiB**（v0.7.0，原 50 MiB）。这是**内存预算**不是政策数字：一个条目会被三处整份持有——每台设备的 `StashEntry.bytes`、发送端 journal（每个在传条目一份）、以及 relay 直到分片集过期。因此 `MAX_PENDING_UPLOADS` 同步 4→2，让 journal 最坏内存维持在 ~200 MiB 而不是翻倍到 400 MiB；`upload_journal_worst_case_memory_stays_bounded` 钉住这个乘积，谁再提上限就得自己降并发或显式抬预算。
 
 **文件夹上传（v0.5.0）**：`add_stash_folder` 在内存把目录打成 zip（`zip` crate **仅 deflate**——`bzip2`/`zstd` 等 feature 会拉 C 依赖破 cargo-xwin 交叉编译；只收常规文件、跳 symlink/FIFO、保留空目录），当成**一个** stash 条目走既有分块传输，mime 打标 `application/x-clipsync-folder+zip` → **零协议改动**；接收端 `download_stash` 见此 mime 自动解压还原目录树（**zip-slip 防护用 `enclosed_name()`**、解到临时目录再 rename 原子就位、总字节上限）。
 

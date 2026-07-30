@@ -68,4 +68,4 @@ go -C clipsync-relay build -o clipsync-relay .
 ## 已知边界 / 未做
 macOS 公证 / Windows 代码签名（首启 Gatekeeper / SmartScreen 提示；macOS 本地稳定自签已做）· relay 自身不终止 TLS（`wss` 由反代提供，见上节）· OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对（当前短码文本）· 设备列表为本地隐藏（非 relay 级 forget，跨设备不同步）· 普通文件粘贴 / 虚拟文件（文件走收纳箱，不走系统剪贴板文件格式）· 引擎无宿主 API（无 stop/reconfigure，状态靠轮询）· 早期 `docs/` 提到的 tusd / SQLite 是规划项，当前 relay 是单一内存 WS hub。
 
-> 已落地（早期列为未做）：大文件 256KB 分块上传（v0.3.3，**v0.4.0+ 可断点续传**，扛住中途重连）· stash chunk-set TTL + 每账号配额（v0.4.0）· **rustls TLS**（v0.4.2，取代 native-tls，修 Windows 大文件上传）· SPAKE2 短码配对经 relay 撮合（v0.3.0）· 生产 `wss` 反代 · 文件夹上传（v0.5.0）· 下载健壮性（v0.5.1–v0.5.4：同名改名 / 原子写 / 回退保存面板 / 完成后高亮）· D2 界面焕新 + 设备数实时显示（v0.6.0）。
+> 已落地（早期列为未做）：大文件 256KB 分块上传（v0.3.3，**v0.4.0+ 可断点续传**，扛住中途重连）· stash chunk-set TTL + 每账号配额（v0.4.0）· **rustls TLS**（v0.4.2，取代 native-tls，修 Windows 大文件上传）· SPAKE2 短码配对经 relay 撮合（v0.3.0）· 生产 `wss` 反代 · 文件夹上传（v0.5.0）· 下载健壮性（v0.5.1–v0.5.4：同名改名 / 原子写 / 回退保存面板 / 完成后高亮）· D2 界面焕新 + 设备数实时显示（v0.6.0）· **收纳箱单件 100MB + 大件送达修复**（v0.7.0：relay 分片数上限随客户端派生、接收端分片停滞自愈重连补齐、上传死线改按最后进展计时）。
