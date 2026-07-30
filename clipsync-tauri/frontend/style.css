@@ -16,7 +16,6 @@
   --cs-red: #ff5f57;
   --cs-red-text: #ff8a80;
   --cs-amber: #febc2e;
-  --cs-win-close: #d13438;
 
   --cs-panel: rgba(16, 18, 24, 0.88);
   --cs-card: rgba(255, 255, 255, 0.035);
@@ -503,15 +502,6 @@ html.win .nv-tl { display: none; }
 .nv-statusbar { display: flex; align-items: center; gap: 8px; padding: 8px 18px 12px; border-top: 1px solid var(--cs-divider); flex: none; }
 .nv-counts { font-size: 10.5px; color: var(--cs-text-35); }
 
-/* ---- window controls (Windows: ─ □ ✕) ---- */
-.win-controls { display: flex; flex: none; align-self: flex-start; }
-.nv-top .win-controls { margin: -8px -18px 0 6px; }
-.wc { width: 38px; height: 30px; display: flex; align-items: center; justify-content: center; font-size: 12px; color: rgba(255, 255, 255, 0.6); cursor: pointer; transition: background .15s, color .15s; }
-.wc.max { font-size: 11px; }
-.wc:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
-.wc.close:hover { background: var(--cs-win-close); color: #fff; }
-.wc.close { border-radius: 0 12px 0 0; }
-
 /* ================================ 02 settings window (side-nav) ================================ */
 .cfg-side {
   width: 192px; flex: none; display: flex; flex-direction: column; padding: 18px 12px 16px;
@@ -541,8 +531,7 @@ html.win .nv-tl { display: none; }
   background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.14); transition: background .2s, color .2s;
 }
 .cfg-x:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
-.cfg-head .win-controls { margin: -18px -22px 0 6px; }
-html.win .cfg-x { display: none; }               /* Windows uses ─ ✕ controls */
+html.win .cfg-x { display: none; }               /* Windows: the native title bar's ✕ closes it */
 
 .cfg-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 2px 22px 22px; }
 .cfg-body::-webkit-scrollbar { width: 7px; }
@@ -714,6 +703,16 @@ html.win .cfg-x { display: none; }               /* Windows uses ─ ✕ control
 /* ================================ platform helpers ================================ */
 html:not(.win) .win-only { display: none !important; }
 html.win .mac-only { display: none !important; }
+
+/* Windows: the native title bar already shows the app icon + "Clipsync", so don't brand a second
+   time inside the window (same rule as the window controls — never duplicate native chrome).
+   The version stays reachable in 配置 → 关于. macOS keeps both blocks: its main window hides the
+   native title text (hiddenTitle) and the settings window is decorationless, so nothing shows it.
+   .nv-side has padding-top:0 by design (the .nv-tl strip + brand block supplied the spacing), so
+   it needs its own top padding once both are gone. */
+html.win .nv-brand,
+html.win .cfg-side-brand { display: none; }
+html.win .nv-side { padding-top: 12px; }
 
 /* Windows: transparent window has no smooth-resize blur → paint opaque + drop backdrop blur
    (approximates the panel base rgb(16,18,24)); resize stays smooth, no black edge. */

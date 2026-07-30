@@ -74,11 +74,9 @@
               <div class="pill icon" id="pin2" title="置顶 · 保持打开 (⌘⇧P)">📌</div>
               <div class="pill" id="openConfig2" title="设置 (⌘,)">配置</div>
             </div>
-            <div class="win-controls win-only" id="winCtlMain">
-              <div class="wc min" data-win-min title="最小化">─</div>
-              <div class="wc max" data-win-max title="最大化">□</div>
-              <div class="wc close" data-win-close title="关闭">✕</div>
-            </div>
+            <!-- No custom ─ □ ✕ here: on Windows this window keeps its NATIVE title bar
+                 (titleBarStyle/hiddenTitle are macOS-only), so drawing our own cluster would
+                 duplicate the real one; on macOS the native traffic lights overlay the content. -->
           </div>
           <div class="nv-list" id="nvList"></div>
           <div class="nv-statusbar">
@@ -117,11 +115,9 @@
         <div class="cfg-content">
           <div class="cfg-head" data-tauri-drag-region>
             <div class="cfg-title" id="cfgTitle">同步</div>
+            <!-- .cfg-x is the macOS-only close affordance: that window IS decorationless there.
+                 Windows keeps the native title bar, so its ✕ closes this window (see html.win .cfg-x). -->
             <div class="cfg-x" id="closeConfig" title="关闭 (⌘W)">✕</div>
-            <div class="win-controls win-only">
-              <div class="wc min" data-win-min title="最小化">─</div>
-              <div class="wc close" data-win-close title="关闭">✕</div>
-            </div>
           </div>
 
           <div id="cfgWarn" class="warn" style="display:none;"></div>

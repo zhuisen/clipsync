@@ -214,3 +214,46 @@ clipsync-daemon-windows-x64.exe --clipboard windows --relay ws://<relay>:9099/ws
 - 发布 **Release v0.1.2**（含 macOS `.dmg` + Windows `setup.exe`，版本号文件名）。
 
 **仍缺**（v0.1.2 时点）：代码签名/公证 · relay TLS(wss) · 大文件分块 · stash TTL · OpenMLS 硬化 · 扫码 QR 配对 · relay 级设备 forget。
+
+---
+
+## v0.1.3 → v0.6.0 汇总（2026-06 ~ 2026-07-24）
+
+上面每版一节的写法从 v0.1.3 起改为**汇总表**：每版的完整说明（New / Improved / Fixed + 根因）已写在
+**[GitHub Releases](https://github.com/zhuisen/clipsync/releases)** 的 release notes 里，此处只留一行索引，
+避免同一份内容维护两遍而漂移。当前状态说明看 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 与 `README.md`。
+
+| 版本 | 日期 | 一句话 |
+|---|---|---|
+| v0.1.3 | 2026-06 | 收尾修复（GitHub 有 release，本地无 tag） |
+| v0.2.0 | 07-03 | Notes 式双栏窗口 + 独立设置窗 + 收纳箱上传可靠性 |
+| v0.2.1 | 07-03 | 修 Windows 设置窗白屏（transparent + decorationless） |
+| v0.2.2 | 07-03 | 修剪贴板被抢占（重连快照 + 读不到的本地复制） |
+| v0.2.3 | 07-03 | 修 Windows 配置白屏/卡死（改就地覆盖层，不开第二个窗） |
+| v0.2.4 | 07-03 | 修 relay 崩溃 + Windows 设置窗死锁 + 入站加固（Fable5 评审） |
+| v0.2.5 | 07-06 | 收纳箱下载保留原文件名（不再加时间戳前缀） |
+| v0.2.6 | 07-06 | Windows 配置改独立滚动设置窗（与 macOS 一致）+ Esc 关闭 |
+| v0.2.7 | 07-06 | 显示真实来源设备名（收纳箱此前恒显「本机」） |
+| v0.2.8 | 07-06 | 修 Windows 剪贴板抢占：写入 CAS + sticky unsynced 标志（Fable 评审） |
+| v0.2.9 | 07-10 | **修 Windows 图片无限回环**：像素级指纹 + current-content 模型 + WriteOutcome 三态（Fable + codex 双评审） |
+| v0.2.10 | 07-13 | 性能 + 安全 + 正确性批次（image_fp 提速 / 配置 0600 / LWW 输家进 history / Windows 开机启动真开关） |
+| v0.2.11 | 07-13 | Windows 快照读失败不再卡死同步 + 单实例守卫前置到引擎启动前 |
+| v0.2.12 | 07-13 | 从别的 app 拖文件进收纳箱时菜单栏 popover 不再提前收起（NSEvent 全局 mouse monitor） |
+| v0.3.0 | 07-14 | **SPAKE2 短码配对**（relay `/pair` 撮合，取代裸 X25519；agy 评审指出可离线爆破） |
+| v0.3.1 | 07-14 | 修 Windows 透明图粘贴成空白（CF_DIBV5 + alpha mask + 不透明 CF_DIB 兜底） |
+| v0.3.2 | 07-15 | 更大的剪贴板图片可同步 + 未配置时收纳箱给友好提示 |
+| v0.3.3 | 07-16 | 收纳箱二进制分块帧 + 批量 writer，上传 ~1.8x + 可靠性加固 |
+| v0.3.4 | 07-17 | 「登录时启动」提到主同步分区 |
+| v0.4.0 | 07-18 | 安全与可靠性加固批次（三方评审修复）+ stash chunk-set TTL / 每账号配额 |
+| v0.4.1 | 07-18 | **收纳箱上传可断点续传**（journal + 协作式 pump，重连不毁上传） |
+| v0.4.2 | 07-22 | **rustls（+ring，OS+webpki 双根）取代 native-tls**，修 Windows 大文件上传 |
+| v0.5.0 | 07-22 | **收纳箱支持上传文件夹**（内存 zip + mime 标记 + 接收端自动解压） |
+| v0.5.1 | 07-22 | 下载遇同名文件不再失败（改名 `(2)` 插扩展名前 / 内容相同则跳过） |
+| v0.5.2 | 07-22 | 自动保存失败回退原生保存面板（绕权限） |
+| v0.5.3 | 07-22 | 下载完成后在访达 / 资源管理器中高亮（成功不再不可见） |
+| v0.5.4 | 07-22 | 下载健壮性收尾：原子写 + already_present 提示 + 全入口防抖（codex + Fable 评审） |
+| v0.6.0 | 07-24 | **D2 霓虹描边界面焕新** + 设备数实时显示（主窗口不再冻在启动值） |
+| v0.6.1 | 07-24 | Windows 不再重复原生 chrome：删自绘 ─□✕ + 侧栏品牌头（原生标题栏已提供）；文档同步到现状 |
+
+**v0.6.1 时点仍缺**：macOS 公证 / Windows 代码签名 · OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对 ·
+relay 级设备 forget（当前本地隐藏）· 普通文件粘贴 / 虚拟文件 · 引擎宿主 API（无 stop/reconfigure）。

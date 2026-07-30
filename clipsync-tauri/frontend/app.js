@@ -1102,13 +1102,9 @@ function applyQuickUI() {
   });
 }
 
-// ---- Windows custom window controls (─ □ ✕). No-op on macOS (elements are .win-only). ----
-{
-  const each = (sel, fn) => document.querySelectorAll(sel).forEach((b) => b.onclick = fn);
-  each("[data-win-min]", () => { try { T.window.getCurrentWindow().minimize(); } catch (e) {} });
-  each("[data-win-max]", async () => { try { const w = T.window.getCurrentWindow(); (await w.isMaximized()) ? await w.unmaximize() : await w.maximize(); } catch (e) {} });
-  each("[data-win-close]", () => { try { IS_SETTINGS ? T.window.getCurrentWindow().close() : T.window.getCurrentWindow().hide(); } catch (e) {} });
-}
+// No custom window-control handlers: neither platform runs a decorationless window that needs
+// them. Windows keeps its native title bar (a self-drawn ─ □ ✕ duplicated it), and the only
+// decorationless window — the macOS settings window — closes via .cfg-x / ⌘W above.
 
 // settings-window sidebar version (set once app_version resolves, even before applyConfigUI)
 (async () => { try { if (!appVer) appVer = await invoke("app_version"); } catch (e) {}
