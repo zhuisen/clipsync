@@ -65,7 +65,7 @@ class MainActivity : Activity() {
         root.addView(status)
 
         pairInput = EditText(this).apply {
-            hint = "粘贴配对码（clipsync1:…）"
+            hint = "输入配对码（如 PX9M6-6SYCH9）"
             setSingleLine(false)
             maxLines = 3
         }
@@ -98,13 +98,13 @@ class MainActivity : Activity() {
         // Provisioning without typing a 200-character code on a phone keyboard:
         //   adb shell am start -n com.clipsync.android/.MainActivity -e pair "clipsync1:..."
         // Same validated path as the paste box (Rust does the parsing), just a different way in.
-        intent?.getStringExtra("pair")?.let { code ->
-            if (ConfigStore.importPairCode(this, code, "${Build.MANUFACTURER} ${Build.MODEL}".trim())) {
+        intent?.getStringExtra("pair")?.let { code -> Thread {
+            if (ConfigStore.pair(this, code, "${Build.MANUFACTURER} ${Build.MODEL}".trim())) {
                 android.util.Log.i("clipsync", "paired via intent")
             } else {
                 android.util.Log.w("clipsync", "intent pair code rejected")
             }
-        }
+        }.start() }
 
         if (ConfigStore.isConfigured(this)) SyncService.start(this)
     }
@@ -119,17 +119,29 @@ class MainActivity : Activity() {
     private fun doPair() {
         val code = pairInput.text.toString().trim()
         if (code.isEmpty()) {
-            Toast.makeText(this, "先粘贴配对码", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "先输入配对码", Toast.LENGTH_SHORT).show()
             return
         }
         val label = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
-        if (ConfigStore.importPairCode(this, code, label)) {
-            pairInput.setText("")
-            Toast.makeText(this, "配对成功，正在连接", Toast.LENGTH_SHORT).show()
-            SyncService.start(this)
-        } else {
-            Toast.makeText(this, "配对码无效（详见 logcat）", Toast.LENGTH_LONG).show()
-        }
+        // SPAKE2 pairing talks to the relay, so it must not run on the main thread — and it takes
+        // long enough (a handshake with a live peer) that the user needs to see it is working.
+        status.text = "配对中…"
+        Thread {
+            val ok = ConfigStore.pair(this, code, label)
+            runOnUiThread {
+                if (ok) {
+                    pairInput.setText("")
+                    Toast.makeText(this, "配对成功，正在连接", Toast.LENGTH_SHORT).show()
+                    SyncService.start(this)
+                } else {
+                    Toast.makeText(
+                        this,
+                        "配对失败：请确认桌面端的码仍在 2 分钟有效期内，且两端网络可达",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
     }
 
     override fun onResume() {

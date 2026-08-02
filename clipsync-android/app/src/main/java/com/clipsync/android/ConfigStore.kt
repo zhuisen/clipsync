@@ -45,4 +45,23 @@ object ConfigStore {
         save(ctx, cfg)
         return true
     }
+
+    /**
+     * Pair with the desktop's short code via SPAKE2. **Blocking** — call off the main thread.
+     *
+     * Tries the short code first because that is what the desktop's pairing dialog actually
+     * shows; the `clipsync1:` blob is its "advanced / offline" fallback, hidden behind a
+     * disclosure and carrying the key in plaintext. Getting this order wrong is what made the
+     * app reject a perfectly valid code.
+     */
+    fun pair(ctx: Context, code: String, deviceLabel: String): Boolean {
+        val trimmed = code.trim()
+        val cfg = if (trimmed.startsWith("clipsync1:")) {
+            NativeBridge.nativeImportPairCode(trimmed, deviceLabel)
+        } else {
+            NativeBridge.nativePairJoin(trimmed, deviceLabel)
+        } ?: return false
+        save(ctx, cfg)
+        return true
+    }
 }

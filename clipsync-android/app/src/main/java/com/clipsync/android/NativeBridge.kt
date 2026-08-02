@@ -56,4 +56,12 @@ object NativeBridge {
      * that particular value is exactly the kind of duplication that drifts.
      */
     external fun nativeImportPairCode(code: String, deviceLabel: String): String?
+
+    /**
+     * Join a sync group with the SHORT code the desktop displays (`PX9M6-6SYCH9`, 2 min TTL).
+     * This is the primary pairing path — the code carries no key material, the group_key arrives
+     * over a SPAKE2 handshake. **Blocking network call: never invoke on the main thread.**
+     * Returns config JSON, or null with the reason in logcat.
+     */
+    external fun nativePairJoin(code: String, deviceLabel: String): String?
 }

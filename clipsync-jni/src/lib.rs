@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use clipsync_daemon::platform::android::AndroidClipboard;
 use clipsync_daemon::platform::Clipboard;
 use clipsync_daemon::crypto;
+use clipsync_daemon::pairing_ws;
 use clipsync_daemon::model;
 use clipsync_daemon::sync;
 use jni::objects::{JClass, JString};
@@ -361,4 +362,68 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, ()> {
         }
     }
     Ok(out)
+}
+
+
+/// Relay rendezvous endpoint for SPAKE2 pairing. Must stay identical to DEFAULT_PAIR_URL in
+/// clipsync-tauri — a guest that dials a different rendezvous simply never meets its host.
+const PAIR_URL: &str = "wss://clip.43-160-245-214.sslip.io/pair";
+
+/// Join a sync group with the SHORT code the desktop shows (e.g. `PX9M6-6SYCH9`, 2 min TTL).
+///
+/// This is the primary pairing path, not the `clipsync1:` blob: the short code carries no key
+/// material — the group_key arrives through a SPAKE2 handshake, so a hostile relay gets one
+/// online guess per attempt instead of something it can brute-force offline. It is also the only
+/// one a human will actually type on a phone.
+///
+/// Blocking by design: the caller is a button press, and pairing is meaningless to continue past.
+/// Returns the ready-to-store config JSON, or null with the reason in logcat.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativePairJoin(
+    mut env: JNIEnv,
+    _class: JClass,
+    code: JString,
+    device_label: JString,
+) -> jstring {
+    init_logging();
+    let Some(code) = jstr(&mut env, &code) else { return std::ptr::null_mut() };
+    let label = jstr(&mut env, &device_label).filter(|s| !s.trim().is_empty());
+
+    // The handshake dials wss:// before any engine exists, so rustls needs its provider now —
+    // sync::run installs it too, but that runs only after pairing has already succeeded.
+    clipsync_daemon::install_crypto_provider();
+
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!("pair runtime: {e}");
+            return std::ptr::null_mut();
+        }
+    };
+    let bundle = match rt.block_on(pairing_ws::guest_link(PAIR_URL, code.trim())) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!("pairing failed: {e}");
+            return std::ptr::null_mut();
+        }
+    };
+    // Same guard the desktop applies to what it receives: a malformed key must fail loudly here,
+    // not later as clips that silently never decrypt.
+    if bundle.group_key.len() != 64 || !bundle.group_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        tracing::error!("paired peer sent an invalid group_key");
+        return std::ptr::null_mut();
+    }
+
+    let cfg = serde_json::json!({
+        "relay": bundle.relay,
+        "account": bundle.account,
+        "token": bundle.token,
+        "group_key": bundle.group_key,
+        "epoch": bundle.epoch,
+        "device": label.unwrap_or_else(|| "Android".into()),
+        "device_uuid": to_hex(&crypto::random_bytes::<16>()),
+        "image_sync": false,
+        "retention": 200,
+    });
+    out(&env, &cfg.to_string())
 }
