@@ -28,6 +28,7 @@ struct Engine {
     clipboard: Arc<AndroidClipboard>,
     devices: sync::Devices,
     history: sync::History,
+    stash: sync::Stash,
     flags: Arc<sync::EngineFlags>,
     /// Kept so the runtime (and the engine task with it) is dropped on stop.
     runtime: Option<tokio::runtime::Runtime>,
@@ -152,6 +153,9 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStart(
     let clipboard = Arc::new(AndroidClipboard::new());
     let devices: sync::Devices = Arc::new(std::sync::Mutex::new(Vec::new()));
     let history: sync::History = Arc::new(std::sync::Mutex::new(Vec::new()));
+    // Wire the stash: it was passed as None, which silently disabled the whole shared-files
+    // feature on Android — items arrived at the relay and were dropped on the floor here.
+    let stash: sync::Stash = Arc::new(std::sync::Mutex::new(Vec::new()));
     let flags = Arc::new(sync::EngineFlags::new(
         false,
         v.get("image_sync").and_then(|x| x.as_bool()).unwrap_or(false),
@@ -168,14 +172,14 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStart(
     };
 
     let cb: Arc<dyn Clipboard> = clipboard.clone();
-    let (h, d, f) = (history.clone(), devices.clone(), flags.clone());
+    let (h, d, f, stx) = (history.clone(), devices.clone(), flags.clone(), stash.clone());
     runtime.spawn(async move {
-        if let Err(e) = sync::run(eng, cb, Some(h), None, None, Some(f), Some(d)).await {
+        if let Err(e) = sync::run(eng, cb, Some(h), Some(stx), None, Some(f), Some(d)).await {
             tracing::error!("engine exited: {e}");
         }
     });
 
-    *guard = Some(Engine { clipboard, devices, history, flags, runtime: Some(runtime) });
+    *guard = Some(Engine { clipboard, devices, history, stash, flags, runtime: Some(runtime) });
     JNI_TRUE
 }
 
@@ -449,6 +453,8 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeHistory(
                                 "text": t,
                                 "from_self": i.from_self,
                                 "ts": i.ts_ms,
+                                "pinned": i.pinned,
+                                "fp": i.fp,
                             })
                         })
                     })
@@ -460,4 +466,175 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeHistory(
     })
     .unwrap_or_else(|| "[]".to_string());
     out(&env, &json)
+}
+
+
+/// Put a history entry back on the clipboard (the "tap a row to reuse it" action).
+/// Matched by content fingerprint rather than index: the list is re-sorted and trimmed
+/// underneath the UI, and an index would silently act on the wrong row.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeCopyItem(
+    mut env: JNIEnv,
+    _class: JClass,
+    fp: JString,
+) -> jboolean {
+    let Some(fp) = jstr(&mut env, &fp) else { return JNI_FALSE };
+    let found = with_engine(|e| {
+        let text = e
+            .history
+            .lock()
+            .ok()
+            .and_then(|h| h.iter().find(|i| i.fp.as_deref() == Some(fp.as_str())).and_then(|i| i.text.clone()));
+        match text {
+            // Route through the clipboard mailbox so the write goes out the same path as a
+            // remote clip: Kotlin performs it, and the loop guard recognises the echo.
+            Some(t) => {
+                let cc = e.clipboard.change_count();
+                !matches!(e.clipboard.write_text(&t, crypto::random_bytes::<16>(), cc), clipsync_daemon::platform::WriteOutcome::Failed)
+            }
+            None => false,
+        }
+    })
+    .unwrap_or(false);
+    if found { JNI_TRUE } else { JNI_FALSE }
+}
+
+/// Pin / unpin a history entry. Pinned items survive the retention cap and autoclean.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeTogglePin(
+    mut env: JNIEnv,
+    _class: JClass,
+    fp: JString,
+) {
+    let Some(fp) = jstr(&mut env, &fp) else { return };
+    with_engine(|e| {
+        if let Ok(mut h) = e.history.lock() {
+            if let Some(i) = h.iter_mut().find(|i| i.fp.as_deref() == Some(fp.as_str())) {
+                i.pinned = !i.pinned;
+            }
+        }
+    });
+}
+
+/// Drop every history entry, pinned included — the desktop's 清空历史.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeClearHistory(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    with_engine(|e| {
+        if let Ok(mut h) = e.history.lock() {
+            h.clear();
+        }
+    });
+}
+
+/// Shared-files inbox: `[{"id","name","mime","size","origin","ts","status"}]`.
+/// Bytes are deliberately NOT included — a listing must stay cheap, and on a phone the
+/// contents can be large.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStashList(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let json = with_engine(|e| {
+        let items: Vec<serde_json::Value> = e
+            .stash
+            .lock()
+            .map(|v| {
+                v.iter()
+                    .map(|i| {
+                        serde_json::json!({
+                            "id": i.id,
+                            "name": i.name,
+                            "mime": i.mime,
+                            "size": i.bytes.len(),
+                            "origin": i.origin,
+                            "ts": i.ts_ms,
+                            "status": format!("{:?}", i.status),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        serde_json::Value::Array(items).to_string()
+    })
+    .unwrap_or_else(|| "[]".to_string());
+    out(&env, &json)
+}
+
+/// Write one stash item to `dest_path`. Kotlin owns the destination because saving on Android
+/// means MediaStore / SAF, not a filesystem path the engine could pick.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStashSave(
+    mut env: JNIEnv,
+    _class: JClass,
+    id: JString,
+    dest_path: JString,
+) -> jboolean {
+    let (Some(id), Some(dest)) = (jstr(&mut env, &id), jstr(&mut env, &dest_path)) else {
+        return JNI_FALSE;
+    };
+    let bytes = with_engine(|e| {
+        e.stash.lock().ok().and_then(|v| v.iter().find(|i| i.id == id).map(|i| i.bytes.clone()))
+    })
+    .flatten();
+    match bytes {
+        Some(b) => match std::fs::write(&dest, &b) {
+            Ok(()) => JNI_TRUE,
+            Err(err) => {
+                tracing::error!("stash save failed: {err}");
+                JNI_FALSE
+            }
+        },
+        None => JNI_FALSE,
+    }
+}
+
+/// Runtime settings the desktop exposes under 同步 / 存储.
+/// Get: `{"paused":bool,"image_sync":bool,"retention":n,"autoclean_7d":bool,"version":".."}`.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeGetFlags(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    use std::sync::atomic::Ordering::SeqCst;
+    let json = with_engine(|e| {
+        serde_json::json!({
+            "paused": e.flags.paused.load(SeqCst),
+            "image_sync": e.flags.image_sync.load(SeqCst),
+            "retention": e.flags.history_cap.load(SeqCst),
+            "autoclean_7d": e.flags.autoclean_7d.load(SeqCst),
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+        .to_string()
+    })
+    .unwrap_or_else(|| serde_json::json!({"version": env!("CARGO_PKG_VERSION")}).to_string());
+    out(&env, &json)
+}
+
+/// Apply settings. Only the keys present are changed, so the UI can send one toggle at a time.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeSetFlags(
+    mut env: JNIEnv,
+    _class: JClass,
+    patch_json: JString,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Some(txt) = jstr(&mut env, &patch_json) else { return };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { return };
+    with_engine(|e| {
+        if let Some(b) = v.get("paused").and_then(|x| x.as_bool()) {
+            e.flags.paused.store(b, SeqCst);
+        }
+        if let Some(b) = v.get("image_sync").and_then(|x| x.as_bool()) {
+            e.flags.image_sync.store(b, SeqCst);
+        }
+        if let Some(b) = v.get("autoclean_7d").and_then(|x| x.as_bool()) {
+            e.flags.autoclean_7d.store(b, SeqCst);
+        }
+        if let Some(n) = v.get("retention").and_then(|x| x.as_u64()) {
+            e.flags.history_cap.store(n as usize, SeqCst);
+        }
+    });
 }

@@ -35,9 +35,13 @@ class MainActivity : Activity() {
     private lateinit var statusDot: TextView
     private lateinit var pairCard: LinearLayout
     private lateinit var historyBox: LinearLayout
+    private lateinit var tabsRow: LinearLayout
+    private lateinit var filterRow: LinearLayout
+    private var tab = "clip"      // clip | stash | devices | settings
+    private var clipFilter = "all" // all | pinned | text | url
     private lateinit var pairInput: EditText
     private val handler = Handler(Looper.getMainLooper())
-    private var lastHistorySig: String? = null
+    private var lastRenderSig: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -106,14 +110,17 @@ class MainActivity : Activity() {
             toast(if (ok) "已推送" else "读不到剪贴板（需应用在前台）")
         }.also { it.layoutParams = Ui.rowParams(this, 14) })
 
-        root.addView(Ui.text(this, "最近内容", 13f, Ui.TEXT_DIM)
-            .also { it.layoutParams = Ui.rowParams(this, 20) })
+        // ---- section tabs (the desktop's sidebar, flattened for a phone) ----
+        tabsRow = LinearLayout(this).apply { layoutParams = Ui.rowParams(this@MainActivity, 18) }
+        root.addView(tabsRow)
+
+        // Sub-filters for the clipboard section, mirroring the desktop's 全部/置顶/文本/链接.
+        filterRow = LinearLayout(this).apply { layoutParams = Ui.rowParams(this@MainActivity, 10) }
+        root.addView(filterRow)
+
         historyBox = Ui.column(this, 0)
             .apply { layoutParams = Ui.rowParams(this@MainActivity, 8) }
         root.addView(historyBox)
-
-        root.addView(Ui.button(this, "停止同步") { SyncService.stop(this); toast("已停止") }
-            .also { it.layoutParams = Ui.rowParams(this, 22) })
 
         val scroller = ScrollView(this).apply {
             setBackgroundColor(Ui.BG)
@@ -257,45 +264,65 @@ class MainActivity : Activity() {
                 statusSub.text = "正在自动重连"
             }
         }
-        renderHistory()
+        renderTabs()
+        renderSection()
     }
 
-    private fun renderHistory() {
-        val arr = try {
-            org.json.JSONArray(NativeBridge.nativeHistory())
-        } catch (e: Exception) {
-            return
+    private fun tabChip(label: String, key: String, current: String, onPick: (String) -> Unit): TextView =
+        Ui.text(this, label, 13.5f, if (key == current) Ui.TEXT else Ui.TEXT_DIM,
+            bold = key == current).apply {
+            background = Ui.card(
+                this@MainActivity,
+                if (key == current) 0xFF1B2433.toInt() else 0xFF12161D.toInt(),
+                if (key == current) Ui.BLUE else Ui.CARD_BORDER
+            )
+            val h = Ui.dp(this@MainActivity, 9)
+            setPadding(h + 4, h, h + 4, h)
+            (layoutParams as? ViewGroup.MarginLayoutParams)?.rightMargin = Ui.dp(this@MainActivity, 6)
+            setOnClickListener { onPick(key); lastRenderSig = null; renderTabs(); renderSection() }
         }
-        // Rebuilding identical rows every second would steal touch focus mid-tap; only redraw
-        // when the visible content actually changed.
-        val sig = (0 until minOf(arr.length(), 8))
-            .joinToString("|") { arr.getJSONObject(it).optString("text") }
-        if (sig == lastHistorySig) return
-        lastHistorySig = sig
+
+    private fun renderTabs() {
+        tabsRow.removeAllViews()
+        val tabs = listOf("clip" to "剪贴板", "stash" to "收纳箱", "devices" to "设备", "settings" to "设置")
+        for ((k, label) in tabs) {
+            val chip = tabChip(label, k, tab) { tab = it }
+            chip.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = Ui.dp(this@MainActivity, 6) }
+            tabsRow.addView(chip)
+        }
+        filterRow.visibility = if (tab == "clip") View.VISIBLE else View.GONE
+        if (tab != "clip") return
+        filterRow.removeAllViews()
+        for ((k, label) in listOf("all" to "全部", "pinned" to "置顶", "text" to "文本", "url" to "链接")) {
+            val chip = tabChip(label, k, clipFilter) { clipFilter = it }
+            chip.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = Ui.dp(this@MainActivity, 6) }
+            filterRow.addView(chip)
+        }
+    }
+
+    private fun renderSection() {
+        // Rebuilding identical content every second would steal touch focus mid-tap.
+        val sig = when (tab) {
+            "clip" -> "clip:" + clipFilter + ":" + NativeBridge.nativeHistory().hashCode()
+            "stash" -> "stash:" + NativeBridge.nativeStashList().hashCode()
+            "devices" -> "dev:" + NativeBridge.nativeStatus().hashCode()
+            else -> "set:" + NativeBridge.nativeGetFlags().hashCode()
+        }
+        if (sig == lastRenderSig) return
+        lastRenderSig = sig
 
         historyBox.removeAllViews()
-        if (arr.length() == 0) {
-            historyBox.addView(Ui.text(this, "还没有内容", 13f, Ui.TEXT_DIM))
-            return
-        }
-        for (i in 0 until minOf(arr.length(), 8)) {
-            val o = arr.getJSONObject(i)
-            val text = o.optString("text")
-            val mine = o.optBoolean("from_self")
-            val row = Ui.column(this, 12).apply {
-                background = Ui.card(this@MainActivity, 0xFF13171F.toInt(), Ui.CARD_BORDER)
-                layoutParams = Ui.rowParams(this@MainActivity, 8)
-            }
-            row.addView(
-                Ui.text(
-                    this, if (mine) "本机" else "来自其他设备", 11f,
-                    if (mine) Ui.TEXT_DIM else Ui.BLUE
-                )
-            )
-            row.addView(
-                Ui.text(this, if (text.length > 140) text.take(140) + "…" else text, 14f, Ui.TEXT)
-                    .also { it.layoutParams = Ui.rowParams(this, 4) })
-            historyBox.addView(row)
+        val redraw = { lastRenderSig = null }
+        when (tab) {
+            "clip" -> Sections.clipboard(this, historyBox, clipFilter, redraw)
+            "stash" -> Sections.stash(this, historyBox, redraw)
+            "devices" -> Sections.devices(this, historyBox)
+            else -> Sections.settings(this, historyBox, redraw)
         }
     }
+
 }

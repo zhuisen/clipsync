@@ -65,6 +65,30 @@ object NativeBridge {
      */
     external fun nativePairJoin(code: String, deviceLabel: String): String?
 
-    /** Recent clipboard history, newest first: `[{"text":..,"from_self":bool,"ts":ms}]`. */
+    /** History, newest first: `[{"text","from_self","ts","pinned","fp"}]`. */
     external fun nativeHistory(): String
+
+    /**
+     * Put a history entry back on the clipboard. Identified by content fingerprint, not index —
+     * the list re-sorts and trims underneath the UI, and an index would act on the wrong row.
+     */
+    external fun nativeCopyItem(fp: String): Boolean
+
+    /** Pin / unpin. Pinned entries survive the retention cap and autoclean. */
+    external fun nativeTogglePin(fp: String)
+
+    /** Drop all history, pinned included. */
+    external fun nativeClearHistory()
+
+    /** Shared-files inbox: `[{"id","name","mime","size","origin","ts","status"}]` (no bytes). */
+    external fun nativeStashList(): String
+
+    /** Write one stash item to [destPath]. Kotlin picks the destination (MediaStore/SAF). */
+    external fun nativeStashSave(id: String, destPath: String): Boolean
+
+    /** `{"paused","image_sync","retention","autoclean_7d","version"}`. */
+    external fun nativeGetFlags(): String
+
+    /** Apply only the keys present, so the UI can send one toggle at a time. */
+    external fun nativeSetFlags(patchJson: String)
 }
