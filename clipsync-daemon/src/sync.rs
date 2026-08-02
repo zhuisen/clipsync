@@ -1633,6 +1633,14 @@ fn handle_server(
         ServerMsg::Pong { .. } => {}
         ServerMsg::Error { message } => warn!("relay error: {message}"),
         ServerMsg::Event { cursor, event } => {
+            // One line per inbound event, because "did the frame even arrive" was otherwise
+            // unanswerable: a clip that never shows up looks identical whether the relay never
+            // forwarded it, the link is half-open, or we are parked in the join barrier applying
+            // everything history-only. On Android that ambiguity cost a whole debugging session.
+            debug!(
+                "recv event cursor={cursor} syncing={} barrier_base={} last_cursor={}",
+                st.syncing, st.barrier_base_cursor, st.last_cursor
+            );
             if st.syncing {
                 if cursor <= st.barrier_base_cursor {
                     // SNAPSHOT replay inside the barrier: apply NOW with syncing semantics
@@ -2015,6 +2023,14 @@ fn apply_event(
     // we're replaying a reconnect snapshot (syncing), we hold unbroadcast local content,
     // or the clipboard already shows this exact content (already_current).
     let history_only = in_grace || st.syncing || st.clipboard_local_unsynced || already_current || lww_loser;
+    if history_only {
+        // Name the reason: five different conditions produce the same visible outcome ("the clip
+        // never reached my clipboard"), and telling them apart from the outside is guesswork.
+        debug!(
+            in_grace, syncing = st.syncing, unsynced = st.clipboard_local_unsynced,
+            already_current, lww_loser, "history_only because"
+        );
+    }
 
     if bundle.is_image() {
         if let Some(png) = bundle.image_png_bytes() {

@@ -44,6 +44,9 @@ struct State {
     read_ok: bool,
     observed_marker: Option<[u8; 16]>,
     pending: Option<PendingWrite>,
+    /// Whether a successful read has happened yet — the engine's startup protection stays on
+    /// until Android lets us look at the clipboard at least once.
+    primed: bool,
 }
 
 pub struct AndroidClipboard {
@@ -77,9 +80,17 @@ impl AndroidClipboard {
         if !read_ok {
             return; // keep the last known content; the engine will retry
         }
+        st.primed = true;
         let changed = st.observed.as_deref() != text.as_deref();
         st.observed = text;
         st.observed_marker = marker;
+        // Every observed change bumps, INCLUDING the first. It is tempting to treat the content
+        // present at startup as a mere baseline, but that bump is exactly what lifts the engine's
+        // startup protection: the engine begins with clipboard_local_unsynced=true because an
+        // unread clipboard is "unknown, therefore protected", and only a successful broadcast of
+        // local content clears it. Suppress this bump and the phone protects a clipboard nobody
+        // ever looked at — while that flag is set, every inbound clip is filed history-only and
+        // desktop -> phone silently does nothing.
         if changed {
             self.change.fetch_add(1, Ordering::SeqCst);
         }
@@ -167,6 +178,19 @@ mod tests {
         assert!(!snap.read_ok, "must tell the engine the read failed");
         assert_eq!(snap.text.as_deref(), Some("hello"), "last known content must survive");
         assert_eq!(c.change_count(), before, "a failed read is not a clipboard change");
+    }
+
+    /// Regression for the bug that made desktop -> phone stop working entirely. The engine starts
+    /// with clipboard_local_unsynced=true (an unread clipboard is "unknown, therefore protected")
+    /// and only clears it by broadcasting local content, so the FIRST successful read must count
+    /// as a change — otherwise nothing is ever broadcast and every inbound clip stays history-only.
+    #[test]
+    fn first_read_counts_as_a_change_so_startup_protection_can_lift() {
+        let c = AndroidClipboard::new();
+        let before = c.change_count();
+        c.push_observed(Some("was already on the clipboard".into()), None, true);
+        assert!(c.change_count() > before, "the first read must be observable to the engine");
+        assert!(c.snapshot().read_ok, "and it must report the clipboard as readable");
     }
 
     #[test]

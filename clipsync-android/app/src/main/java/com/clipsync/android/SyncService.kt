@@ -37,7 +37,9 @@ class SyncService : Service() {
         private const val CHANNEL = "clipsync.sync"
         private const val NOTE_ID = 1
         const val ACTION_PUSH_CLIPBOARD = "com.clipsync.android.PUSH_CLIPBOARD"
+        const val ACTION_PUSH_TEXT = "com.clipsync.android.PUSH_TEXT"
         const val ACTION_STOP = "com.clipsync.android.STOP"
+        private const val EXTRA_TEXT = "text"
 
         /** How often we look for content the engine wants on the clipboard. */
         private const val PUMP_MS = 400L
@@ -50,6 +52,14 @@ class SyncService : Service() {
         fun stop(ctx: Context) {
             ctx.startService(Intent(ctx, SyncService::class.java).setAction(ACTION_STOP))
         }
+
+        /** Ship a piece of text (share sheet) through the engine, starting it first if needed. */
+        fun pushText(ctx: Context, text: String) {
+            val i = Intent(ctx, SyncService::class.java)
+                .setAction(ACTION_PUSH_TEXT)
+                .putExtra(EXTRA_TEXT, text)
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -60,6 +70,22 @@ class SyncService : Service() {
                 stopEngine()
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_PUSH_TEXT -> {
+                val text = intent.getStringExtra(EXTRA_TEXT)
+                if (!text.isNullOrBlank()) {
+                    if (!running) startEngine()
+                    // The engine is created synchronously by nativeStart, but it needs a moment
+                    // to reach the relay. Pushing regardless is correct: the clip is queued in
+                    // the engine's own state and broadcast as soon as the link is up — what must
+                    // NOT happen is pushing while no engine exists at all, which drops it.
+                    if (running) {
+                        val onClip = ClipboardIo.shareText(this, text)
+                        Log.i(TAG, "share pushed (${text.length} chars, onClipboard=$onClip)")
+                    } else {
+                        Log.w(TAG, "share dropped: engine not configured")
+                    }
+                }
             }
             ACTION_PUSH_CLIPBOARD -> {
                 // A gesture just gave us a moment of focus — read now, while we can.
@@ -82,7 +108,16 @@ class SyncService : Service() {
         startForeground(NOTE_ID, buildNotification("正在连接…", null))
         running = NativeBridge.nativeStart(cfg, filesDir.absolutePath)
         Log.i(TAG, "engine start = $running")
-        if (running) handler.postDelayed(pump, PUMP_MS)
+        if (running) {
+            // Look at the clipboard immediately. The engine boots with "clipboard unknown,
+            // therefore protected", and while that holds every inbound clip is filed
+            // history-only — i.e. desktop -> phone appears dead. Only observing the clipboard
+            // (and broadcasting whatever is there) lifts it. If we lack focus this reports
+            // readOk=false and the protection correctly stays until a gesture gives us one.
+            val ok = ClipboardIo.readAndPush(this)
+            Log.i(TAG, "startup clipboard read: readOk=$ok")
+            handler.postDelayed(pump, PUMP_MS)
+        }
     }
 
     private fun stopEngine() {

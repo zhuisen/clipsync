@@ -22,9 +22,11 @@ class ShareReceiverActivity : Activity() {
         if (text.isNullOrBlank()) {
             Toast.makeText(this, "没有可分享的文本", Toast.LENGTH_SHORT).show()
         } else {
-            SyncService.start(this)
-            // Feed it as an observed clip: to the engine this is identical to the user copying it.
-            NativeBridge.nativePushClipboard(text, null, true)
+            // Hand the text to the service instead of pushing it here: if the engine has not
+            // started yet, a direct push is silently discarded on the Rust side (there is no
+            // engine to hold it), and the share just vanishes. The service starts the engine
+            // first and pushes once it exists.
+            SyncService.pushText(this, text)
             Toast.makeText(this, "已推送到其他设备", Toast.LENGTH_SHORT).show()
         }
         finish()

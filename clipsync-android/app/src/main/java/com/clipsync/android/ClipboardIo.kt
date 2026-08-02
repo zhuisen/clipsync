@@ -66,6 +66,25 @@ object ClipboardIo {
     }
 
     /**
+     * Put text the user shared onto the real clipboard, then report it.
+     *
+     * Shared text must become the actual clipboard content, not just a value handed to the
+     * engine: the app re-reads the OS clipboard while it is open, so anything that exists only
+     * inside the engine gets overwritten by the next read a second later — the share would
+     * appear to send and then silently lose to the clipboard's real contents.
+     */
+    fun shareText(ctx: Context, text: String): Boolean = try {
+        cm(ctx).setPrimaryClip(ClipData.newPlainText("clipsync", text))
+        NativeBridge.nativePushClipboard(text, null, true)
+        true
+    } catch (e: Exception) {
+        Log.w(TAG, "share write failed: ${e.message}")
+        // Still tell the engine: shipping it matters more than owning the local clipboard.
+        NativeBridge.nativePushClipboard(text, null, true)
+        false
+    }
+
+    /**
      * Drain one queued write from the engine onto the real clipboard.
      *
      * Whether this is allowed from a background service is exactly one of the things this app

@@ -101,6 +101,10 @@ class MainActivity : Activity() {
         intent?.getStringExtra("pair")?.let { code -> Thread {
             if (ConfigStore.pair(this, code, "${Build.MANUFACTURER} ${Build.MODEL}".trim())) {
                 android.util.Log.i("clipsync", "paired via intent")
+                // Pairing without starting the engine leaves a configured app that syncs
+                // nothing — and the symptom (clips silently not arriving) looks like a
+                // transport bug rather than a service that was never started.
+                SyncService.start(this)
             } else {
                 android.util.Log.w("clipsync", "intent pair code rejected")
             }
@@ -173,6 +177,14 @@ class MainActivity : Activity() {
 
     private val refresh = object : Runnable {
         override fun run() {
+            // Read the clipboard on every tick while this screen is up. It looks redundant, but
+            // it is what guarantees the engine ever gets to observe the clipboard at all: the
+            // engine starts in "clipboard unknown, therefore protected" mode, and until a read
+            // succeeds every clip arriving from the desktop is filed history-only — the phone
+            // looks like it is syncing (connected, listed in the roster) while nothing lands.
+            // Only a focused window may read, so the app being open is precisely the opportunity.
+            // Cheap: unchanged content does not bump the engine's counter.
+            if (ConfigStore.isConfigured(this@MainActivity)) ClipboardIo.readAndPush(this@MainActivity)
             status.text = describeStatus()
             handler.postDelayed(this, 1000)
         }
