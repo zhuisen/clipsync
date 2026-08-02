@@ -263,7 +263,12 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStatus(
             .lock()
             .map(|d| {
                 d.iter()
-                    .map(|x| serde_json::json!({"label": x.label, "online": x.online}))
+                    // id is required, not decorative: the UI hides stale offline entries by it,
+                    // and without it every row shares the same empty key — hiding one would hide
+                    // them all.
+                    .map(|x| serde_json::json!({
+                        "id": x.device_id, "label": x.label, "online": x.online,
+                    }))
                     .collect()
             })
             .unwrap_or_default();
@@ -442,6 +447,13 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeHistory(
     _class: JClass,
 ) -> jstring {
     let json = with_engine(|e| {
+        // Resolve origin -> device label here rather than in Kotlin: the roster is already in
+        // hand, and "来自其他设备" tells the user nothing when they have four machines.
+        let names: std::collections::HashMap<String, String> = e
+            .devices
+            .lock()
+            .map(|d| d.iter().map(|x| (x.device_id.clone(), x.label.clone())).collect())
+            .unwrap_or_default();
         let items: Vec<serde_json::Value> = e
             .history
             .lock()
@@ -455,6 +467,9 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeHistory(
                                 "ts": i.ts_ms,
                                 "pinned": i.pinned,
                                 "fp": i.fp,
+                                // Empty when the sender is not in the roster (it disconnected
+                                // before we joined); the UI falls back rather than inventing one.
+                                "from": names.get(&i.origin).cloned().unwrap_or_default(),
                             })
                         })
                     })
@@ -563,8 +578,12 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStashList(
     out(&env, &json)
 }
 
-/// Write one stash item to `dest_path`. Kotlin owns the destination because saving on Android
-/// means MediaStore / SAF, not a filesystem path the engine could pick.
+/// Write one stash item to `dest_path`, which MUST be inside the app's own storage.
+///
+/// Rust deliberately does not write to the public Downloads folder: since Android 11 an app
+/// cannot create files there by path, and `std::fs::write` to such a path can report success
+/// while nothing usable appears — which is exactly what happened ("已保存" with no file). Kotlin
+/// takes this temp file and publishes it through MediaStore, which is the supported route.
 #[no_mangle]
 pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStashSave(
     mut env: JNIEnv,
@@ -637,4 +656,94 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeSetFlags(
             e.flags.history_cap.store(n as usize, SeqCst);
         }
     });
+}
+
+
+// ---- host-side pairing: the phone can invite another device, like the desktop can ----
+
+/// Shared state for an in-flight host pairing. Kotlin polls it, because host_link runs until a
+/// guest actually joins (or the code expires) and a blocking JNI call would freeze the UI.
+struct HostPair {
+    code: Option<String>,
+    /// idle | waiting | paired | failed
+    state: &'static str,
+    error: Option<String>,
+}
+
+fn host_slot() -> &'static Mutex<HostPair> {
+    static S: OnceLock<Mutex<HostPair>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HostPair { code: None, state: "idle", error: None }))
+}
+
+/// Begin hosting a pairing. Returns immediately; poll [nativePairHostState] for the short code
+/// and the outcome. `config_json` is this device's config — the bundle handed to the guest.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativePairHostStart(
+    mut env: JNIEnv,
+    _class: JClass,
+    config_json: JString,
+) -> jboolean {
+    init_logging();
+    let Some(txt) = jstr(&mut env, &config_json) else { return JNI_FALSE };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { return JNI_FALSE };
+    let g = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|s| s.to_string());
+    let (Some(relay), Some(token), Some(group_key)) = (g("relay"), g("token"), g("group_key"))
+    else {
+        return JNI_FALSE;
+    };
+    let bundle = clipsync_daemon::pairing::PairBundle {
+        relay,
+        account: g("account").unwrap_or_else(|| "me".into()),
+        token,
+        group_key,
+        epoch: v.get("epoch").and_then(|x| x.as_u64()).unwrap_or(1) as u32,
+    };
+
+    {
+        let mut st = host_slot().lock().unwrap_or_else(|p| p.into_inner());
+        if st.state == "waiting" {
+            return JNI_FALSE; // already hosting
+        }
+        *st = HostPair { code: None, state: "waiting", error: None };
+    }
+
+    std::thread::spawn(move || {
+        clipsync_daemon::install_crypto_provider();
+        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                let mut st = host_slot().lock().unwrap_or_else(|p| p.into_inner());
+                st.state = "failed";
+                st.error = Some(e.to_string());
+                return;
+            }
+        };
+        let res = rt.block_on(pairing_ws::host_link(PAIR_URL, bundle, |code| {
+            let mut st = host_slot().lock().unwrap_or_else(|p| p.into_inner());
+            st.code = Some(code);
+        }));
+        let mut st = host_slot().lock().unwrap_or_else(|p| p.into_inner());
+        match res {
+            Ok(()) => st.state = "paired",
+            Err(e) => {
+                tracing::error!("host pairing failed: {e}");
+                st.state = "failed";
+                st.error = Some(e);
+            }
+        }
+    });
+    JNI_TRUE
+}
+
+/// `{"state":"idle|waiting|paired|failed","code":"AB123-CD456"|null,"error":..}`
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativePairHostState(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let st = host_slot().lock().unwrap_or_else(|p| p.into_inner());
+    out(
+        &env,
+        &serde_json::json!({ "state": st.state, "code": st.code, "error": st.error }).to_string(),
+    )
 }

@@ -91,4 +91,14 @@ object NativeBridge {
 
     /** Apply only the keys present, so the UI can send one toggle at a time. */
     external fun nativeSetFlags(patchJson: String)
+
+    /**
+     * Start hosting a pairing so another device can join with a short code. Returns immediately;
+     * poll [nativePairHostState], because hosting runs until a guest joins or the code expires
+     * and a blocking call would freeze the UI.
+     */
+    external fun nativePairHostStart(configJson: String): Boolean
+
+    /** `{"state":"idle|waiting|paired|failed","code":..,"error":..}` */
+    external fun nativePairHostState(): String
 }

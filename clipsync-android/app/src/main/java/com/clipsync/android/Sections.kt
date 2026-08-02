@@ -55,6 +55,7 @@ object Sections {
             val fp = o.optString("fp")
             val pinned = o.optBoolean("pinned")
             val mine = o.optBoolean("from_self")
+            val fromName = o.optString("from")
 
             val row = Ui.column(act, 12).apply {
                 background = Ui.card(act, 0xFF13171F.toInt(), Ui.CARD_BORDER)
@@ -63,7 +64,14 @@ object Sections {
             val head = LinearLayout(act).apply { gravity = Gravity.CENTER_VERTICAL }
             head.addView(
                 Ui.text(
-                    act, (if (pinned) "📌 " else "") + if (mine) "本机" else "来自其他设备",
+                    act,
+                    (if (pinned) "📌 " else "") + when {
+                        mine -> "本机"
+                        // Name the sender: "来自其他设备" says nothing when four machines sync.
+                        fromName.isNotEmpty() -> "来自 $fromName"
+                        // The sender left before we joined, so the roster cannot name it.
+                        else -> "来自其他设备"
+                    },
                     11f, if (mine) Ui.TEXT_DIM else Ui.BLUE
                 )
             )
@@ -126,17 +134,10 @@ object Sections {
                 Ui.text(act, "${humanSize(size)} · ${o.optString("status")}", 11.5f, Ui.TEXT_DIM)
                     .also { it.layoutParams = Ui.rowParams(act, 3) })
             row.addView(Ui.button(act, "保存到「下载」") {
-                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                val dest = uniqueFile(dir, name)
-                val ok = try {
-                    dir.mkdirs()
-                    NativeBridge.nativeStashSave(id, dest.absolutePath)
-                } catch (e: Exception) {
-                    false
-                }
+                val saved = saveToDownloads(act, id, name)
                 Toast.makeText(
                     act,
-                    if (ok) "已保存到 下载/${dest.name}" else "保存失败",
+                    saved?.let { "已保存到 下载/$it" } ?: "保存失败",
                     Toast.LENGTH_LONG
                 ).show()
                 onChanged()
@@ -145,7 +146,66 @@ object Sections {
         }
     }
 
+    /**
+     * Publish a stash item into the user's Downloads.
+     *
+     * Since Android 11 an app cannot create files in the public Downloads folder by path, so the
+     * engine writes to app-private cache and the file is then inserted through MediaStore. The
+     * previous by-path write reported success while producing nothing the user could find — a
+     * false success is worse than a visible failure, so this returns the actual display name only
+     * when bytes really landed.
+     *
+     * @return the file name as saved, or null on failure.
+     */
+    private fun saveToDownloads(ctx: Context, id: String, name: String): String? {
+        val tmp = File(ctx.cacheDir, "stash_$id")
+        try {
+            if (!NativeBridge.nativeStashSave(id, tmp.absolutePath)) return null
+
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
+                put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+                }
+            }
+            val resolver = ctx.contentResolver
+            val collection = if (android.os.Build.VERSION.SDK_INT >= 29) {
+                android.provider.MediaStore.Downloads.getContentUri(
+                    android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY
+                )
+            } else {
+                android.net.Uri.fromFile(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                )
+            }
+            // MediaStore itself de-duplicates the display name (foo (1).bin), so no manual
+            // uniquifying is needed here — and unlike the desktop we cannot inspect the target.
+            val uri = resolver.insert(collection, values) ?: return null
+            resolver.openOutputStream(uri)?.use { out -> tmp.inputStream().use { it.copyTo(out) } }
+                ?: return null
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                values.clear()
+                values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            // Read the name back: MediaStore may have renamed it to avoid a collision, and the
+            // toast should say where the file actually is.
+            resolver.query(uri, arrayOf(android.provider.MediaStore.Downloads.DISPLAY_NAME),
+                null, null, null)?.use { c ->
+                if (c.moveToFirst()) return c.getString(0)
+            }
+            return name
+        } catch (e: Exception) {
+            android.util.Log.w("clipsync", "save to Downloads failed: ${e.message}")
+            return null
+        } finally {
+            tmp.delete()
+        }
+    }
+
     /** Never clobber an existing download — the desktop learned this one the hard way. */
+    @Suppress("unused")
     private fun uniqueFile(dir: File, name: String): File {
         var f = File(dir, name)
         if (!f.exists()) return f
@@ -166,19 +226,29 @@ object Sections {
         else -> "$b B"
     }
 
-    fun devices(act: Activity, into: LinearLayout) {
+    fun devices(act: Activity, into: LinearLayout, onChanged: () -> Unit) {
         val st = try {
             JSONObject(NativeBridge.nativeStatus())
         } catch (e: Exception) {
             return
         }
         val devs = st.optJSONArray("devices")
-        if (devs == null || devs.length() == 0) {
-            into.addView(Ui.text(act, "还没有其他设备", 13f, Ui.TEXT_DIM))
-            return
-        }
-        for (i in 0 until devs.length()) {
+        val hidden = ConfigStore.hiddenDevices(act)
+        val visible = ArrayList<JSONObject>()
+        if (devs != null) for (i in 0 until devs.length()) {
             val d = devs.getJSONObject(i)
+            if (!hidden.contains(d.optString("id"))) visible.add(d)
+        }
+        if (visible.isEmpty()) {
+            into.addView(Ui.text(act, "还没有其他设备", 13f, Ui.TEXT_DIM))
+        }
+        if (hidden.isNotEmpty()) {
+            into.addView(Ui.text(act, "已隐藏 ${hidden.size} 台离线设备", 12f, Ui.TEXT_DIM))
+            into.addView(Ui.button(act, "恢复显示") {
+                ConfigStore.unhideAll(act); onChanged()
+            }.also { it.layoutParams = Ui.rowParams(act, 8) })
+        }
+        for (d in visible) {
             val online = d.optBoolean("online")
             val row = LinearLayout(act).apply {
                 gravity = Gravity.CENTER_VERTICAL
@@ -196,6 +266,23 @@ object Sections {
             row.addView(View(act).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
             row.addView(Ui.text(act, if (online) "在线" else "离线", 12f,
                 if (online) Ui.GREEN else Ui.TEXT_DIM))
+            if (!online) {
+                // Offline entries accumulate: the relay roster keeps every device id that ever
+                // connected and only forgets on a relay restart, so re-pairing this phone (a new
+                // identity each time) leaves duplicates. Hiding is local, like the desktop's —
+                // a hidden device that comes back online reappears, because the roster is the
+                // source of truth and this is only a view preference.
+                row.addView(Ui.text(act, "移除", 12f, Ui.RED).apply {
+                    setPadding(Ui.dp(act, 14), 0, 0, 0)
+                    setOnClickListener {
+                        val did = d.optString("id")
+                        android.util.Log.i("clipsync", "hide device id='$did' label='${d.optString("label")}'")
+                        ConfigStore.hideDevice(act, did)
+                        android.util.Log.i("clipsync", "hidden now = ${ConfigStore.hiddenDevices(act)}")
+                        onChanged()
+                    }
+                })
+            }
             into.addView(row)
         }
     }
@@ -231,6 +318,28 @@ object Sections {
             onChanged()
         }.also { it.layoutParams = Ui.rowParams(act, 10) })
 
+        into.addView(sectionLabel(act, "配对"))
+        into.addView(
+            Ui.text(act, "让另一台设备加入：生成短码，在那台设备上输入（2 分钟内有效）", 12f, Ui.TEXT_DIM))
+        val codeView = Ui.text(act, "", 20f, Ui.BLUE, bold = true)
+            .also { it.layoutParams = Ui.rowParams(act, 8) }
+        into.addView(codeView)
+        into.addView(Ui.button(act, "生成配对码") {
+            val cfg = ConfigStore.load(act)
+            if (cfg == null) {
+                Toast.makeText(act, "本机尚未配对", Toast.LENGTH_SHORT).show()
+            } else if (!NativeBridge.nativePairHostStart(cfg)) {
+                Toast.makeText(act, "已在等待其他设备加入", Toast.LENGTH_SHORT).show()
+            }
+            pollHostPairing(act, codeView)
+        }.also { it.layoutParams = Ui.rowParams(act, 8) })
+        into.addView(Ui.button(act, "重新配对到其他同步组") {
+            ConfigStore.clear(act)
+            SyncService.stop(act)
+            Toast.makeText(act, "已解除配对，返回上方输入新的配对码", Toast.LENGTH_LONG).show()
+            onChanged()
+        }.also { it.layoutParams = Ui.rowParams(act, 8) })
+
         into.addView(sectionLabel(act, "关于"))
         into.addView(infoRow(act, "引擎版本", f.optString("version", "?")))
         into.addView(infoRow(act, "端到端加密", "XChaCha20-Poly1305"))
@@ -238,6 +347,36 @@ object Sections {
             Ui.text(act, "手机 → 其他设备需要手势（分享菜单 / 快捷设置磁贴 / 本页按钮）：" +
                     "Android 不允许后台应用读取剪贴板。其他设备 → 手机是自动的。",
                 12f, Ui.TEXT_DIM).also { it.layoutParams = Ui.rowParams(act, 12) })
+    }
+
+    /**
+     * Hosting runs until a guest joins or the code expires, so the UI polls rather than blocks.
+     * The code is shown the moment the relay hands it over, not when pairing completes.
+     */
+    private fun pollHostPairing(act: Activity, into: TextView) {
+        val h = android.os.Handler(android.os.Looper.getMainLooper())
+        val tick = object : Runnable {
+            override fun run() {
+                val st = try {
+                    JSONObject(NativeBridge.nativePairHostState())
+                } catch (e: Exception) {
+                    return
+                }
+                when (st.optString("state")) {
+                    "waiting" -> {
+                        into.text = st.optString("code").ifEmpty { "正在生成…" }
+                        h.postDelayed(this, 1000)
+                    }
+                    "paired" -> {
+                        into.text = "✓ 已有设备加入"
+                        Toast.makeText(act, "配对成功", Toast.LENGTH_SHORT).show()
+                    }
+                    "failed" -> into.text = "配对失败：" + st.optString("error")
+                    else -> into.text = ""
+                }
+            }
+        }
+        h.post(tick)
     }
 
     private fun sectionLabel(ctx: Context, s: String): TextView =

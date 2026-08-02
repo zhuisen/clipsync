@@ -33,6 +33,31 @@ object ConfigStore {
 
     fun clear(ctx: Context) {
         file(ctx).delete()
+        File(ctx.filesDir, HIDDEN).delete()
+    }
+
+    // ---- locally hidden devices -------------------------------------------------------
+    //
+    // The relay's roster accumulates every device id that ever connected and only forgets on a
+    // relay restart, so re-pairing a phone (which mints a fresh identity each time) leaves stale
+    // duplicates behind. The desktop solves this by hiding them locally rather than by a
+    // relay-level forget; same choice here, and same consequence: a hidden device that comes back
+    // online reappears, because the roster — not this file — is the source of truth.
+    private const val HIDDEN = "hidden_devices.txt"
+
+    fun hiddenDevices(ctx: Context): Set<String> =
+        File(ctx.filesDir, HIDDEN).takeIf { it.exists() }
+            ?.readLines()?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
+
+    fun hideDevice(ctx: Context, id: String) {
+        val f = File(ctx.filesDir, HIDDEN)
+        val set = hiddenDevices(ctx).toMutableSet()
+        set.add(id)
+        f.writeText(set.joinToString("\n"))
+    }
+
+    fun unhideAll(ctx: Context) {
+        File(ctx.filesDir, HIDDEN).delete()
     }
 
     /**

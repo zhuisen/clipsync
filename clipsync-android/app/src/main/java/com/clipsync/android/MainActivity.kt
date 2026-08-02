@@ -309,7 +309,7 @@ class MainActivity : Activity() {
         val sig = when (tab) {
             "clip" -> "clip:" + clipFilter + ":" + NativeBridge.nativeHistory().hashCode()
             "stash" -> "stash:" + NativeBridge.nativeStashList().hashCode()
-            "devices" -> "dev:" + NativeBridge.nativeStatus().hashCode()
+            "devices" -> "dev:" + NativeBridge.nativeStatus().hashCode() + ConfigStore.hiddenDevices(this).hashCode()
             else -> "set:" + NativeBridge.nativeGetFlags().hashCode()
         }
         if (sig == lastRenderSig) return
@@ -320,7 +320,7 @@ class MainActivity : Activity() {
         when (tab) {
             "clip" -> Sections.clipboard(this, historyBox, clipFilter, redraw)
             "stash" -> Sections.stash(this, historyBox, redraw)
-            "devices" -> Sections.devices(this, historyBox)
+            "devices" -> Sections.devices(this, historyBox, redraw)
             else -> Sections.settings(this, historyBox, redraw)
         }
     }
