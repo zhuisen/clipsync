@@ -38,6 +38,7 @@ class SyncService : Service() {
         private const val NOTE_ID = 1
         const val ACTION_PUSH_CLIPBOARD = "com.clipsync.android.PUSH_CLIPBOARD"
         const val ACTION_PUSH_TEXT = "com.clipsync.android.PUSH_TEXT"
+        const val ACTION_RESTART = "com.clipsync.android.RESTART"
         const val ACTION_STOP = "com.clipsync.android.STOP"
         private const val EXTRA_TEXT = "text"
 
@@ -51,6 +52,19 @@ class SyncService : Service() {
 
         fun stop(ctx: Context) {
             ctx.startService(Intent(ctx, SyncService::class.java).setAction(ACTION_STOP))
+        }
+
+        /**
+         * Restart the engine so it picks up a NEW config — this is what pairing needs.
+         *
+         * [start] deliberately does nothing when the engine is already running, so calling it
+         * after pairing left the old engine alive on the old account: the UI said "配对成功",
+         * the config on disk was the new one, and the engine happily kept talking to the
+         * previous sync group. Nothing synced and nothing looked broken.
+         */
+        fun restart(ctx: Context) {
+            val i = Intent(ctx, SyncService::class.java).setAction(ACTION_RESTART)
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
         }
 
         /** Ship a piece of text (share sheet) through the engine, starting it first if needed. */
@@ -70,6 +84,12 @@ class SyncService : Service() {
                 stopEngine()
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_RESTART -> {
+                Log.i(TAG, "restarting engine to pick up a new config")
+                stopEngine()
+                startEngine()
+                return START_STICKY
             }
             ACTION_PUSH_TEXT -> {
                 val text = intent.getStringExtra(EXTRA_TEXT)

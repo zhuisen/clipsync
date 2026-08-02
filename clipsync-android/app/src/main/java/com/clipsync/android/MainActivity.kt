@@ -101,10 +101,9 @@ class MainActivity : Activity() {
         intent?.getStringExtra("pair")?.let { code -> Thread {
             if (ConfigStore.pair(this, code, "${Build.MANUFACTURER} ${Build.MODEL}".trim())) {
                 android.util.Log.i("clipsync", "paired via intent")
-                // Pairing without starting the engine leaves a configured app that syncs
-                // nothing — and the symptom (clips silently not arriving) looks like a
-                // transport bug rather than a service that was never started.
-                SyncService.start(this)
+                // restart, not start: see SyncService.restart — a live engine on the previous
+                // account would survive an apparently successful pairing.
+                SyncService.restart(this)
             } else {
                 android.util.Log.w("clipsync", "intent pair code rejected")
             }
@@ -136,7 +135,9 @@ class MainActivity : Activity() {
                 if (ok) {
                     pairInput.setText("")
                     Toast.makeText(this, "配对成功，正在连接", Toast.LENGTH_SHORT).show()
-                    SyncService.start(this)
+                    // restart, not start: a running engine would otherwise keep using the old
+                    // account and the pairing would appear to succeed while syncing nothing.
+                    SyncService.restart(this)
                 } else {
                     Toast.makeText(
                         this,
