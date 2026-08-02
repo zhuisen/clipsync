@@ -1,0 +1,195 @@
+package com.clipsync.android
+
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONObject
+
+/**
+ * The whole UI: pair, see whether sync is alive, push the clipboard by hand.
+ *
+ * Plain views rather than Compose on purpose for this first build — the value of the Android
+ * client is entirely in the system integration (foreground service, tile, share sheet, clipboard
+ * rules), and a Compose toolchain would add build surface without changing any of that. The
+ * screen is small enough that hand-built views stay readable, and it can be replaced once the
+ * behaviour is settled.
+ *
+ * Being resumed here is also the app's most reliable moment of clipboard focus, so the activity
+ * reads the clipboard on resume — that is what makes "copy on the phone, then open Clipsync" work
+ * without any special permission.
+ */
+class MainActivity : Activity() {
+
+    private lateinit var status: TextView
+    private lateinit var pairInput: EditText
+    private val handler = Handler(Looper.getMainLooper())
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // Android 13+ needs this or the foreground-service notification is silently suppressed,
+        // which would make a working sync look broken.
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
+        }
+
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+        }
+
+        root.addView(TextView(this).apply {
+            text = "Clipsync"
+            textSize = 24f
+        })
+
+        status = TextView(this).apply {
+            text = "…"
+            textSize = 15f
+            setPadding(0, pad, 0, pad)
+        }
+        root.addView(status)
+
+        pairInput = EditText(this).apply {
+            hint = "粘贴配对码（clipsync1:…）"
+            setSingleLine(false)
+            maxLines = 3
+        }
+        root.addView(pairInput)
+
+        root.addView(Button(this).apply {
+            text = "配对"
+            setOnClickListener { doPair() }
+        })
+
+        root.addView(Button(this).apply {
+            text = "推送剪贴板到其他设备"
+            setOnClickListener {
+                val ok = ClipboardIo.readAndPush(this@MainActivity)
+                Toast.makeText(
+                    this@MainActivity,
+                    if (ok) "已推送" else "读不到剪贴板（应用需在前台）",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        })
+
+        root.addView(Button(this).apply {
+            text = "停止同步"
+            setOnClickListener { SyncService.stop(this@MainActivity) }
+        })
+
+        addView(root)
+
+        // Provisioning without typing a 200-character code on a phone keyboard:
+        //   adb shell am start -n com.clipsync.android/.MainActivity -e pair "clipsync1:..."
+        // Same validated path as the paste box (Rust does the parsing), just a different way in.
+        intent?.getStringExtra("pair")?.let { code ->
+            if (ConfigStore.importPairCode(this, code, "${Build.MANUFACTURER} ${Build.MODEL}".trim())) {
+                android.util.Log.i("clipsync", "paired via intent")
+            } else {
+                android.util.Log.w("clipsync", "intent pair code rejected")
+            }
+        }
+
+        if (ConfigStore.isConfigured(this)) SyncService.start(this)
+    }
+
+    private fun addView(root: LinearLayout) {
+        setContentView(root, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+        root.gravity = Gravity.TOP
+    }
+
+    private fun doPair() {
+        val code = pairInput.text.toString().trim()
+        if (code.isEmpty()) {
+            Toast.makeText(this, "先粘贴配对码", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val label = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        if (ConfigStore.importPairCode(this, code, label)) {
+            pairInput.setText("")
+            Toast.makeText(this, "配对成功，正在连接", Toast.LENGTH_SHORT).show()
+            SyncService.start(this)
+        } else {
+            Toast.makeText(this, "配对码无效（详见 logcat）", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        handler.post(refresh)
+    }
+
+    /**
+     * Read the clipboard HERE, not in onResume.
+     *
+     * Android gates clipboard reads on **window focus**, and onResume fires before the window
+     * actually has it — reading there returned null even with the app plainly on screen
+     * (measured: `readOk=false` at launch on Android 17). onWindowFocusChanged(true) is the first
+     * moment the read is permitted, so this is where "copy on the phone, then open Clipsync"
+     * becomes reliable.
+     */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ConfigStore.isConfigured(this)) {
+            val ok = ClipboardIo.readAndPush(this)
+            android.util.Log.i("clipsync", "window-focus read: readOk=$ok")
+        }
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(refresh)
+        super.onPause()
+    }
+
+    private val refresh = object : Runnable {
+        override fun run() {
+            status.text = describeStatus()
+            handler.postDelayed(this, 1000)
+        }
+    }
+
+    private fun describeStatus(): String {
+        if (!ConfigStore.isConfigured(this)) return "未配对 — 在桌面端生成配对码并粘贴到上面"
+        val st = try {
+            JSONObject(NativeBridge.nativeStatus())
+        } catch (e: Exception) {
+            return "状态不可用"
+        }
+        if (!st.optBoolean("running")) return "同步未运行"
+        val devs = st.optJSONArray("devices")
+        val names = ArrayList<String>()
+        if (devs != null) for (i in 0 until devs.length()) {
+            val d = devs.getJSONObject(i)
+            if (d.optBoolean("online")) names.add(d.optString("label"))
+        }
+        val head = when (st.optInt("conn")) {
+            2 -> if (names.size > 1) "已同步 · ${names.size} 台设备" else "已同步"
+            1 -> "连接中…"
+            else -> "离线"
+        }
+        val latest = st.optString("latest").takeIf { it.isNotBlank() }
+        return buildString {
+            append(head)
+            if (names.isNotEmpty()) append("\n在线：").append(names.joinToString("、"))
+            if (latest != null) append("\n最新：").append(if (latest.length > 60) latest.take(60) + "…" else latest)
+        }
+    }
+}

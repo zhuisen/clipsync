@@ -1,0 +1,48 @@
+package com.clipsync.android
+
+import android.content.Context
+import java.io.File
+
+/**
+ * The device's sync config, produced once from a pair code and then owned by this phone.
+ *
+ * Kept in app-private storage (not SharedPreferences) because it holds the E2EE `group_key` and
+ * the relay token: private files are the narrowest place Android offers without adding a keystore
+ * dependency, and the file never leaves the app sandbox. Parsing and validation live in Rust
+ * (NativeBridge.nativeImportPairCode) so this class only stores bytes it was handed.
+ */
+object ConfigStore {
+    private const val NAME = "config.json"
+
+    private fun file(ctx: Context) = File(ctx.filesDir, NAME)
+
+    fun load(ctx: Context): String? =
+        file(ctx).takeIf { it.exists() }?.readText()?.takeIf { it.isNotBlank() }
+
+    fun isConfigured(ctx: Context) = load(ctx) != null
+
+    fun save(ctx: Context, json: String) {
+        val f = file(ctx)
+        f.writeText(json)
+        // Owner-only: the group_key must not be readable by anything else that shares the uid.
+        f.setReadable(false, false)
+        f.setReadable(true, true)
+        f.setWritable(false, false)
+        f.setWritable(true, true)
+    }
+
+    fun clear(ctx: Context) {
+        file(ctx).delete()
+    }
+
+    /**
+     * Turn a `clipsync1:` pair code into a stored config. Returns null when the code is bad —
+     * the reason is in logcat under the `clipsync` tag, since the failure modes (wrong prefix,
+     * bad base64, malformed group_key) are all "retype it", not something the UI can fix.
+     */
+    fun importPairCode(ctx: Context, code: String, deviceLabel: String): Boolean {
+        val cfg = NativeBridge.nativeImportPairCode(code, deviceLabel) ?: return false
+        save(ctx, cfg)
+        return true
+    }
+}

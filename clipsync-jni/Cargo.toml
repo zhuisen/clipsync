@@ -1,0 +1,26 @@
+[package]
+name = "clipsync-jni"
+version = "0.1.0"
+edition = "2021"
+description = "JNI bridge: the clipsync sync engine as an Android .so"
+
+[lib]
+name = "clipsync_jni"
+# cdylib only — this is loaded by System.loadLibrary from Kotlin, never linked by Rust.
+crate-type = ["cdylib"]
+
+[dependencies]
+clipsync-daemon = { path = "../clipsync-daemon" }
+jni = "0.21"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+serde_json = "1"
+# feature "log" 让 tracing 事件同时发往 log facade —— 引擎用 tracing,而 android_logger 实现的是
+# log,没有这座桥的话引擎在手机上是完全哑的(实测:logcat 里只有 Kotlin 的日志)。
+tracing = { version = "0.1", features = ["log"] }
+
+# App stdout/stderr goes nowhere on Android, so route tracing into logcat instead — without
+# this the engine's diagnostics (the thing that made every desktop bug findable) are invisible.
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
+log = "0.4"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }

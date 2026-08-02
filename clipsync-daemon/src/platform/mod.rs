@@ -9,6 +9,9 @@ pub mod dib;
 pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
+// Not cfg-gated to the target: the Android backend is a pure in-memory mailbox driven by the
+// Kotlin layer (no OS calls), so it compiles — and unit-tests — on the dev machine too.
+pub mod android;
 
 /// Snapshot of the OS clipboard at one instant.
 pub struct ClipSnapshot {

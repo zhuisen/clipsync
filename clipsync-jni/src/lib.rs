@@ -1,0 +1,364 @@
+//! JNI bridge — the clipsync sync engine, loadable from Kotlin as `libclipsync_jni.so`.
+//!
+//! Direction of travel is deliberately **one-way: Kotlin calls Rust, never the reverse**.
+//! The engine runs on its own tokio runtime thread and communicates with Android only through
+//! [`AndroidClipboard`]'s mailbox (see that module): Kotlin pushes what it managed to read and
+//! polls for what should be written. No Rust thread ever touches the JVM, so there is no
+//! `AttachCurrentThread`, no global JavaVM handle, and no way to call in from a detached thread —
+//! the class of crash that makes hand-written JNI bridges miserable simply cannot occur here.
+//!
+//! Everything crossing the boundary is a `String` (JSON where structured), because JNI signature
+//! drift between Kotlin and Rust fails at runtime, not at compile time: fewer, simpler signatures
+//! means fewer ways to be silently wrong.
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+use clipsync_daemon::platform::android::AndroidClipboard;
+use clipsync_daemon::platform::Clipboard;
+use clipsync_daemon::crypto;
+use clipsync_daemon::model;
+use clipsync_daemon::sync;
+use jni::objects::{JClass, JString};
+use jni::sys::{jboolean, jstring, JNI_FALSE, JNI_TRUE};
+use jni::JNIEnv;
+
+/// Everything the running engine owns. One per process: an Android app syncs one account.
+struct Engine {
+    clipboard: Arc<AndroidClipboard>,
+    devices: sync::Devices,
+    history: sync::History,
+    flags: Arc<sync::EngineFlags>,
+    /// Kept so the runtime (and the engine task with it) is dropped on stop.
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+fn slot() -> &'static Mutex<Option<Engine>> {
+    static SLOT: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn with_engine<T>(f: impl FnOnce(&Engine) -> T) -> Option<T> {
+    let guard = slot().lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().map(f)
+}
+
+fn jstr(env: &mut JNIEnv, s: &JString) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    env.get_string(s).ok().map(|v| v.into())
+}
+
+fn out(env: &JNIEnv, s: &str) -> jstring {
+    env.new_string(s).map(|v| v.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+fn hex16(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn to_hex(b: &[u8; 16]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(target_os = "android")]
+fn init_logging() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("clipsync"),
+        );
+    });
+}
+
+#[cfg(not(target_os = "android"))]
+fn init_logging() {}
+
+/// Start the engine. `config_json` mirrors the desktop `config.json`; `files_dir` is the app's
+/// private directory, where the anti-replay watermark is persisted (Android has no `~/.config`).
+/// Returns false if a config field is missing or an engine is already running.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStart(
+    mut env: JNIEnv,
+    _class: JClass,
+    config_json: JString,
+    files_dir: JString,
+) -> jboolean {
+    init_logging();
+    let (Some(cfg_txt), Some(dir)) = (jstr(&mut env, &config_json), jstr(&mut env, &files_dir))
+    else {
+        return JNI_FALSE;
+    };
+
+    let mut guard = slot().lock().unwrap_or_else(|p| p.into_inner());
+    if guard.is_some() {
+        return JNI_FALSE; // already running; stop first
+    }
+
+    let v: serde_json::Value = match serde_json::from_str(&cfg_txt) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("bad config json: {e}");
+            return JNI_FALSE;
+        }
+    };
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|x| x.to_string());
+    let (Some(account), Some(relay), Some(token), Some(group_key), Some(device), Some(uuid)) = (
+        s("account"), s("relay"), s("token"), s("group_key"), s("device"), s("device_uuid"),
+    ) else {
+        tracing::error!("config is missing a required field");
+        return JNI_FALSE;
+    };
+
+    // group_key / device_uuid are fixed-size byte arrays, not strings — decode with the
+    // engine's own helpers so the JNI layer can never disagree with the desktop parser.
+    let gk: [u8; 32] = match model::from_hex(&group_key).ok().and_then(|v| v.try_into().ok()) {
+        Some(k) => k,
+        None => {
+            tracing::error!("group_key must be 64 hex chars");
+            return JNI_FALSE;
+        }
+    };
+    let dev_uuid: [u8; 16] = match model::from_hex16(&uuid) {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::error!("device_uuid must be 32 hex chars: {e}");
+            return JNI_FALSE;
+        }
+    };
+
+    let eng = sync::EngineConfig {
+        account,
+        device_label: device,
+        relay_url: relay,
+        token,
+        group_key: gk,
+        epoch: v.get("epoch").and_then(|x| x.as_u64()).unwrap_or(1) as u32,
+        device_uuid: dev_uuid,
+        watermark_path: std::path::PathBuf::from(&dir).join("watermark.json"),
+    };
+
+    let clipboard = Arc::new(AndroidClipboard::new());
+    let devices: sync::Devices = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let history: sync::History = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let flags = Arc::new(sync::EngineFlags::new(
+        false,
+        v.get("image_sync").and_then(|x| x.as_bool()).unwrap_or(false),
+        v.get("retention").and_then(|x| x.as_u64()).unwrap_or(200) as usize,
+        v.get("autoclean_7d").and_then(|x| x.as_bool()).unwrap_or(false),
+    ));
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!("tokio runtime: {e}");
+            return JNI_FALSE;
+        }
+    };
+
+    let cb: Arc<dyn Clipboard> = clipboard.clone();
+    let (h, d, f) = (history.clone(), devices.clone(), flags.clone());
+    runtime.spawn(async move {
+        if let Err(e) = sync::run(eng, cb, Some(h), None, None, Some(f), Some(d)).await {
+            tracing::error!("engine exited: {e}");
+        }
+    });
+
+    *guard = Some(Engine { clipboard, devices, history, flags, runtime: Some(runtime) });
+    JNI_TRUE
+}
+
+/// Stop the engine and free the runtime. Safe to call when nothing is running.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStop(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    let mut guard = slot().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(mut e) = guard.take() {
+        if let Some(rt) = e.runtime.take() {
+            // Don't block the calling (often main) thread on in-flight tasks.
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// Kotlin reports a clipboard read. `text` may be null; `read_ok=false` means "could not read"
+/// (backgrounded), which is NOT the same as "clipboard is empty" — see AndroidClipboard.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativePushClipboard(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+    marker_hex: JString,
+    read_ok: jboolean,
+) {
+    let t = jstr(&mut env, &text);
+    let m = jstr(&mut env, &marker_hex).as_deref().and_then(hex16);
+    with_engine(|e| e.clipboard.push_observed(t, m, read_ok == JNI_TRUE));
+}
+
+/// Poll for content the engine wants on the clipboard. Returns JSON
+/// `{"text":..,"marker":"<32 hex>","sensitive":bool}` or null when there is nothing to write.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeTakePendingWrite(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let pending = with_engine(|e| e.clipboard.take_pending_write()).flatten();
+    match pending {
+        Some(w) => out(
+            &env,
+            &serde_json::json!({
+                "text": w.text,
+                "marker": to_hex(&w.marker),
+                "sensitive": w.sensitive,
+            })
+            .to_string(),
+        ),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Kotlin confirms `setPrimaryClip` succeeded, so the engine's change counter matches reality
+/// and the echo it is about to observe is recognised as our own write.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeConfirmWrite(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+    marker_hex: JString,
+) {
+    let Some(t) = jstr(&mut env, &text) else { return };
+    let m = jstr(&mut env, &marker_hex).as_deref().and_then(hex16).unwrap_or([0u8; 16]);
+    with_engine(|e| e.clipboard.confirm_write(&t, m));
+}
+
+/// A snapshot for the UI / the foreground-service notification: connection state, peer devices,
+/// and the newest history entry. JSON so the shape can grow without touching JNI signatures.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStatus(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let json = with_engine(|e| {
+        let conn = e.flags.conn_status.load(std::sync::atomic::Ordering::SeqCst);
+        let devices: Vec<serde_json::Value> = e
+            .devices
+            .lock()
+            .map(|d| {
+                d.iter()
+                    .map(|x| serde_json::json!({"label": x.label, "online": x.online}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let latest = e
+            .history
+            .lock()
+            .ok()
+            .and_then(|h| h.first().map(|i| i.text.clone()));
+        serde_json::json!({
+            "running": true,
+            "conn": conn,          // 0 offline / 1 connecting / 2 online
+            "devices": devices,
+            "latest": latest,
+        })
+        .to_string()
+    })
+    .unwrap_or_else(|| serde_json::json!({"running": false}).to_string());
+    out(&env, &json)
+}
+
+
+/// Decode an offline pair code (`clipsync1:` + base64 JSON) into a ready-to-use config, minting a
+/// fresh persistent `device_uuid` for this phone. Returns null if the code is malformed.
+///
+/// Implemented HERE rather than in Kotlin on purpose: this blob carries the E2EE `group_key`, and
+/// a third hand-written copy of its format (desktop has one in clipsync-tauri) is a drift risk on
+/// exactly the value that must never be parsed loosely. Kotlin just shows whatever error it gets.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeImportPairCode(
+    mut env: JNIEnv,
+    _class: JClass,
+    code: JString,
+    device_label: JString,
+) -> jstring {
+    let Some(code) = jstr(&mut env, &code) else { return std::ptr::null_mut() };
+    let label = jstr(&mut env, &device_label).filter(|s| !s.trim().is_empty());
+
+    let Some(b64) = code.trim().strip_prefix("clipsync1:") else {
+        tracing::error!("pair code is missing the clipsync1: prefix");
+        return std::ptr::null_mut();
+    };
+    let Ok(bytes) = base64_decode(b64.trim()) else {
+        tracing::error!("pair code is not valid base64");
+        return std::ptr::null_mut();
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        tracing::error!("pair code payload is not json");
+        return std::ptr::null_mut();
+    };
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|s| s.to_string());
+    let (Some(relay), Some(token), Some(group_key)) = (get("relay"), get("token"), get("group_key"))
+    else {
+        tracing::error!("pair code is missing relay/token/group_key");
+        return std::ptr::null_mut();
+    };
+    // Same validation as the desktop importer: a bad group_key must fail loudly here, not later
+    // as an undecryptable clip that looks like a sync bug.
+    if group_key.len() != 64 || !group_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        tracing::error!("group_key must be 64 hex chars");
+        return std::ptr::null_mut();
+    }
+
+    let cfg = serde_json::json!({
+        "relay": relay,
+        "account": get("account").unwrap_or_else(|| "me".into()),
+        "token": token,
+        "group_key": group_key,
+        "epoch": v.get("epoch").and_then(|x| x.as_u64()).unwrap_or(1),
+        "device": label.unwrap_or_else(|| "Android".into()),
+        "device_uuid": to_hex(&crypto::random_bytes::<16>()),
+        "image_sync": false,
+        "retention": 200,
+    });
+    out(&env, &cfg.to_string())
+}
+
+/// Minimal standard-alphabet base64 decoder — avoids pulling another dependency into the bridge
+/// just to read one short config blob.
+fn base64_decode(s: &str) -> Result<Vec<u8>, ()> {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut idx = [255u8; 256];
+    for (i, c) in T.iter().enumerate() {
+        idx[*c as usize] = i as u8;
+    }
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        if c == b'=' || c == b'\n' || c == b'\r' {
+            continue;
+        }
+        let d = idx[c as usize];
+        if d == 255 {
+            return Err(());
+        }
+        acc = (acc << 6) | d as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Ok(out)
+}

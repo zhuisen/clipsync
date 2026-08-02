@@ -32,3 +32,9 @@ scratch/
 .DS_Store
 .omc/
 .omx/
+
+# Android build outputs
+clipsync-android/app/build/
+clipsync-android/.gradle/
+clipsync-android/local.properties
+clipsync-android/app/src/main/jniLibs/

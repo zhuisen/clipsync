@@ -1,0 +1,178 @@
+package com.clipsync.android
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.Log
+import org.json.JSONObject
+
+/**
+ * Foreground service that hosts the Rust engine for as long as the user wants syncing.
+ *
+ * A foreground service is not decoration here: without one, Doze and background limits would kill
+ * the relay connection within minutes, and the whole point is that a clip copied on the desktop is
+ * already on the phone when you reach for it.
+ *
+ * The service also owns the clipboard write pump. Whether a background app may call
+ * `setPrimaryClip` at all is version-dependent and something this app measures rather than
+ * assumes — so every drain reports its outcome to logcat, and the notification always offers a
+ * tap-to-apply fallback that runs with real focus if the silent path turns out to be blocked.
+ */
+class SyncService : Service() {
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var running = false
+    private var lastWriteOk: Boolean? = null
+
+    companion object {
+        private const val TAG = "clipsync"
+        private const val CHANNEL = "clipsync.sync"
+        private const val NOTE_ID = 1
+        const val ACTION_PUSH_CLIPBOARD = "com.clipsync.android.PUSH_CLIPBOARD"
+        const val ACTION_STOP = "com.clipsync.android.STOP"
+
+        /** How often we look for content the engine wants on the clipboard. */
+        private const val PUMP_MS = 400L
+
+        fun start(ctx: Context) {
+            val i = Intent(ctx, SyncService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+        }
+
+        fun stop(ctx: Context) {
+            ctx.startService(Intent(ctx, SyncService::class.java).setAction(ACTION_STOP))
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopEngine()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_PUSH_CLIPBOARD -> {
+                // A gesture just gave us a moment of focus — read now, while we can.
+                val ok = ClipboardIo.readAndPush(this)
+                Log.i(TAG, "push-clipboard gesture: readOk=$ok")
+                updateNotification()
+            }
+        }
+        if (!running) startEngine()
+        return START_STICKY
+    }
+
+    private fun startEngine() {
+        val cfg = ConfigStore.load(this)
+        if (cfg == null) {
+            Log.w(TAG, "no config yet — not starting the engine")
+            startForeground(NOTE_ID, buildNotification("未配对", "先在 app 内粘贴配对码"))
+            return
+        }
+        startForeground(NOTE_ID, buildNotification("正在连接…", null))
+        running = NativeBridge.nativeStart(cfg, filesDir.absolutePath)
+        Log.i(TAG, "engine start = $running")
+        if (running) handler.postDelayed(pump, PUMP_MS)
+    }
+
+    private fun stopEngine() {
+        handler.removeCallbacks(pump)
+        if (running) {
+            NativeBridge.nativeStop()
+            running = false
+        }
+    }
+
+    /**
+     * Drains engine -> clipboard writes and refreshes the notification.
+     *
+     * Deliberately a poll rather than a callback: the engine must never call into the JVM (see
+     * NativeBridge), and at 400 ms a pasted clip is on the phone well before a human can switch
+     * apps and long-press a text field.
+     */
+    private val pump = object : Runnable {
+        override fun run() {
+            if (!running) return
+            ClipboardIo.drainPendingWrite(this@SyncService) { ok, detail ->
+                if (lastWriteOk != ok) {
+                    // The measurement that matters: does a background write actually land on
+                    // this Android version? Logged on every transition, not just the first.
+                    Log.i(TAG, "background clipboard write ok=$ok ($detail)")
+                    lastWriteOk = ok
+                }
+                updateNotification()
+            }
+            handler.postDelayed(this, PUMP_MS)
+        }
+    }
+
+    private fun updateNotification() {
+        val st = try {
+            JSONObject(NativeBridge.nativeStatus())
+        } catch (e: Exception) {
+            return
+        }
+        if (!st.optBoolean("running")) return
+        val title = when (st.optInt("conn")) {
+            2 -> {
+                val devs = st.optJSONArray("devices")
+                var online = 0
+                if (devs != null) for (i in 0 until devs.length()) {
+                    if (devs.getJSONObject(i).optBoolean("online")) online++
+                }
+                // Match the desktop wording so the two platforms read the same.
+                if (online > 1) "已同步 · $online 台设备" else "已同步"
+            }
+            1 -> "连接中…"
+            else -> "离线"
+        }
+        val latest = st.optString("latest").takeIf { it.isNotBlank() }?.let {
+            if (it.length > 40) it.take(40) + "…" else it
+        }
+        notificationManager().notify(NOTE_ID, buildNotification(title, latest))
+    }
+
+    private fun notificationManager() =
+        getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+    private fun buildNotification(title: String, body: String?): Notification {
+        if (Build.VERSION.SDK_INT >= 26) {
+            notificationManager().createNotificationChannel(
+                NotificationChannel(CHANNEL, "同步状态", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val push = PendingIntent.getService(
+            this, 1,
+            Intent(this, SyncService::class.java).setAction(ACTION_PUSH_CLIPBOARD), flags
+        )
+        val open = PendingIntent.getActivity(
+            this, 2, Intent(this, MainActivity::class.java), flags
+        )
+        val b = Notification.Builder(this, CHANNEL)
+            .setContentTitle(title)
+            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setContentIntent(open)
+            .setOngoing(true)
+            // The manual half of "auto-receive + manual-send": one tap ships what is on this
+            // phone's clipboard, which is the only reliable way out under Android's read rules.
+            .addAction(Notification.Action.Builder(null, "推送剪贴板", push).build())
+        if (body != null) b.setContentText(body)
+        return b.build()
+    }
+
+    override fun onDestroy() {
+        stopEngine()
+        super.onDestroy()
+    }
+}

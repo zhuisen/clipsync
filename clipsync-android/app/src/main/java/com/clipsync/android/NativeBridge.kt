@@ -1,0 +1,59 @@
+package com.clipsync.android
+
+/**
+ * The only door between Kotlin and the Rust sync engine (`libclipsync_jni.so`).
+ *
+ * Calls go **one way — Kotlin into Rust**. The engine never calls back into the JVM, so there is
+ * no thread-attachment dance and no callback that can fire after the service is gone. Android's
+ * clipboard rules make this natural rather than restrictive: since API 29 a background app cannot
+ * read the clipboard at all, so reads only ever happen when *Android* hands us a moment of focus,
+ * and that is exactly when Kotlin is the one running.
+ *
+ * The signatures here must match the exported symbols in clipsync-jni byte for byte; JNI binds at
+ * runtime, so a rename that compiles fine crashes on the device instead.
+ */
+object NativeBridge {
+    init {
+        System.loadLibrary("clipsync_jni")
+    }
+
+    /**
+     * Start the engine. [configJson] mirrors the desktop `config.json`
+     * (relay/account/token/group_key/device/device_uuid); [filesDir] is app-private storage where
+     * the anti-replay watermark lives, since Android has no `~/.config`.
+     * Returns false on a malformed config or when an engine is already running.
+     */
+    external fun nativeStart(configJson: String, filesDir: String): Boolean
+
+    /** Stop the engine and release its runtime. Safe when nothing is running. */
+    external fun nativeStop()
+
+    /**
+     * Report a clipboard read. [readOk] = false means "could not read" (we were in the
+     * background) which is NOT "the clipboard is empty" — the engine keeps its last known content
+     * and retries instead of broadcasting a phantom deletion.
+     */
+    external fun nativePushClipboard(text: String?, markerHex: String?, readOk: Boolean)
+
+    /**
+     * Poll for content the engine wants placed on the clipboard.
+     * Returns `{"text":..,"marker":"<32 hex>","sensitive":bool}` or null when there is nothing.
+     */
+    external fun nativeTakePendingWrite(): String?
+
+    /** Confirm the write actually landed, so the echo we observe is recognised as our own. */
+    external fun nativeConfirmWrite(text: String, markerHex: String)
+
+    /** `{"running":bool,"conn":0|1|2,"devices":[{label,online}],"latest":String?}` for the UI. */
+    external fun nativeStatus(): String
+
+    /**
+     * Turn a `clipsync1:` pair code into a ready-to-store config (minting this phone's persistent
+     * `device_uuid`), or null if the code is malformed — the reason lands in logcat.
+     *
+     * Parsed in Rust rather than here on purpose: the blob carries the E2EE `group_key`, the
+     * desktop already owns one implementation of the format, and a second hand-written parser for
+     * that particular value is exactly the kind of duplication that drifts.
+     */
+    external fun nativeImportPairCode(code: String, deviceLabel: String): String?
+}
