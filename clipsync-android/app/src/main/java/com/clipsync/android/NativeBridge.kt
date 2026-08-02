@@ -64,4 +64,7 @@ object NativeBridge {
      * Returns config JSON, or null with the reason in logcat.
      */
     external fun nativePairJoin(code: String, deviceLabel: String): String?
+
+    /** Recent clipboard history, newest first: `[{"text":..,"from_self":bool,"ts":ms}]`. */
+    external fun nativeHistory(): String
 }

@@ -8,140 +8,176 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
 
 /**
- * The whole UI: pair, see whether sync is alive, push the clipboard by hand.
+ * Pair, see whether sync is alive, browse what came across, push the clipboard by hand.
  *
- * Plain views rather than Compose on purpose for this first build — the value of the Android
- * client is entirely in the system integration (foreground service, tile, share sheet, clipboard
- * rules), and a Compose toolchain would add build surface without changing any of that. The
- * screen is small enough that hand-built views stay readable, and it can be replaced once the
- * behaviour is settled.
+ * Styled to the desktop's D2 vocabulary (see [Ui]) so the two clients read as one product. Plain
+ * views rather than Compose: what makes the Android client valuable is its system integration —
+ * foreground service, tile, share sheet, clipboard rules — none of which a UI toolkit changes.
  *
- * Being resumed here is also the app's most reliable moment of clipboard focus, so the activity
- * reads the clipboard on resume — that is what makes "copy on the phone, then open Clipsync" work
- * without any special permission.
+ * Being on screen is also the app's one reliable moment of clipboard focus, so this screen reads
+ * the clipboard while it is up. That is functional, not cosmetic: a backgrounded app may not read
+ * at all, so this is the window in which content copied ON the phone can get out.
  */
 class MainActivity : Activity() {
 
-    private lateinit var status: TextView
+    private lateinit var statusTitle: TextView
+    private lateinit var statusSub: TextView
+    private lateinit var statusDot: TextView
+    private lateinit var pairCard: LinearLayout
+    private lateinit var historyBox: LinearLayout
     private lateinit var pairInput: EditText
     private val handler = Handler(Looper.getMainLooper())
+    private var lastHistorySig: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Android 13+ needs this or the foreground-service notification is silently suppressed,
-        // which would make a working sync look broken.
+        // Android 13+ silently suppresses the foreground-service notification without this,
+        // which makes working sync look broken.
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
         }
 
-        val pad = (16 * resources.displayMetrics.density).toInt()
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
-        }
+        val root = Ui.column(this, 18).apply { setBackgroundColor(Ui.BG) }
 
-        root.addView(TextView(this).apply {
-            text = "Clipsync"
-            textSize = 24f
-        })
+        root.addView(Ui.text(this, "Clipsync", 26f, Ui.TEXT, bold = true))
+        root.addView(Ui.text(this, "跨设备端到端加密剪贴板", 13f, Ui.TEXT_DIM)
+            .also { it.layoutParams = Ui.rowParams(this, 2) })
 
-        status = TextView(this).apply {
-            text = "…"
-            textSize = 15f
-            setPadding(0, pad, 0, pad)
+        // ---- status card ----
+        val status = Ui.column(this, 16).apply {
+            background = Ui.card(this@MainActivity)
+            layoutParams = Ui.rowParams(this@MainActivity, 18)
         }
+        val statusRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        statusDot = TextView(this).apply {
+            background = Ui.pill(this@MainActivity, Ui.TEXT_DIM)
+            layoutParams = LinearLayout.LayoutParams(
+                Ui.dp(this@MainActivity, 9), Ui.dp(this@MainActivity, 9)
+            ).apply { rightMargin = Ui.dp(this@MainActivity, 9) }
+        }
+        statusTitle = Ui.text(this, "…", 18f, Ui.TEXT, bold = true)
+        statusRow.addView(statusDot)
+        statusRow.addView(statusTitle)
+        status.addView(statusRow)
+        statusSub = Ui.text(this, "", 13f, Ui.TEXT_SUB)
+            .also { it.layoutParams = Ui.rowParams(this, 6) }
+        status.addView(statusSub)
         root.addView(status)
 
-        pairInput = EditText(this).apply {
-            hint = "输入配对码（如 PX9M6-6SYCH9）"
-            setSingleLine(false)
-            maxLines = 3
+        // ---- pairing card (hidden once paired) ----
+        pairCard = Ui.column(this, 16).apply {
+            background = Ui.card(this@MainActivity)
+            layoutParams = Ui.rowParams(this@MainActivity, 14)
         }
-        root.addView(pairInput)
+        pairCard.addView(Ui.text(this, "配对新设备", 15f, Ui.TEXT, bold = true))
+        pairCard.addView(Ui.text(this, "在桌面端点「生成配对码」，2 分钟内输入下方", 12.5f, Ui.TEXT_DIM)
+            .also { it.layoutParams = Ui.rowParams(this, 4) })
+        pairInput = EditText(this).apply {
+            hint = "配对码（如 PX9M6-6SYCH9）"
+            setHintTextColor(Ui.TEXT_DIM)
+            setTextColor(Ui.TEXT)
+            textSize = 16f
+            background = Ui.card(this@MainActivity, 0xFF0F131A.toInt(), Ui.CARD_BORDER)
+            val p = Ui.dp(this@MainActivity, 12)
+            setPadding(p, p, p, p)
+            setSingleLine()
+            layoutParams = Ui.rowParams(this@MainActivity, 10)
+        }
+        pairCard.addView(pairInput)
+        pairCard.addView(Ui.button(this, "配对", primary = true) { doPair() }
+            .also { it.layoutParams = Ui.rowParams(this, 10) })
+        root.addView(pairCard)
 
-        root.addView(Button(this).apply {
-            text = "配对"
-            setOnClickListener { doPair() }
-        })
+        root.addView(Ui.button(this, "推送本机剪贴板到其他设备") {
+            val ok = ClipboardIo.readAndPush(this)
+            toast(if (ok) "已推送" else "读不到剪贴板（需应用在前台）")
+        }.also { it.layoutParams = Ui.rowParams(this, 14) })
 
-        root.addView(Button(this).apply {
-            text = "推送剪贴板到其他设备"
-            setOnClickListener {
-                val ok = ClipboardIo.readAndPush(this@MainActivity)
-                Toast.makeText(
-                    this@MainActivity,
-                    if (ok) "已推送" else "读不到剪贴板（应用需在前台）",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        })
+        root.addView(Ui.text(this, "最近内容", 13f, Ui.TEXT_DIM)
+            .also { it.layoutParams = Ui.rowParams(this, 20) })
+        historyBox = Ui.column(this, 0)
+            .apply { layoutParams = Ui.rowParams(this@MainActivity, 8) }
+        root.addView(historyBox)
 
-        root.addView(Button(this).apply {
-            text = "停止同步"
-            setOnClickListener { SyncService.stop(this@MainActivity) }
-        })
+        root.addView(Ui.button(this, "停止同步") { SyncService.stop(this); toast("已停止") }
+            .also { it.layoutParams = Ui.rowParams(this, 22) })
 
-        addView(root)
+        val scroller = ScrollView(this).apply {
+            setBackgroundColor(Ui.BG)
+            // Without this the pairing EditText grabs focus on creation and the ScrollView jumps
+            // to it, hiding the header and the top of the status card — the screen opens looking
+            // like it is missing its first rows.
+            isFocusableInTouchMode = true
+            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+            addView(
+                root, ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        // Dropping the ActionBar makes the window edge-to-edge, so without insets the header
+        // draws underneath the clock and status icons. Pad by the real system-bar insets rather
+        // than a guessed constant — the cutout and gesture bar differ per device.
+        scroller.setOnApplyWindowInsetsListener { v, insets ->
+            val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars())
+            v.setPadding(0, bars.top, 0, bars.bottom)
+            insets
+        }
+        setContentView(scroller)
 
-        // Provisioning without typing a 200-character code on a phone keyboard:
-        //   adb shell am start -n com.clipsync.android/.MainActivity -e pair "clipsync1:..."
-        // Same validated path as the paste box (Rust does the parsing), just a different way in.
-        intent?.getStringExtra("pair")?.let { code -> Thread {
-            if (ConfigStore.pair(this, code, "${Build.MANUFACTURER} ${Build.MODEL}".trim())) {
-                android.util.Log.i("clipsync", "paired via intent")
-                // restart, not start: see SyncService.restart — a live engine on the previous
-                // account would survive an apparently successful pairing.
-                SyncService.restart(this)
-            } else {
-                android.util.Log.w("clipsync", "intent pair code rejected")
-            }
-        }.start() }
+        // Provisioning without typing a long code by hand:
+        //   adb shell am start -n com.clipsync.android/.MainActivity -e pair "<code>"
+        intent?.getStringExtra("pair")?.let { code ->
+            Thread {
+                if (ConfigStore.pair(this, code, deviceLabel())) {
+                    android.util.Log.i("clipsync", "paired via intent")
+                    // restart, not start: a live engine would keep using the previous account.
+                    SyncService.restart(this)
+                } else {
+                    android.util.Log.w("clipsync", "intent pair code rejected")
+                }
+            }.start()
+        }
 
         if (ConfigStore.isConfigured(this)) SyncService.start(this)
     }
 
-    private fun addView(root: LinearLayout) {
-        setContentView(root, ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-        ))
-        root.gravity = Gravity.TOP
-    }
+    private fun deviceLabel() = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
     private fun doPair() {
         val code = pairInput.text.toString().trim()
         if (code.isEmpty()) {
-            Toast.makeText(this, "先输入配对码", Toast.LENGTH_SHORT).show()
+            toast("先输入配对码")
             return
         }
-        val label = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
-        // SPAKE2 pairing talks to the relay, so it must not run on the main thread — and it takes
-        // long enough (a handshake with a live peer) that the user needs to see it is working.
-        status.text = "配对中…"
+        statusTitle.text = "配对中…"
+        // SPAKE2 pairing talks to the relay: off the main thread, or it throws
+        // NetworkOnMainThreadException and looks like yet another invalid code.
         Thread {
-            val ok = ConfigStore.pair(this, code, label)
+            val ok = ConfigStore.pair(this, code, deviceLabel())
             runOnUiThread {
                 if (ok) {
                     pairInput.setText("")
-                    Toast.makeText(this, "配对成功，正在连接", Toast.LENGTH_SHORT).show()
-                    // restart, not start: a running engine would otherwise keep using the old
-                    // account and the pairing would appear to succeed while syncing nothing.
+                    toast("配对成功，正在连接")
                     SyncService.restart(this)
                 } else {
                     Toast.makeText(
-                        this,
-                        "配对失败：请确认桌面端的码仍在 2 分钟有效期内，且两端网络可达",
+                        this, "配对失败：确认码仍在 2 分钟有效期内，且两端网络可达",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -154,67 +190,112 @@ class MainActivity : Activity() {
         handler.post(refresh)
     }
 
-    /**
-     * Read the clipboard HERE, not in onResume.
-     *
-     * Android gates clipboard reads on **window focus**, and onResume fires before the window
-     * actually has it — reading there returned null even with the app plainly on screen
-     * (measured: `readOk=false` at launch on Android 17). onWindowFocusChanged(true) is the first
-     * moment the read is permitted, so this is where "copy on the phone, then open Clipsync"
-     * becomes reliable.
-     */
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && ConfigStore.isConfigured(this)) {
-            val ok = ClipboardIo.readAndPush(this)
-            android.util.Log.i("clipsync", "window-focus read: readOk=$ok")
-        }
-    }
-
     override fun onPause() {
         handler.removeCallbacks(refresh)
         super.onPause()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Reads are gated on window FOCUS, which arrives after onResume — reading there returned
+        // null even with the app plainly on screen.
+        if (hasFocus && ConfigStore.isConfigured(this)) ClipboardIo.readAndPush(this)
+    }
+
     private val refresh = object : Runnable {
         override fun run() {
-            // Read the clipboard on every tick while this screen is up. It looks redundant, but
-            // it is what guarantees the engine ever gets to observe the clipboard at all: the
-            // engine starts in "clipboard unknown, therefore protected" mode, and until a read
-            // succeeds every clip arriving from the desktop is filed history-only — the phone
-            // looks like it is syncing (connected, listed in the roster) while nothing lands.
-            // Only a focused window may read, so the app being open is precisely the opportunity.
-            // Cheap: unchanged content does not bump the engine's counter.
-            if (ConfigStore.isConfigured(this@MainActivity)) ClipboardIo.readAndPush(this@MainActivity)
-            status.text = describeStatus()
+            if (ConfigStore.isConfigured(this@MainActivity)) {
+                ClipboardIo.readAndPush(this@MainActivity)
+            }
+            render()
             handler.postDelayed(this, 1000)
         }
     }
 
-    private fun describeStatus(): String {
-        if (!ConfigStore.isConfigured(this)) return "未配对 — 在桌面端生成配对码并粘贴到上面"
+    private fun render() {
+        val configured = ConfigStore.isConfigured(this)
+        pairCard.visibility = if (configured) View.GONE else View.VISIBLE
+        if (!configured) {
+            statusDot.background = Ui.pill(this, Ui.TEXT_DIM)
+            statusTitle.text = "未配对"
+            statusSub.text = "在桌面端生成配对码并输入下方"
+            historyBox.removeAllViews()
+            return
+        }
         val st = try {
             JSONObject(NativeBridge.nativeStatus())
         } catch (e: Exception) {
-            return "状态不可用"
+            return
         }
-        if (!st.optBoolean("running")) return "同步未运行"
+        if (!st.optBoolean("running")) {
+            statusDot.background = Ui.pill(this, Ui.RED)
+            statusTitle.text = "同步未运行"
+            statusSub.text = "重新打开应用即可恢复"
+            return
+        }
         val devs = st.optJSONArray("devices")
-        val names = ArrayList<String>()
+        val online = ArrayList<String>()
         if (devs != null) for (i in 0 until devs.length()) {
             val d = devs.getJSONObject(i)
-            if (d.optBoolean("online")) names.add(d.optString("label"))
+            if (d.optBoolean("online")) online.add(d.optString("label"))
         }
-        val head = when (st.optInt("conn")) {
-            2 -> if (names.size > 1) "已同步 · ${names.size} 台设备" else "已同步"
-            1 -> "连接中…"
-            else -> "离线"
+        when (st.optInt("conn")) {
+            2 -> {
+                statusDot.background = Ui.pill(this, Ui.GREEN)
+                // Same wording as the desktop's status pill.
+                statusTitle.text = if (online.size > 1) "已同步 · ${online.size} 台设备" else "已同步"
+                statusSub.text = if (online.isNotEmpty()) "在线：" + online.joinToString("、") else ""
+            }
+            1 -> {
+                statusDot.background = Ui.pill(this, Ui.BLUE)
+                statusTitle.text = "连接中…"
+                statusSub.text = ""
+            }
+            else -> {
+                statusDot.background = Ui.pill(this, Ui.RED)
+                statusTitle.text = "离线"
+                statusSub.text = "正在自动重连"
+            }
         }
-        val latest = st.optString("latest").takeIf { it.isNotBlank() }
-        return buildString {
-            append(head)
-            if (names.isNotEmpty()) append("\n在线：").append(names.joinToString("、"))
-            if (latest != null) append("\n最新：").append(if (latest.length > 60) latest.take(60) + "…" else latest)
+        renderHistory()
+    }
+
+    private fun renderHistory() {
+        val arr = try {
+            org.json.JSONArray(NativeBridge.nativeHistory())
+        } catch (e: Exception) {
+            return
+        }
+        // Rebuilding identical rows every second would steal touch focus mid-tap; only redraw
+        // when the visible content actually changed.
+        val sig = (0 until minOf(arr.length(), 8))
+            .joinToString("|") { arr.getJSONObject(it).optString("text") }
+        if (sig == lastHistorySig) return
+        lastHistorySig = sig
+
+        historyBox.removeAllViews()
+        if (arr.length() == 0) {
+            historyBox.addView(Ui.text(this, "还没有内容", 13f, Ui.TEXT_DIM))
+            return
+        }
+        for (i in 0 until minOf(arr.length(), 8)) {
+            val o = arr.getJSONObject(i)
+            val text = o.optString("text")
+            val mine = o.optBoolean("from_self")
+            val row = Ui.column(this, 12).apply {
+                background = Ui.card(this@MainActivity, 0xFF13171F.toInt(), Ui.CARD_BORDER)
+                layoutParams = Ui.rowParams(this@MainActivity, 8)
+            }
+            row.addView(
+                Ui.text(
+                    this, if (mine) "本机" else "来自其他设备", 11f,
+                    if (mine) Ui.TEXT_DIM else Ui.BLUE
+                )
+            )
+            row.addView(
+                Ui.text(this, if (text.length > 140) text.take(140) + "…" else text, 14f, Ui.TEXT)
+                    .also { it.layoutParams = Ui.rowParams(this, 4) })
+            historyBox.addView(row)
         }
     }
 }

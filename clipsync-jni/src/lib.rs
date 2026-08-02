@@ -427,3 +427,37 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativePairJoin(
     });
     out(&env, &cfg.to_string())
 }
+
+
+/// Recent clipboard history for the app's list: newest first, text entries only, capped.
+/// `[{"text":..,"from_self":bool,"ts":ms}]` — images and files are desktop-only for now, so a
+/// text-only view is the honest thing to show rather than empty rows.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeHistory(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let json = with_engine(|e| {
+        let items: Vec<serde_json::Value> = e
+            .history
+            .lock()
+            .map(|h| {
+                h.iter()
+                    .filter_map(|i| {
+                        i.text.as_ref().map(|t| {
+                            serde_json::json!({
+                                "text": t,
+                                "from_self": i.from_self,
+                                "ts": i.ts_ms,
+                            })
+                        })
+                    })
+                    .take(50)
+                    .collect()
+            })
+            .unwrap_or_default();
+        serde_json::Value::Array(items).to_string()
+    })
+    .unwrap_or_else(|| "[]".to_string());
+    out(&env, &json)
+}
