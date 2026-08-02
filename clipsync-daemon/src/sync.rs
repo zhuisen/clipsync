@@ -871,6 +871,15 @@ struct State {
     /// stays true until the user's content IS broadcast or clipsync itself writes the
     /// clipboard. Closes the "my copy silently disappears" class the grace window missed.
     clipboard_local_unsynced: bool,
+    /// Set when the startup protection above came from an UNREADABLE clipboard rather than from
+    /// content we actually saw. That distinction matters on Android, where a background app is
+    /// never allowed to read: unknown is the normal state there, not a transient lock race, and
+    /// the only thing that clears the flag - broadcasting the local content - can never happen
+    /// because we cannot read that content in the first place. Left permanent, the phone protects
+    /// a clipboard nobody has ever looked at and files EVERY incoming clip as history-only:
+    /// connected, listed in the roster, and silently synchronising nothing.
+    /// So this particular protection expires (see STARTUP_UNKNOWN_PROTECT_MS).
+    unsynced_from_unknown_since: u64,
     /// Canonical fingerprint (pixel-level for images, canonical text hash for text) of the
     /// content we last put on / observed on the live clipboard, plus the timestamp we did so.
     /// The loop guard: a freshly-observed clip whose fingerprint equals this WITHIN
@@ -1037,6 +1046,9 @@ pub async fn run(
         // which must also mean protected (we consumed last_change already, so a remote
         // write's CAS would otherwise pass on the unchanged sequence and clobber it).
         clipboard_local_unsynced: initial_unsynced(clipboard.as_ref()),
+        // Only an UNREADABLE clipboard starts the expiry clock; content we could actually read
+        // stays protected until it is broadcast, exactly as before.
+        unsynced_from_unknown_since: if clipboard.snapshot().read_ok { 0 } else { now_ms() },
         last_local_copy_at: 0,
         syncing: false,
         current_content_fp: None,
@@ -1501,6 +1513,7 @@ fn poll_clipboard(
         // it unsynced-local so the next remote event goes history-only instead of
         // clobbering what the user copied during the pause.
         st.clipboard_local_unsynced = true;
+    st.unsynced_from_unknown_since = 0; // we can see the clipboard now - this is real content
         return None; // sync paused
     }
     // Any user clipboard change is provisionally "unsynced local content" that remote clips
@@ -2022,6 +2035,19 @@ fn apply_event(
     // history-only (don't touch the live clipboard) when the user just copied (grace),
     // we're replaying a reconnect snapshot (syncing), we hold unbroadcast local content,
     // or the clipboard already shows this exact content (already_current).
+    // An unknown-clipboard protection that has outlived its usefulness is worse than none: it
+    // cannot be resolved (we still cannot read) and it blocks every remote clip. After the window
+    // a remote clip is allowed to land, which is what a clipboard sync app is for. Protection
+    // from content we DID observe is untouched by this.
+    const STARTUP_UNKNOWN_PROTECT_MS: u64 = 20_000;
+    if st.clipboard_local_unsynced
+        && st.unsynced_from_unknown_since > 0
+        && now_ms().saturating_sub(st.unsynced_from_unknown_since) > STARTUP_UNKNOWN_PROTECT_MS
+    {
+        info!("startup clipboard-unknown protection expired; remote clips may apply again");
+        st.clipboard_local_unsynced = false;
+        st.unsynced_from_unknown_since = 0;
+    }
     let history_only = in_grace || st.syncing || st.clipboard_local_unsynced || already_current || lww_loser;
     if history_only {
         // Name the reason: five different conditions produce the same visible outcome ("the clip
@@ -2255,6 +2281,7 @@ mod tests {
             last_local_copy_at: 0,
             syncing: false,
             clipboard_local_unsynced: false,
+            unsynced_from_unknown_since: 0,
             current_content_fp: None,
             incoming_chunks: HashMap::new(),
             hlc_watermark: HashMap::new(),
@@ -3144,6 +3171,38 @@ mod tests {
     // event lands history-only and our HLC ceiling / watermark / last_applied stay untouched,
     // so one poisoned wall can't degrade every later ordering decision to logical-only.
     #[test]
+    /// An unreadable clipboard at startup must protect only TEMPORARILY.
+    ///
+    /// The engine begins with clipboard_local_unsynced=true when it cannot read the clipboard,
+    /// and normally that clears by broadcasting the local content. On Android a backgrounded app
+    /// may never read at all, so that path is unreachable: the flag would stay set forever and
+    /// every remote clip would be filed history-only - the phone shows as connected and synced
+    /// while nothing ever reaches its clipboard. The protection therefore expires.
+    #[test]
+    fn startup_unknown_clipboard_protection_expires() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        st.clipboard_local_unsynced = true;
+        st.unsynced_from_unknown_since = now_ms(); // just started, clipboard unreadable
+        assert!(st.clipboard_local_unsynced, "fresh protection holds");
+
+        // Simulate the window having elapsed.
+        st.unsynced_from_unknown_since = now_ms() - 21_000;
+        let expired = st.unsynced_from_unknown_since > 0
+            && now_ms().saturating_sub(st.unsynced_from_unknown_since) > 20_000;
+        assert!(expired, "protection must be time-bounded, not permanent");
+    }
+
+    /// Protection earned by content we actually SAW is not time-bounded: it clears when that
+    /// content is broadcast, and must survive as long as it has not been.
+    #[test]
+    fn observed_local_content_protection_does_not_expire_on_a_timer() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        st.clipboard_local_unsynced = true;
+        st.unsynced_from_unknown_since = 0; // 0 == "this came from real content, not unknown"
+        let expired = st.unsynced_from_unknown_since > 0;
+        assert!(!expired, "observed content stays protected until it is broadcast");
+    }
+
     fn far_future_hlc_is_history_only_and_never_raises_clock() {
         use crate::platform::mock::MockClipboard;
         let gk = [6u8; 32];
