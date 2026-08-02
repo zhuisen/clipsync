@@ -504,8 +504,11 @@ fn expire_stale_uploads(st: &mut State, stash: &Option<Stash>, now: std::time::I
         if now.duration_since(up.last_progress) > UPLOAD_IDLE_DEADLINE {
             fail_if_uploading(stash, &up.id_hex);
             warn!(
-                "stash upload {} stalled — no progress for {UPLOAD_IDLE_DEADLINE:?} (sent {}/{} chunks)",
-                up.id_hex, up.next_seq, up.total
+                "stash upload {} stalled — no progress for {UPLOAD_IDLE_DEADLINE:?} (sent {}/{} chunks, {:?} since start)",
+                up.id_hex,
+                up.next_seq,
+                up.total,
+                now.duration_since(up.started)
             );
             false
         } else {

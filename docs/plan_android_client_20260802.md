@@ -57,19 +57,44 @@ Android 10（API 29）起**后台应用读不到剪贴板**（`getPrimaryClip()`
 
 将来真要在 Android 上收大文件，正解是把 `StashEntry.bytes: Vec<u8>` 改成流式落盘（三端共同受益），而不是调小上限。
 
+## 4.5 Stage A 结果：**引擎在 Android 上已跑通**（2026-08-02 实测）
+
+环境：**Pixel 10a · Android 17 · SDK 37 · arm64-v8a**（安全补丁 2026-07-05）· NDK **r29**（SHA-1 与 Google 官方清单核对一致）· 交叉编译 41.9s 出 **6.2MB ARM64 PIE** 可执行文件（rustls/ring 符号 1896 处，TLS 真链入）。
+
+复现脚本 `scratch/android_spike_a2.py`（独立随机 account + group_key，不碰真账号；结束自动删除手机上的二进制与配置——配置里带 relay token）：
+
+| # | 验证项 | 结果 |
+|---|---|---|
+| 1 | 二进制在手机上执行 + **rustls TLS 连上 relay** | ✅ `connected + hello sent` |
+| 2 | **手机 → Mac** 剪贴板同步 | ✅ |
+| 3 | **Mac → 手机** 剪贴板同步 | ✅ |
+| 4 | 设备名册双方可见 | ✅ `spike-pixel|online ; spike-mac|online` |
+
+**结论：协议、E2EE、名册、双向同步在 Android 上原样可用，relay 与桌面端零改动。** §5 的未知项 #3 就此关闭。
+
+★ 一个被证伪的"假 bug"：初次跑 Mac→手机失败，看着像 Android 侧收不到；加 6s 间隔后立刻通过——真因是**引擎的 3s 本地复制保护窗**（远端 clip 不许覆盖用户刚复制的内容），是设计行为不是缺陷。**测双向同步时两个方向之间必须留 >3s，否则测的是保护窗不是同步路径。**
+
+### 这轮踩的工具坑（下次直接绕开，省 4 次失败重跑）
+- **`adb shell "... &"` 永不返回**：adb 会一直等后台进程继承的 stdout/stderr 流关闭，脚本会静默挂死。正解＝用 `subprocess.Popen([adb, "shell", ...])` 长驻托管，结束时 terminate。
+- **`pgrep -f clipsyncd` 会匹配它自己** → 误判"有残留进程"。用 `ps -A -o PID,ARGS | grep` 交叉确认。
+- **macOS 自带 BSD `nc` 探控制端口收不到回包**（stdin EOF 即关双向）→ 误判"端口不通"。用 Python socket 探。
+- `adb push` 的结果写在 **stderr** 不是 stdout → 只读 stdout 会误判"push 失败"。
+- 手机侧日志：去掉 `| tee` 后就只剩本地 Popen 捕获的那份，别再去 `adb shell cat` 设备上的文件。
+
 ## 5. 必须在真机 spike 验证的未知项（不要当既定事实用）
 
 本文的 Android API 结论基于 2026-05 前的知识，且 Android 每版都在收紧剪贴板。**编码前先做 spike**：
 
 1. **后台写剪贴板**是否仍被允许？写入时系统是否弹提示/限制？（决定「收自动」能不能成立）
 2. **快捷设置磁贴 / 透明 Activity 抢焦点读剪贴板**是否仍可行？（决定「发手动」的入口形态）
-3. `cargo-ndk` 交叉编译 **`ring`** 是否顺利（唯一需要目标 C 工具链的依赖）。
+3. ~~`cargo-ndk` 交叉编译 `ring`~~ → **✅ 已验证通过（2026-08-02，见 §4.5）**，连同整条引擎链路一并跑通。
 4. **Doze 下前台服务 + WS 的存活时长**，以及 `dataSync` 服务类型的声明要求。
 5. `EXTRA_IS_SENSITIVE` 在主流键盘/密码管理器上是否真的被置位。
 
 ## 6. 分期
 
-- **P0 spike**（先做，结论可能改设计）：装 NDK → `cargo-ndk` 编出 `aarch64-linux-android` 的 `.so` → 一个最小 Kotlin app 起前台服务、连真 relay、跑通一次「桌面复制 → 手机收到」。同时把 §5 的 5 个未知项在真机上逐条测掉。
+- **P0 Stage A**（✅ 2026-08-02 完成，见 §4.5）：NDK → cargo-ndk 编出 Android 可执行文件 → adb push 上机 → 与 Mac 双向同步跑通。**全程零行 Kotlin**——因为 `clipsync-daemon` 本来就有 CLI bin target，可直接在 `/data/local/tmp` 运行。
+- **P0 Stage B**（下一步，需 JDK+Gradle）：最小 Kotlin 探针 app，测 §5 剩下的 4 项——它们都是按 **app 身份**判定的策略，用 `adb shell`（shell 用户权限不同）探会得到误导性结论，必须有真实 app。
 - **P1 MVP**：UniFFI 绑定 + 前台服务 + 三个推送入口 + 通知 + SPAKE2 配对 UI + 收纳箱只读列表（小文件可下载，走 SAF 保存）。
 - **P2 打磨**：设备列表、设置页、图片剪贴板双向、历史列表。
 
