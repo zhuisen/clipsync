@@ -38,17 +38,46 @@ class SyncService : Service() {
         private const val NOTE_ID = 1
         const val ACTION_PUSH_CLIPBOARD = "com.clipsync.android.PUSH_CLIPBOARD"
         const val ACTION_PUSH_TEXT = "com.clipsync.android.PUSH_TEXT"
+        const val ACTION_PUSH_IMAGE = "com.clipsync.android.PUSH_IMAGE"
         const val ACTION_RESTART = "com.clipsync.android.RESTART"
         const val ACTION_STOP = "com.clipsync.android.STOP"
         private const val EXTRA_TEXT = "text"
+        private const val EXTRA_IMAGE = "image"
+
+        /**
+         * Set when the user taps a history entry. With 自动写入剪贴板 off the pump leaves queued
+         * writes alone — but a copy the user explicitly asked for must still land, or the list
+         * would be decorative.
+         */
+        @Volatile
+        var userRequestedCopy = false
 
         /** How often we look for content the engine wants on the clipboard. */
         private const val PUMP_MS = 400L
 
-        fun start(ctx: Context) {
-            val i = Intent(ctx, SyncService::class.java)
-            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+        /**
+         * Start the service the way [startEngine] will honour.
+         *
+         * `startForegroundService()` is a PROMISE that `startForeground()` follows within ~5s;
+         * break it and Android kills the process. With 后台运行 off we deliberately never call
+         * `startForeground`, so we must not make the promise either — the two decisions read the
+         * same flag on purpose.
+         */
+        private fun launch(ctx: Context, i: Intent) {
+            try {
+                if (Build.VERSION.SDK_INT >= 26 && ConfigStore.backgroundRun(ctx)) {
+                    ctx.startForegroundService(i)
+                } else {
+                    ctx.startService(i)
+                }
+            } catch (e: Exception) {
+                // A plain startService is refused if the app is not foreground. Only reachable
+                // with background run off, where "not syncing right now" is the intended state.
+                Log.w(TAG, "service start refused: ${e.message}")
+            }
         }
+
+        fun start(ctx: Context) = launch(ctx, Intent(ctx, SyncService::class.java))
 
         fun stop(ctx: Context) {
             ctx.startService(Intent(ctx, SyncService::class.java).setAction(ACTION_STOP))
@@ -62,18 +91,29 @@ class SyncService : Service() {
          * the config on disk was the new one, and the engine happily kept talking to the
          * previous sync group. Nothing synced and nothing looked broken.
          */
-        fun restart(ctx: Context) {
-            val i = Intent(ctx, SyncService::class.java).setAction(ACTION_RESTART)
-            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
-        }
+        fun restart(ctx: Context) =
+            launch(ctx, Intent(ctx, SyncService::class.java).setAction(ACTION_RESTART))
 
         /** Ship a piece of text (share sheet) through the engine, starting it first if needed. */
-        fun pushText(ctx: Context, text: String) {
-            val i = Intent(ctx, SyncService::class.java)
+        fun pushText(ctx: Context, text: String) = launch(
+            ctx,
+            Intent(ctx, SyncService::class.java)
                 .setAction(ACTION_PUSH_TEXT)
                 .putExtra(EXTRA_TEXT, text)
-            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
-        }
+        )
+
+        /**
+         * Ship an image the user shared from Photos/Files.
+         *
+         * Takes a PATH, not the share URI: the grant on that URI dies with the sharing activity,
+         * so the caller decodes the bytes first (see [ClipboardIo.cacheSharedImage]).
+         */
+        fun pushImage(ctx: Context, path: String) = launch(
+            ctx,
+            Intent(ctx, SyncService::class.java)
+                .setAction(ACTION_PUSH_IMAGE)
+                .putExtra(EXTRA_IMAGE, path)
+        )
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -107,6 +147,18 @@ class SyncService : Service() {
                     }
                 }
             }
+            ACTION_PUSH_IMAGE -> {
+                val path = intent.getStringExtra(EXTRA_IMAGE)
+                if (!path.isNullOrBlank()) {
+                    if (!running) startEngine()
+                    if (running) {
+                        val ok = ClipboardIo.shareImage(this, path)
+                        Log.i(TAG, "share image pushed = $ok")
+                    } else {
+                        Log.w(TAG, "share image dropped: engine not configured")
+                    }
+                }
+            }
             ACTION_PUSH_CLIPBOARD -> {
                 // A gesture just gave us a moment of focus — read now, while we can.
                 val ok = ClipboardIo.readAndPush(this)
@@ -122,10 +174,17 @@ class SyncService : Service() {
         val cfg = ConfigStore.load(this)
         if (cfg == null) {
             Log.w(TAG, "no config yet — not starting the engine")
-            startForeground(NOTE_ID, buildNotification("未配对", "先在 app 内粘贴配对码"))
+            if (ConfigStore.backgroundRun(this)) {
+                startForeground(NOTE_ID, buildNotification("未配对", "先在 app 内粘贴配对码"))
+            }
             return
         }
-        startForeground(NOTE_ID, buildNotification("正在连接…", null))
+        // Only claim a foreground service when the user wants background sync. Without it the
+        // process is an ordinary background service and Android will reclaim it once the app is
+        // gone — which is exactly the intent: no persistent connection, no battery cost.
+        if (ConfigStore.backgroundRun(this)) {
+            startForeground(NOTE_ID, buildNotification("正在连接…", null))
+        }
         running = NativeBridge.nativeStart(cfg, filesDir.absolutePath)
         Log.i(TAG, "engine start = $running")
         if (running) {
@@ -158,6 +217,13 @@ class SyncService : Service() {
     private val pump = object : Runnable {
         override fun run() {
             if (!running) return
+            // Battery/consent switch: with auto-apply off, incoming clips stay in history and
+            // the system clipboard is left alone until the user taps one.
+            if (!ConfigStore.autoApply(this@SyncService) && !userRequestedCopy) {
+                handler.postDelayed(this, PUMP_MS)
+                return
+            }
+            userRequestedCopy = false
             ClipboardIo.drainPendingWrite(this@SyncService) { ok, detail ->
                 if (lastWriteOk != ok) {
                     // The measurement that matters: does a background write actually land on

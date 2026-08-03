@@ -93,9 +93,20 @@ object ClipboardIo {
         return true
     }
 
+    /**
+     * Copy a shared image into app storage **while the sharing activity is still alive**.
+     *
+     * The read grant that comes with a share intent is scoped to that activity: once it finishes,
+     * the URI stops being readable. Handing the URI to a service that reads it a moment later
+     * therefore fails with "no access" — so the bytes are taken here, up front, and everything
+     * downstream deals in a plain path.
+     */
+    fun cacheSharedImage(ctx: Context, uri: Uri): String? =
+        cacheImageFromUri(ctx, uri, "shared.png")?.absolutePath
+
     /** Decode a clipboard image URI into a PNG in app cache. Null if it cannot be read. */
-    private fun cacheImageFromUri(ctx: Context, uri: Uri): File? = try {
-        val out = File(cacheDir(ctx), "outgoing.png")
+    private fun cacheImageFromUri(ctx: Context, uri: Uri, name: String = "outgoing.png"): File? = try {
+        val out = File(cacheDir(ctx), name)
         ctx.contentResolver.openInputStream(uri).use { input ->
             val bmp = BitmapFactory.decodeStream(input)
             if (bmp == null) {
@@ -128,6 +139,35 @@ object ClipboardIo {
         // Still tell the engine: shipping it matters more than owning the local clipboard.
         NativeBridge.nativePushClipboard(text, null, true)
         false
+    }
+
+    /**
+     * Ship an image the user picked in the share sheet, already decoded to a file by
+     * [cacheSharedImage].
+     *
+     * Pushed to the engine FIRST and put on the local clipboard second: pushing marks it as this
+     * device's current content, so when the app next reads the clipboard and sees the same image
+     * the pixel fingerprint already matches and nothing is re-broadcast. Reversing the order would
+     * race that read.
+     */
+    fun shareImage(ctx: Context, path: String): Boolean {
+        val png = File(path)
+        if (!png.exists()) {
+            Log.w(TAG, "shared image vanished before it could be sent: $path")
+            return false
+        }
+        NativeBridge.nativePushClipboardImage(png.absolutePath, null)
+        try {
+            // Owning the local clipboard too, for the same reason shareText does: the app re-reads
+            // it on focus, and stale text there would immediately overwrite the image we just sent.
+            val shared = FileProvider.getUriForFile(ctx, AUTHORITY, png)
+            cm(ctx).setPrimaryClip(ClipData.newUri(ctx.contentResolver, "clipsync", shared))
+            ctx.grantUriPermission("android", shared, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (e: Exception) {
+            // Non-fatal: it is already on its way to the other devices.
+            Log.w(TAG, "local clipboard not updated for shared image: ${e.message}")
+        }
+        return true
     }
 
     /**

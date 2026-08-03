@@ -37,6 +37,26 @@ object ConfigStore {
     }
 
     /**
+     * Keep the engine alive when the app is closed. Off = no foreground service, no persistent
+     * connection, no battery cost while you are not using it — sync happens only while the app
+     * is open. On by default because "the clip is already there when I reach for it" is the
+     * product; off is the honest answer for anyone who cares more about battery.
+     */
+    fun backgroundRun(ctx: Context): Boolean = flag(ctx, "bg_run", true)
+
+    /**
+     * Write incoming clips to the system clipboard automatically. Off = they only land in the
+     * history list and the clipboard is untouched until you tap one.
+     */
+    fun autoApply(ctx: Context): Boolean = flag(ctx, "auto_apply", true)
+
+    private fun flag(ctx: Context, key: String, def: Boolean): Boolean = try {
+        load(ctx)?.let { org.json.JSONObject(it).optBoolean(key, def) } ?: def
+    } catch (e: Exception) {
+        def
+    }
+
+    /**
      * Persist a settings toggle into config.json as well as applying it to the running engine.
      *
      * Without this the 设置 switches only reach the live engine and are lost on restart — the

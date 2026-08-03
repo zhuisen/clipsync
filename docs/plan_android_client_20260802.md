@@ -81,12 +81,36 @@ Android 10（API 29）起**后台应用读不到剪贴板**（`getPrimaryClip()`
 - `adb push` 的结果写在 **stderr** 不是 stdout → 只读 stdout 会误判"push 失败"。
 - 手机侧日志：去掉 `| tee` 后就只剩本地 Popen 捕获的那份，别再去 `adb shell cat` 设备上的文件。
 
+## 4.9 P1/P2 结果：**完整客户端已上机**（2026-08-03 实测）
+
+Pixel 10a / Android 17 上跑通并逐项真机验收（不是"单测绿"）：
+
+| 能力 | 实测证据 |
+|---|---|
+| SPAKE2 短码配对 | 桌面对话框的短码直接可用；配对后 `restart()` 换账号 |
+| 桌面 → 手机（文本 / 图片） | `applied remote` + `write ok=true` |
+| 手机 → 桌面（分享菜单文本 / 图片） | 系统分享面板选 Clipsync → Mac 剪贴板取回 **321×247 / (200,40,90) 逐像素一致** |
+| 后台运行开关 | 关 → `ServiceRecord` 2→1、无常驻通知；开 → 恢复。重启 app 后设置保持 |
+| 自动写入剪贴板开关 | 关 → 只有 `applied remote`、**无** `write ok=`（进列表不进剪贴板）；点条目 → `write ok=true` |
+
+**与本计划的偏差（以实现为准）**：
+- §0 写的 **Compose 改成了普通 View + 程序化 drawable**。这个 app 的价值在系统集成，UI 只是四个列表和一排开关；引入 Compose 工具链换不来对应收益。视觉走桌面 D2 配色、**结构走 Material**（底部导航 + 激活指示药丸 + FAB + 原生 `Switch`）。
+- §3 写的「申请电池优化豁免」**没做**，换成用户可见的**后台运行**开关（默认开）。理由：耗电是用户自己的取舍，不该由 app 单方面向系统要豁免；关掉后不起前台服务、不常驻，只在 app 打开时同步。
+- 另加**自动写入剪贴板**开关（默认开）。关掉后远端内容只进历史列表，点一下才落剪贴板——给不愿意让别的设备随时改本机剪贴板的用户一个出口。
+
+### 这两个开关暴露的两个真 bug（都已修）
+
+1. ★ **`startForegroundService()` 是一个承诺**：调用方必须在 ~5s 内 `startForeground()`，否则系统抛 `ForegroundServiceDidNotStartInTimeException` 杀进程。后台运行=关时我们故意不调 `startForeground` → **启动方式必须同时改成 `startService`**。现由 `SyncService.launch()` 统一按同一个 flag 决策，两处决定不许分开写。
+2. ★ **分享 intent 的 URI 授权随 activity 结束就失效**：`ShareReceiverActivity` 把 URI 转交给 service 再读，必然 `has no access`。正解是**趁 activity 还活着就把字节读进缓存**，下游一律只传路径。
+
+> 测试口径提醒：`adb shell am start --grant-read-uri-permission` **伪造不出真实 share 授权**（shell 不是授权源），推到 `/sdcard/Android/data/<pkg>/files/` 的文件也因 FUSE 属主是 `shell` 而 EACCES。要验分享路径**只能走真实系统分享面板**（不带 `-n` 让系统弹选择器，再点 Clipsync）。
+
 ## 5. 必须在真机 spike 验证的未知项（不要当既定事实用）
 
 本文的 Android API 结论基于 2026-05 前的知识，且 Android 每版都在收紧剪贴板。**编码前先做 spike**：
 
-1. **后台写剪贴板**是否仍被允许？写入时系统是否弹提示/限制？（决定「收自动」能不能成立）
-2. **快捷设置磁贴 / 透明 Activity 抢焦点读剪贴板**是否仍可行？（决定「发手动」的入口形态）
+1. ~~**后台写剪贴板**是否仍被允许？~~ → **✅ 允许**（Android 17 实测 `write ok=true`），「收自动」成立。
+2. ~~**快捷设置磁贴 / 透明 Activity 抢焦点读剪贴板**~~ → **✅ 可行**：透明 `ShareReceiverActivity` 走系统分享面板是最可靠入口（内容直接在 intent 里，完全绕开读取限制）。
 3. ~~`cargo-ndk` 交叉编译 `ring`~~ → **✅ 已验证通过（2026-08-02，见 §4.5）**，连同整条引擎链路一并跑通。
 4. **Doze 下前台服务 + WS 的存活时长**，以及 `dataSync` 服务类型的声明要求。
 5. `EXTRA_IS_SENSITIVE` 在主流键盘/密码管理器上是否真的被置位。
@@ -95,12 +119,12 @@ Android 10（API 29）起**后台应用读不到剪贴板**（`getPrimaryClip()`
 
 - **P0 Stage A**（✅ 2026-08-02 完成，见 §4.5）：NDK → cargo-ndk 编出 Android 可执行文件 → adb push 上机 → 与 Mac 双向同步跑通。**全程零行 Kotlin**——因为 `clipsync-daemon` 本来就有 CLI bin target，可直接在 `/data/local/tmp` 运行。
 - **P0 Stage B**（下一步，需 JDK+Gradle）：最小 Kotlin 探针 app，测 §5 剩下的 4 项——它们都是按 **app 身份**判定的策略，用 `adb shell`（shell 用户权限不同）探会得到误导性结论，必须有真实 app。
-- **P1 MVP**：UniFFI 绑定 + 前台服务 + 三个推送入口 + 通知 + SPAKE2 配对 UI + 收纳箱只读列表（小文件可下载，走 SAF 保存）。
-- **P2 打磨**：设备列表、设置页、图片剪贴板双向、历史列表。
+- **P1 MVP**（✅ 2026-08-03 完成，见 §4.9）：JNI 绑定 + 前台服务 + 三个推送入口 + 通知 + SPAKE2 配对 UI + 收纳箱只读列表（小文件可下载，走 SAF 保存）。
+- **P2 打磨**（✅ 2026-08-03 完成）：设备列表（含离线设备隐藏）、设置页、图片剪贴板双向、历史列表（缩略图 / 置顶 / 按来源设备署名）、Material 化 UI、后台运行与自动写入两个开关。
 
 ## 7. 明确不做
 
 - ❌ 自定义输入法 / 无障碍服务换取「发自动」——用户要换键盘或授高危权限，商店基本过不去。
-- ❌ 照搬桌面 D2 界面到手机。
+- ❌ 照搬桌面 D2 **界面结构**到手机（配色沿用，结构走 Material —— 见 §4.9）。
 - ❌ 为 Android 改共享引擎的内存模型（见 §4）。
 - ❌ 改 relay 或协议。

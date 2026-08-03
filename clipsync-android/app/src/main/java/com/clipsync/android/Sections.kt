@@ -115,6 +115,8 @@ object Sections {
             }
             // Tapping the row reuses the clip — the phone equivalent of clicking it on desktop.
             row.setOnClickListener {
+                // Let this one through even when auto-apply is off: it is an explicit request.
+                SyncService.userRequestedCopy = true
                 if (fp.isNotEmpty() && NativeBridge.nativeCopyItem(fp)) {
                     Toast.makeText(act, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
                 }
@@ -336,6 +338,23 @@ object Sections {
             JSONObject()
         }
 
+        into.addView(sectionLabel(act, "接收方式"))
+        into.addView(toggleRow(act, "后台运行",
+            "关闭后不常驻、不耗电，只在打开本应用时同步",
+            ConfigStore.backgroundRun(act)) {
+            ConfigStore.setFlag(act, "bg_run", it)
+            // Apply immediately: leaving it until the next launch would mean the switch says
+            // off while a foreground service is still running.
+            if (it) SyncService.restart(act) else SyncService.stop(act)
+            onChanged()
+        })
+        into.addView(toggleRow(act, "自动写入剪贴板",
+            "关闭后内容只进「剪贴板」列表，点一下才粘贴",
+            ConfigStore.autoApply(act)) {
+            ConfigStore.setFlag(act, "auto_apply", it)
+            onChanged()
+        })
+
         into.addView(sectionLabel(act, "同步"))
         into.addView(toggleRow(act, "暂停同步", "暂停后不收发任何内容", f.optBoolean("paused")) {
             NativeBridge.nativeSetFlags(JSONObject().put("paused", it).toString())
@@ -453,9 +472,21 @@ object Sections {
         texts.addView(Ui.text(ctx, label, 14f, Ui.TEXT))
         texts.addView(Ui.text(ctx, sub, 11.5f, Ui.TEXT_DIM).also { it.layoutParams = Ui.rowParams(ctx, 2) })
         addView(texts)
-        // A text switch rather than the platform Switch: the platform widget would arrive with
-        // its own theme colours and break the one visual language the two clients share.
-        addView(Ui.text(ctx, if (on) "开" else "关", 14f, if (on) Ui.GREEN else Ui.TEXT_DIM, bold = true))
+        // The platform Switch, tinted to our blue: Android users read a toggle by its shape, and
+        // the palette survives the tint, so there is no reason to hand-draw one.
+        val sw = android.widget.Switch(ctx).apply {
+            isChecked = on
+            isClickable = false          // the whole row is the target, per the platform's list style
+            trackTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(Ui.BLUE and 0x80FFFFFF.toInt(), Ui.CARD_BORDER)
+            )
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(Ui.BLUE, 0xFF9AA3B4.toInt())
+            )
+        }
+        addView(sw)
         setOnClickListener { onToggle(!on) }
     }
 }

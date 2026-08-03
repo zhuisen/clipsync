@@ -3,6 +3,7 @@ package com.clipsync.android
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -11,6 +12,8 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -18,11 +21,13 @@ import android.widget.Toast
 import org.json.JSONObject
 
 /**
- * Pair, see whether sync is alive, browse what came across, push the clipboard by hand.
+ * The app's one screen, laid out the way Android lays out apps.
  *
- * Styled to the desktop's D2 vocabulary (see [Ui]) so the two clients read as one product. Plain
- * views rather than Compose: what makes the Android client valuable is its system integration —
- * foreground service, tile, share sheet, clipboard rules — none of which a UI toolkit changes.
+ * Top-level sections live in a bottom navigation bar rather than a row of chips, and the primary
+ * action (push this phone's clipboard) is a FAB — those are the platform's conventions for
+ * exactly this shape of app, and the earlier chip row was the desktop sidebar translated
+ * literally. Colours stay on the desktop's D2 palette so the two clients still read as one
+ * product; the *structure* is what becomes native.
  *
  * Being on screen is also the app's one reliable moment of clipboard focus, so this screen reads
  * the clipboard while it is up. That is functional, not cosmetic: a backgrounded app may not read
@@ -34,14 +39,23 @@ class MainActivity : Activity() {
     private lateinit var statusSub: TextView
     private lateinit var statusDot: TextView
     private lateinit var pairCard: LinearLayout
-    private lateinit var historyBox: LinearLayout
-    private lateinit var tabsRow: LinearLayout
+    private lateinit var contentBox: LinearLayout
     private lateinit var filterRow: LinearLayout
-    private var tab = "clip"      // clip | stash | devices | settings
-    private var clipFilter = "all" // all | pinned | text | url
+    private lateinit var navBar: LinearLayout
+    private lateinit var fab: View
     private lateinit var pairInput: EditText
+
     private val handler = Handler(Looper.getMainLooper())
+    private var tab = "clip"          // clip | stash | devices | settings
+    private var clipFilter = "all"    // all | pinned | text | url | img
     private var lastRenderSig: String? = null
+
+    private val tabs = listOf(
+        Triple("clip", "剪贴板", R.drawable.ic_clipboard),
+        Triple("stash", "收纳箱", R.drawable.ic_inbox),
+        Triple("devices", "设备", R.drawable.ic_devices),
+        Triple("settings", "设置", R.drawable.ic_settings),
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -54,37 +68,91 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
         }
 
-        val root = Ui.column(this, 18).apply { setBackgroundColor(Ui.BG) }
+        val root = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        root.addView(Ui.text(this, "Clipsync", 26f, Ui.TEXT, bold = true))
-        root.addView(Ui.text(this, "跨设备端到端加密剪贴板", 13f, Ui.TEXT_DIM)
-            .also { it.layoutParams = Ui.rowParams(this, 2) })
-
-        // ---- status card ----
-        val status = Ui.column(this, 16).apply {
-            background = Ui.card(this@MainActivity)
-            layoutParams = Ui.rowParams(this@MainActivity, 18)
+        column.addView(buildHeader())
+        val scroller = ScrollView(this).apply {
+            // The pairing field would otherwise take focus on creation and scroll the header off.
+            isFocusableInTouchMode = true
+            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            addView(buildScrollBody())
         }
-        val statusRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        column.addView(scroller)
+        navBar = buildNavBar()
+        column.addView(navBar)
+        root.addView(column)
+
+        fab = buildFab()
+        root.addView(fab)
+
+        // No ActionBar means the window is edge-to-edge, so pad by the real system-bar insets
+        // rather than a guessed constant — cutout and gesture-bar heights differ per device.
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars())
+            v.setPadding(0, bars.top, 0, bars.bottom)
+            insets
+        }
+        setContentView(root)
+
+        // Provisioning without typing a long code by hand:
+        //   adb shell am start -n com.clipsync.android/.MainActivity -e pair "<code>"
+        intent?.getStringExtra("pair")?.let { code ->
+            Thread {
+                if (ConfigStore.pair(this, code, deviceLabel())) {
+                    android.util.Log.i("clipsync", "paired via intent")
+                    SyncService.restart(this)
+                } else {
+                    android.util.Log.w("clipsync", "intent pair code rejected")
+                }
+            }.start()
+        }
+
+        if (ConfigStore.isConfigured(this)) SyncService.start(this)
+    }
+
+    // ---- layout ------------------------------------------------------------------------
+
+    private fun buildHeader(): LinearLayout {
+        val head = Ui.column(this, 0).apply {
+            setPadding(Ui.dp(this@MainActivity, 16), Ui.dp(this@MainActivity, 12),
+                Ui.dp(this@MainActivity, 16), Ui.dp(this@MainActivity, 12))
+        }
+        head.addView(Ui.text(this, "Clipsync", 24f, Ui.TEXT, bold = true))
+
+        val row = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = Ui.rowParams(this@MainActivity, 6)
+        }
         statusDot = TextView(this).apply {
             background = Ui.pill(this@MainActivity, Ui.TEXT_DIM)
             layoutParams = LinearLayout.LayoutParams(
-                Ui.dp(this@MainActivity, 9), Ui.dp(this@MainActivity, 9)
-            ).apply { rightMargin = Ui.dp(this@MainActivity, 9) }
+                Ui.dp(this@MainActivity, 8), Ui.dp(this@MainActivity, 8)
+            ).apply { rightMargin = Ui.dp(this@MainActivity, 8) }
         }
-        statusTitle = Ui.text(this, "…", 18f, Ui.TEXT, bold = true)
-        statusRow.addView(statusDot)
-        statusRow.addView(statusTitle)
-        status.addView(statusRow)
-        statusSub = Ui.text(this, "", 13f, Ui.TEXT_SUB)
-            .also { it.layoutParams = Ui.rowParams(this, 6) }
-        status.addView(statusSub)
-        root.addView(status)
+        statusTitle = Ui.text(this, "…", 14f, Ui.TEXT)
+        row.addView(statusDot)
+        row.addView(statusTitle)
+        head.addView(row)
+        statusSub = Ui.text(this, "", 12f, Ui.TEXT_DIM)
+            .also { it.layoutParams = Ui.rowParams(this, 2) }
+        head.addView(statusSub)
+        return head
+    }
 
-        // ---- pairing card (hidden once paired) ----
+    private fun buildScrollBody(): LinearLayout {
+        val body = Ui.column(this, 0).apply {
+            setPadding(Ui.dp(this@MainActivity, 16), 0, Ui.dp(this@MainActivity, 16),
+                // Room for the FAB so the last row is never trapped underneath it.
+                Ui.dp(this@MainActivity, 88))
+        }
+
         pairCard = Ui.column(this, 16).apply {
             background = Ui.card(this@MainActivity)
-            layoutParams = Ui.rowParams(this@MainActivity, 14)
+            layoutParams = Ui.rowParams(this@MainActivity, 4)
         }
         pairCard.addView(Ui.text(this, "配对新设备", 15f, Ui.TEXT, bold = true))
         pairCard.addView(Ui.text(this, "在桌面端点「生成配对码」，2 分钟内输入下方", 12.5f, Ui.TEXT_DIM)
@@ -103,64 +171,104 @@ class MainActivity : Activity() {
         pairCard.addView(pairInput)
         pairCard.addView(Ui.button(this, "配对", primary = true) { doPair() }
             .also { it.layoutParams = Ui.rowParams(this, 10) })
-        root.addView(pairCard)
+        body.addView(pairCard)
 
-        root.addView(Ui.button(this, "推送本机剪贴板到其他设备") {
-            val ok = ClipboardIo.readAndPush(this)
-            toast(if (ok) "已推送" else "读不到剪贴板（需应用在前台）")
-        }.also { it.layoutParams = Ui.rowParams(this, 14) })
+        filterRow = LinearLayout(this).apply { layoutParams = Ui.rowParams(this@MainActivity, 4) }
+        body.addView(filterRow)
 
-        // ---- section tabs (the desktop's sidebar, flattened for a phone) ----
-        tabsRow = LinearLayout(this).apply { layoutParams = Ui.rowParams(this@MainActivity, 18) }
-        root.addView(tabsRow)
-
-        // Sub-filters for the clipboard section, mirroring the desktop's 全部/置顶/文本/链接.
-        filterRow = LinearLayout(this).apply { layoutParams = Ui.rowParams(this@MainActivity, 10) }
-        root.addView(filterRow)
-
-        historyBox = Ui.column(this, 0)
+        contentBox = Ui.column(this, 0)
             .apply { layoutParams = Ui.rowParams(this@MainActivity, 8) }
-        root.addView(historyBox)
-
-        val scroller = ScrollView(this).apply {
-            setBackgroundColor(Ui.BG)
-            // Without this the pairing EditText grabs focus on creation and the ScrollView jumps
-            // to it, hiding the header and the top of the status card — the screen opens looking
-            // like it is missing its first rows.
-            isFocusableInTouchMode = true
-            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
-            addView(
-                root, ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                )
-            )
-        }
-        // Dropping the ActionBar makes the window edge-to-edge, so without insets the header
-        // draws underneath the clock and status icons. Pad by the real system-bar insets rather
-        // than a guessed constant — the cutout and gesture bar differ per device.
-        scroller.setOnApplyWindowInsetsListener { v, insets ->
-            val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars())
-            v.setPadding(0, bars.top, 0, bars.bottom)
-            insets
-        }
-        setContentView(scroller)
-
-        // Provisioning without typing a long code by hand:
-        //   adb shell am start -n com.clipsync.android/.MainActivity -e pair "<code>"
-        intent?.getStringExtra("pair")?.let { code ->
-            Thread {
-                if (ConfigStore.pair(this, code, deviceLabel())) {
-                    android.util.Log.i("clipsync", "paired via intent")
-                    // restart, not start: a live engine would keep using the previous account.
-                    SyncService.restart(this)
-                } else {
-                    android.util.Log.w("clipsync", "intent pair code rejected")
-                }
-            }.start()
-        }
-
-        if (ConfigStore.isConfigured(this)) SyncService.start(this)
+        body.addView(contentBox)
+        return body
     }
+
+    /**
+     * Material-style bottom navigation: 80dp tall, icon in a pill-shaped active indicator with the
+     * label beneath. Hand-built because pulling in the Material Components library would drag a
+     * theme system in with it for one component.
+     */
+    private fun buildNavBar(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setBackgroundColor(0xFF11151C.toInt())
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this@MainActivity, 76)
+        )
+    }
+
+    private fun renderNav() {
+        navBar.removeAllViews()
+        for ((key, label, icon) in tabs) {
+            val active = key == tab
+            val item = Ui.column(this, 0).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                setPadding(0, Ui.dp(this@MainActivity, 12), 0, 0)
+                setOnClickListener {
+                    tab = key
+                    lastRenderSig = null
+                    renderNav()
+                    renderSection()
+                }
+            }
+            // The active indicator is the pill behind the icon — Material's way of showing the
+            // current destination without colouring the whole item.
+            val indicator = FrameLayout(this).apply {
+                background = if (active) Ui.pill(this@MainActivity, 0xFF19335C.toInt()) else null
+                layoutParams = LinearLayout.LayoutParams(
+                    Ui.dp(this@MainActivity, 56), Ui.dp(this@MainActivity, 30)
+                )
+            }
+            indicator.addView(ImageView(this).apply {
+                setImageResource(icon)
+                setColorFilter(if (active) Ui.BLUE else Ui.TEXT_DIM)
+                layoutParams = FrameLayout.LayoutParams(
+                    Ui.dp(this@MainActivity, 22), Ui.dp(this@MainActivity, 22)
+                ).apply { gravity = Gravity.CENTER }
+            })
+            item.addView(indicator)
+            item.addView(Ui.text(this, label, 11.5f,
+                if (active) Ui.TEXT else Ui.TEXT_DIM, bold = active).apply {
+                // WRAP_CONTENT, not the row helper: a MATCH_PARENT label fills the cell and its
+                // text then hugs the left edge instead of sitting under its icon.
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = Ui.dp(this@MainActivity, 4) }
+            })
+            navBar.addView(item)
+        }
+    }
+
+    /**
+     * Primary action as a FAB, floating clear of the nav bar.
+     *
+     * Shown on the clipboard tab only. A FAB names the one main action of the screen it sits on;
+     * a permanently-present one would sit over the settings list promising something unrelated to
+     * it (and, as first built, literally covering the pairing rows).
+     */
+    private fun buildFab(): View = FrameLayout(this).apply {
+        visibility = View.VISIBLE
+        val size = Ui.dp(this@MainActivity, 56)
+        layoutParams = FrameLayout.LayoutParams(size, size).apply {
+            gravity = Gravity.BOTTOM or Gravity.END
+            rightMargin = Ui.dp(this@MainActivity, 16)
+            bottomMargin = Ui.dp(this@MainActivity, 92) // above the 76dp nav bar
+        }
+        background = Ui.pill(this@MainActivity, Ui.BLUE)
+        elevation = Ui.dp(this@MainActivity, 6).toFloat()
+        addView(ImageView(this@MainActivity).apply {
+            setImageResource(R.drawable.ic_send)
+            setColorFilter(Color.WHITE)
+            layoutParams = FrameLayout.LayoutParams(
+                Ui.dp(this@MainActivity, 24), Ui.dp(this@MainActivity, 24)
+            ).apply { gravity = Gravity.CENTER }
+        })
+        setOnClickListener {
+            val ok = ClipboardIo.readAndPush(this@MainActivity)
+            toast(if (ok) "已推送本机剪贴板" else "读不到剪贴板（需应用在前台）")
+        }
+    }
+
+    // ---- behaviour ---------------------------------------------------------------------
 
     private fun deviceLabel() = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
 
@@ -181,6 +289,7 @@ class MainActivity : Activity() {
                 if (ok) {
                     pairInput.setText("")
                     toast("配对成功，正在连接")
+                    // restart, not start: a live engine would keep using the previous account.
                     SyncService.restart(this)
                 } else {
                     Toast.makeText(
@@ -194,12 +303,24 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (ConfigStore.isConfigured(this)) SyncService.start(this)
+        renderNav()
         handler.post(refresh)
     }
 
     override fun onPause() {
         handler.removeCallbacks(refresh)
         super.onPause()
+    }
+
+    override fun onStop() {
+        // With background sync off, leaving the app must actually stop the engine — otherwise
+        // "off" would only remove the notification while the connection kept draining battery,
+        // which is the opposite of what the switch promises.
+        if (ConfigStore.isConfigured(this) && !ConfigStore.backgroundRun(this)) {
+            SyncService.stop(this)
+        }
+        super.onStop()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -211,22 +332,24 @@ class MainActivity : Activity() {
 
     private val refresh = object : Runnable {
         override fun run() {
+            // Functional, not decorative: only a focused app may read, so this is the window in
+            // which content copied on the phone can be picked up at all.
             if (ConfigStore.isConfigured(this@MainActivity)) {
                 ClipboardIo.readAndPush(this@MainActivity)
             }
-            render()
+            renderStatus()
+            renderSection()
             handler.postDelayed(this, 1000)
         }
     }
 
-    private fun render() {
+    private fun renderStatus() {
         val configured = ConfigStore.isConfigured(this)
         pairCard.visibility = if (configured) View.GONE else View.VISIBLE
         if (!configured) {
             statusDot.background = Ui.pill(this, Ui.TEXT_DIM)
             statusTitle.text = "未配对"
             statusSub.text = "在桌面端生成配对码并输入下方"
-            historyBox.removeAllViews()
             return
         }
         val st = try {
@@ -237,7 +360,7 @@ class MainActivity : Activity() {
         if (!st.optBoolean("running")) {
             statusDot.background = Ui.pill(this, Ui.RED)
             statusTitle.text = "同步未运行"
-            statusSub.text = "重新打开应用即可恢复"
+            statusSub.text = ""
             return
         }
         val devs = st.optJSONArray("devices")
@@ -251,7 +374,7 @@ class MainActivity : Activity() {
                 statusDot.background = Ui.pill(this, Ui.GREEN)
                 // Same wording as the desktop's status pill.
                 statusTitle.text = if (online.size > 1) "已同步 · ${online.size} 台设备" else "已同步"
-                statusSub.text = if (online.isNotEmpty()) "在线：" + online.joinToString("、") else ""
+                statusSub.text = if (online.isNotEmpty()) online.joinToString("、") else ""
             }
             1 -> {
                 statusDot.background = Ui.pill(this, Ui.BLUE)
@@ -264,66 +387,60 @@ class MainActivity : Activity() {
                 statusSub.text = "正在自动重连"
             }
         }
-        renderTabs()
-        renderSection()
-    }
-
-    private fun tabChip(label: String, key: String, current: String, onPick: (String) -> Unit): TextView =
-        Ui.text(this, label, 13.5f, if (key == current) Ui.TEXT else Ui.TEXT_DIM,
-            bold = key == current).apply {
-            background = Ui.card(
-                this@MainActivity,
-                if (key == current) 0xFF1B2433.toInt() else 0xFF12161D.toInt(),
-                if (key == current) Ui.BLUE else Ui.CARD_BORDER
-            )
-            val h = Ui.dp(this@MainActivity, 9)
-            setPadding(h + 4, h, h + 4, h)
-            (layoutParams as? ViewGroup.MarginLayoutParams)?.rightMargin = Ui.dp(this@MainActivity, 6)
-            setOnClickListener { onPick(key); lastRenderSig = null; renderTabs(); renderSection() }
-        }
-
-    private fun renderTabs() {
-        tabsRow.removeAllViews()
-        val tabs = listOf("clip" to "剪贴板", "stash" to "收纳箱", "devices" to "设备", "settings" to "设置")
-        for ((k, label) in tabs) {
-            val chip = tabChip(label, k, tab) { tab = it }
-            chip.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = Ui.dp(this@MainActivity, 6) }
-            tabsRow.addView(chip)
-        }
-        filterRow.visibility = if (tab == "clip") View.VISIBLE else View.GONE
-        if (tab != "clip") return
-        filterRow.removeAllViews()
-        for ((k, label) in listOf("all" to "全部", "pinned" to "置顶", "text" to "文本",
-            "url" to "链接", "img" to "图片")) {
-            val chip = tabChip(label, k, clipFilter) { clipFilter = it }
-            chip.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = Ui.dp(this@MainActivity, 6) }
-            filterRow.addView(chip)
-        }
     }
 
     private fun renderSection() {
-        // Rebuilding identical content every second would steal touch focus mid-tap.
+        fab.visibility = if (tab == "clip") View.VISIBLE else View.GONE
+        filterRow.visibility = if (tab == "clip") View.VISIBLE else View.GONE
+
         val sig = when (tab) {
-            "clip" -> "clip:" + clipFilter + ":" + NativeBridge.nativeHistory().hashCode()
+            "clip" -> "clip:$clipFilter:" + NativeBridge.nativeHistory().hashCode()
             "stash" -> "stash:" + NativeBridge.nativeStashList().hashCode()
-            "devices" -> "dev:" + NativeBridge.nativeStatus().hashCode() + ConfigStore.hiddenDevices(this).hashCode()
-            else -> "set:" + NativeBridge.nativeGetFlags().hashCode()
+            "devices" -> "dev:" + NativeBridge.nativeStatus().hashCode() +
+                ConfigStore.hiddenDevices(this).hashCode()
+            else -> "set:" + NativeBridge.nativeGetFlags().hashCode() +
+                ConfigStore.backgroundRun(this) + ConfigStore.autoApply(this)
         }
+        // Rebuilding identical content every second would steal touch focus mid-tap.
         if (sig == lastRenderSig) return
         lastRenderSig = sig
 
-        historyBox.removeAllViews()
+        if (tab == "clip") renderFilters()
+        contentBox.removeAllViews()
         val redraw = { lastRenderSig = null }
         when (tab) {
-            "clip" -> Sections.clipboard(this, historyBox, clipFilter, redraw)
-            "stash" -> Sections.stash(this, historyBox, redraw)
-            "devices" -> Sections.devices(this, historyBox, redraw)
-            else -> Sections.settings(this, historyBox, redraw)
+            "clip" -> Sections.clipboard(this, contentBox, clipFilter, redraw)
+            "stash" -> Sections.stash(this, contentBox, redraw)
+            "devices" -> Sections.devices(this, contentBox, redraw)
+            else -> Sections.settings(this, contentBox, redraw)
         }
     }
 
+    private fun renderFilters() {
+        filterRow.removeAllViews()
+        val filters = listOf(
+            "all" to "全部", "pinned" to "置顶", "text" to "文本", "url" to "链接", "img" to "图片"
+        )
+        for ((k, label) in filters) {
+            val on = k == clipFilter
+            filterRow.addView(
+                Ui.text(this, label, 12.5f, if (on) Ui.TEXT else Ui.TEXT_DIM, bold = on).apply {
+                    background = Ui.card(
+                        this@MainActivity,
+                        if (on) 0xFF19335C.toInt() else 0xFF12161D.toInt(),
+                        if (on) Ui.BLUE else Ui.CARD_BORDER
+                    )
+                    val h = Ui.dp(this@MainActivity, 7)
+                    setPadding(h + 6, h, h + 6, h)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { rightMargin = Ui.dp(this@MainActivity, 6) }
+                    setOnClickListener {
+                        clipFilter = k
+                        lastRenderSig = null
+                        renderSection()
+                    }
+                })
+        }
+    }
 }
