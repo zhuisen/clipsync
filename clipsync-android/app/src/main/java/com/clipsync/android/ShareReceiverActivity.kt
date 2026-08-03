@@ -41,8 +41,27 @@ class ShareReceiverActivity : Activity() {
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
             else -> null
         }
+
+        // Anything that is neither text nor an image goes to the stash as a file. Same
+        // read-it-now rule: the grant dies with this activity.
+        if (text.isNullOrBlank() && intent?.action == Intent.ACTION_SEND) {
+            @Suppress("DEPRECATION")
+            val file = intent.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM)
+            if (file != null) {
+                val staged = StashIo.stage(this, file)
+                if (staged == null) {
+                    Toast.makeText(this, "这个文件读不出来，或超过 100MB", Toast.LENGTH_SHORT).show()
+                } else {
+                    SyncService.pushFile(this, staged.path, staged.name, staged.mime)
+                    Toast.makeText(this, "已放进收纳箱：${staged.name}", Toast.LENGTH_SHORT).show()
+                }
+                finish()
+                return
+            }
+        }
+
         if (text.isNullOrBlank()) {
-            Toast.makeText(this, "没有可分享的文本", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "没有可分享的内容", Toast.LENGTH_SHORT).show()
         } else {
             // Hand the text to the service instead of pushing it here: if the engine has not
             // started yet, a direct push is silently discarded on the Rust side (there is no

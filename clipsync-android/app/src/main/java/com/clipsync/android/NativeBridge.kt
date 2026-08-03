@@ -86,6 +86,12 @@ object NativeBridge {
     /** Write one stash item to [destPath]. Kotlin picks the destination (MediaStore/SAF). */
     external fun nativeStashSave(id: String, destPath: String): Boolean
 
+    /** Put a file into the stash. Rust reads the path itself, so no file ever lands on the JVM heap. */
+    external fun nativeStashAdd(path: String, name: String, mime: String): Boolean
+
+    /** Drop a stash item locally (same semantics as the desktop's delete). */
+    external fun nativeStashDelete(id: String): Boolean
+
     /** `{"paused","image_sync","retention","autoclean_7d","version"}`. */
     external fun nativeGetFlags(): String
 

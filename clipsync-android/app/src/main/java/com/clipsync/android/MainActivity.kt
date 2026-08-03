@@ -2,6 +2,7 @@ package com.clipsync.android
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
@@ -34,6 +35,10 @@ import org.json.JSONObject
  * at all, so this is the window in which content copied ON the phone can get out.
  */
 class MainActivity : Activity() {
+
+    private companion object {
+        const val REQ_PICK_FILE = 200
+    }
 
     private lateinit var statusTitle: TextView
     private lateinit var statusSub: TextView
@@ -266,6 +271,55 @@ class MainActivity : Activity() {
             val ok = ClipboardIo.readAndPush(this@MainActivity)
             toast(if (ok) "已推送本机剪贴板" else "读不到剪贴板（需应用在前台）")
         }
+    }
+
+    /** Open the system file picker; the result lands in [onActivityResult]. */
+    fun pickFile() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("*/*")
+        try {
+            startActivityForResult(i, REQ_PICK_FILE)
+        } catch (e: Exception) {
+            toast("这台设备没有文件选择器")
+        }
+    }
+
+    @Deprecated("startActivityForResult is the shortest path here; no androidx in this app")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_PICK_FILE || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        // Staged on this thread, while the picker's grant is still ours — the same rule the share
+        // sheet taught us. Small files only in practice; the copy is bounded by MAX_BYTES.
+        val staged = StashIo.stage(this, uri)
+        if (staged == null) {
+            toast("这个文件读不出来，或超过 100MB")
+            return
+        }
+        SyncService.pushFile(this, staged.path, staged.name, staged.mime)
+        toast("正在发送 ${staged.name}")
+        renderSection()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != Permissions.REQ_IMAGES) return
+        if (Permissions.canReadImages(this)) {
+            SyncService.restart(this)
+            toast("截图会自动同步了")
+        } else {
+            // The switch was flipped on in anticipation; undo it so the UI matches reality.
+            ConfigStore.setFlag(this, "sync_screenshots", false)
+            toast(
+                if (Permissions.hasPartialImageAccess(this)) "需要「允许全部」才能看到新截图"
+                else "没有照片权限，截图同步已关闭"
+            )
+        }
+        renderSection()
     }
 
     // ---- behaviour ---------------------------------------------------------------------

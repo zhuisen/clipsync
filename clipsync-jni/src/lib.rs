@@ -33,6 +33,9 @@ struct Engine {
     /// App-private cache dir: incoming images are spilled here because Android's clipboard takes
     /// a content:// URI, not bytes, and a multi-MB JNI byte array per clip is a bad trade.
     cache_dir: std::path::PathBuf,
+    /// Commands into the running engine (add / delete stash). Unbounded, so a send from the JVM
+    /// thread never blocks it.
+    cmd_tx: sync::CmdTx,
     /// Kept so the runtime (and the engine task with it) is dropped on stop.
     runtime: Option<tokio::runtime::Runtime>,
 }
@@ -176,14 +179,15 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStart(
 
     let cb: Arc<dyn Clipboard> = clipboard.clone();
     let (h, d, f, stx) = (history.clone(), devices.clone(), flags.clone(), stash.clone());
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     runtime.spawn(async move {
-        if let Err(e) = sync::run(eng, cb, Some(h), Some(stx), None, Some(f), Some(d)).await {
+        if let Err(e) = sync::run(eng, cb, Some(h), Some(stx), Some(cmd_rx), Some(f), Some(d)).await {
             tracing::error!("engine exited: {e}");
         }
     });
 
     *guard = Some(Engine {
-        clipboard, devices, history, stash, flags,
+        clipboard, devices, history, stash, flags, cmd_tx,
         cache_dir: std::path::PathBuf::from(&dir).join("clipcache"),
         runtime: Some(runtime),
     });
@@ -681,6 +685,54 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStashSave(
             }
         },
         None => JNI_FALSE,
+    }
+}
+
+/// Put a file into the stash, so it reaches every other device.
+///
+/// Takes a PATH and reads it HERE, in Rust: routing the bytes through a Java array would put a
+/// whole file on the JVM heap (which is capped far below the device's memory) purely to hand it
+/// straight back to native code. The engine enforces its own size limit and reports an oversize
+/// item rather than accepting it.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStashAdd(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+    name: JString,
+    mime: JString,
+) -> jboolean {
+    let (Some(path), Some(name)) = (jstr(&mut env, &path), jstr(&mut env, &name)) else {
+        return JNI_FALSE;
+    };
+    let mime = jstr(&mut env, &mime).unwrap_or_else(|| "application/octet-stream".into());
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::error!("stash add: cannot read {path}: {err}");
+            return JNI_FALSE;
+        }
+    };
+    let sent = with_engine(|e| e.cmd_tx.send(sync::EngineCmd::AddStash { name, mime, bytes }).is_ok());
+    match sent {
+        Some(true) => JNI_TRUE,
+        _ => JNI_FALSE,
+    }
+}
+
+/// Drop a stash item locally. Same semantics as the desktop's delete: local only, no relay-side
+/// tombstone, so an item still held by the relay can come back on the next replay.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStashDelete(
+    mut env: JNIEnv,
+    _class: JClass,
+    id: JString,
+) -> jboolean {
+    let Some(id) = jstr(&mut env, &id) else { return JNI_FALSE };
+    let sent = with_engine(|e| e.cmd_tx.send(sync::EngineCmd::DelStash { id }).is_ok());
+    match sent {
+        Some(true) => JNI_TRUE,
+        _ => JNI_FALSE,
     }
 }
 

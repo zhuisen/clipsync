@@ -156,10 +156,15 @@ object Sections {
         } catch (e: Exception) {
             JSONArray()
         }
+        into.addView(Ui.button(act, "添加文件", primary = true) {
+            (act as? MainActivity)?.pickFile()
+        }.also { it.layoutParams = Ui.rowParams(act, 0) })
+
         if (arr.length() == 0) {
-            into.addView(Ui.text(act, "收纳箱是空的", 13f, Ui.TEXT_DIM))
+            into.addView(Ui.text(act, "收纳箱是空的", 13f, Ui.TEXT_DIM)
+                .also { it.layoutParams = Ui.rowParams(act, 14) })
             into.addView(
-                Ui.text(act, "在桌面端把文件拖进收纳箱，这里就会出现", 12f, Ui.TEXT_DIM)
+                Ui.text(act, "在这里添加文件，或在桌面端拖进收纳箱", 12f, Ui.TEXT_DIM)
                     .also { it.layoutParams = Ui.rowParams(act, 4) })
             return
         }
@@ -185,6 +190,16 @@ object Sections {
                 ).show()
                 onChanged()
             }.also { it.layoutParams = Ui.rowParams(act, 10) })
+            row.addView(Ui.text(act, "移除", 12.5f, Ui.TEXT_DIM).apply {
+                isClickable = true
+                setPadding(0, Ui.dp(act, 10), 0, 0)
+                setOnClickListener {
+                    // Local only, like the desktop: the relay keeps no tombstone, so an item it
+                    // still holds can reappear on the next replay.
+                    NativeBridge.nativeStashDelete(id)
+                    onChanged()
+                }
+            })
             into.addView(row)
         }
     }
@@ -352,6 +367,23 @@ object Sections {
             "关闭后内容只进「剪贴板」列表，点一下才粘贴",
             ConfigStore.autoApply(act)) {
             ConfigStore.setFlag(act, "auto_apply", it)
+            onChanged()
+        })
+
+        into.addView(toggleRow(act, "自动同步截图",
+            if (Permissions.hasPartialImageAccess(act))
+                "只授权了「选择照片」，看不到新截图——需改成允许全部"
+            else "截图后自动发到其他设备，需要照片权限",
+            ConfigStore.syncScreenshots(act) && Permissions.canReadImages(act)) { want ->
+            if (want && !Permissions.canReadImages(act)) {
+                // Record the intent first: the permission callback re-renders, and a flag written
+                // only on success would leave the switch off after the user allowed it.
+                ConfigStore.setFlag(act, "sync_screenshots", true)
+                Permissions.requestImages(act)
+            } else {
+                ConfigStore.setFlag(act, "sync_screenshots", want)
+                SyncService.restart(act)
+            }
             onChanged()
         })
 

@@ -39,10 +39,14 @@ class SyncService : Service() {
         const val ACTION_PUSH_CLIPBOARD = "com.clipsync.android.PUSH_CLIPBOARD"
         const val ACTION_PUSH_TEXT = "com.clipsync.android.PUSH_TEXT"
         const val ACTION_PUSH_IMAGE = "com.clipsync.android.PUSH_IMAGE"
+        const val ACTION_PUSH_FILE = "com.clipsync.android.PUSH_FILE"
         const val ACTION_RESTART = "com.clipsync.android.RESTART"
         const val ACTION_STOP = "com.clipsync.android.STOP"
         private const val EXTRA_TEXT = "text"
         private const val EXTRA_IMAGE = "image"
+        private const val EXTRA_FILE = "file"
+        private const val EXTRA_NAME = "name"
+        private const val EXTRA_MIME = "mime"
 
         /**
          * Set when the user taps a history entry. With 自动写入剪贴板 off the pump leaves queued
@@ -103,6 +107,21 @@ class SyncService : Service() {
         )
 
         /**
+         * Put a staged file into the stash.
+         *
+         * Takes a path for the same reason [pushImage] does — [StashIo.stage] has already copied
+         * the bytes out while the grant on the picked URI was still alive.
+         */
+        fun pushFile(ctx: Context, path: String, name: String, mime: String) = launch(
+            ctx,
+            Intent(ctx, SyncService::class.java)
+                .setAction(ACTION_PUSH_FILE)
+                .putExtra(EXTRA_FILE, path)
+                .putExtra(EXTRA_NAME, name)
+                .putExtra(EXTRA_MIME, mime)
+        )
+
+        /**
          * Ship an image the user shared from Photos/Files.
          *
          * Takes a PATH, not the share URI: the grant on that URI dies with the sharing activity,
@@ -159,6 +178,21 @@ class SyncService : Service() {
                     }
                 }
             }
+            ACTION_PUSH_FILE -> {
+                val path = intent.getStringExtra(EXTRA_FILE)
+                val name = intent.getStringExtra(EXTRA_NAME)
+                if (!path.isNullOrBlank() && !name.isNullOrBlank()) {
+                    if (!running) startEngine()
+                    if (running) {
+                        val ok = NativeBridge.nativeStashAdd(
+                            path, name, intent.getStringExtra(EXTRA_MIME) ?: "application/octet-stream"
+                        )
+                        Log.i(TAG, "stash add $name = $ok")
+                    } else {
+                        Log.w(TAG, "stash add dropped: engine not configured")
+                    }
+                }
+            }
             ACTION_PUSH_CLIPBOARD -> {
                 // A gesture just gave us a moment of focus — read now, while we can.
                 val ok = ClipboardIo.readAndPush(this)
@@ -196,11 +230,13 @@ class SyncService : Service() {
             val ok = ClipboardIo.readAndPush(this)
             Log.i(TAG, "startup clipboard read: readOk=$ok")
             handler.postDelayed(pump, PUMP_MS)
+            if (ConfigStore.syncScreenshots(this)) ScreenshotWatcher.start(this, handler)
         }
     }
 
     private fun stopEngine() {
         handler.removeCallbacks(pump)
+        ScreenshotWatcher.stop(this)
         if (running) {
             NativeBridge.nativeStop()
             running = false

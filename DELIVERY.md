@@ -255,6 +255,8 @@ clipsync-daemon-windows-x64.exe --clipboard windows --relay ws://<relay>:9099/ws
 | v0.6.0 | 07-24 | **D2 霓虹描边界面焕新** + 设备数实时显示（主窗口不再冻在启动值） |
 | v0.6.1 | 07-24 | Windows 不再重复原生 chrome：删自绘 ─□✕ + 侧栏品牌头（原生标题栏已提供）；文档同步到现状 |
 | v0.7.0 | 07-30 | **收纳箱单件上限 50→100MB**，并修好大件真正卡住的三个原因：relay 分片数上限还是 50MB 时代的值（静默丢弃）、转发丢帧后无人触发补发重连、上传死线是墙钟（等于隐藏的带宽门槛）。relay 配额按宿主内存收紧 |
+| v0.8.0 | 08-03 | **Android 客户端**（第三个平台）：复用同一个 Rust 引擎与 E2EE，**relay 与桌面端零改动**。收自动 + 发手动（系统分享菜单）· **自动同步截图**（默认关，走 MediaStore 不受剪贴板限制）· 收纳箱收发文件 · Material 界面 + 自适应图标 · 后台运行 / 自动写入剪贴板两个耗电开关 |
 
-**v0.7.0 时点仍缺**：macOS 公证 / Windows 代码签名 · OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对 ·
-relay 级设备 forget（当前本地隐藏）· 普通文件粘贴 / 虚拟文件 · 引擎宿主 API（无 stop/reconfigure）。
+**v0.8.0 时点仍缺**：macOS 公证 / Windows 代码签名 · OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对 ·
+relay 级设备 forget（当前本地隐藏）· 普通文件粘贴 / 虚拟文件 · 引擎宿主 API（无 stop/reconfigure）·
+Android 无自动发送剪贴板（平台限制，设计取舍）/ 只出 arm64-v8a / 未走 Play 商店分发。

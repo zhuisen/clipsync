@@ -50,6 +50,12 @@ object ConfigStore {
      */
     fun autoApply(ctx: Context): Boolean = flag(ctx, "auto_apply", true)
 
+    /**
+     * Send screenshots as they are taken. Default OFF: forwarding every screenshot to every other
+     * device is the user's call, and it is the only feature needing the images permission.
+     */
+    fun syncScreenshots(ctx: Context): Boolean = flag(ctx, "sync_screenshots", false)
+
     private fun flag(ctx: Context, key: String, def: Boolean): Boolean = try {
         load(ctx)?.let { org.json.JSONObject(it).optBoolean(key, def) } ?: def
     } catch (e: Exception) {

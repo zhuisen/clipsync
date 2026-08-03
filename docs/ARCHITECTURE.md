@@ -1,11 +1,13 @@
 # Clipsync 架构
 
-> 当前状态文档（v0.7.0）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
+> 当前状态文档（v0.8.0）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
 > 设计/研究的历史记录见 `docs/` 下其它时点性文件（`architecture_decision_3way_*` 等）。
 
 ## 总体形态
 
-一个 **Rust workspace（2 crate）+ 1 个 Go relay**。GUI app **内嵌**同步引擎（同进程后台线程，不是独立 daemon 进程），引擎逻辑抽成共享 lib，relay 无状态中转、只见密文。
+一个 **Rust workspace（3 crate）+ 1 个 Go relay + 1 个 Android app**。桌面 GUI app **内嵌**同步引擎（同进程后台线程，不是独立 daemon 进程），引擎逻辑抽成共享 lib，relay 无状态中转、只见密文。
+
+**Android 用的是同一个引擎**（v0.8.0）：`clipsync-jni` 把 `clipsync-daemon` 编成 `.so`，Kotlin 侧起前台服务托管它。协议、E2EE、HLC 冲突解决、SPAKE2 配对、分片传输、防回环**全部原样复用**，**relay 与桌面端一行没改**。
 
 ```
 ┌─ 设备 A (Clipsync.app) ──────────┐     ┌─ VPS ──────────┐     ┌─ 设备 B ──────┐
@@ -14,8 +16,15 @@
 │ Rust 后端 (clipsync-tauri)       │     │ 按 account 分房 │     │               │
 │   └ 内嵌引擎线程 sync::run() ◀───┼─ws─▶│ 广播(含发送者)  │◀─ws▶│  引擎线程      │
 │       ↕ Clipboard trait          │     │ 只见密文+ct_len │     │   ↕ 系统剪贴板 │
-│   macOS NSPasteboard / Win32     │     └────────────────┘     └───────────────┘
-└──────────────────────────────────┘
+│   macOS NSPasteboard / Win32     │     └───────┬────────┘     └───────────────┘
+└──────────────────────────────────┘             │
+                                                 │ws  ┌─ Android 手机 ──────────┐
+                                                 └───▶│ Kotlin app (前台服务)    │
+                                                      │   ↕ JNI (clipsync-jni)  │
+                                                      │ 同一个引擎线程 sync::run│
+                                                      │   ↕ mailbox Clipboard   │
+                                                      │ ClipboardManager        │
+                                                      └─────────────────────────┘
 ```
 
 ## 组件
@@ -25,8 +34,10 @@
 | `clipsync-daemon` | Rust **lib**（+ CLI bin，`src/main.rs`，mock/测试用） | 同步引擎内核，被 `clipsync-tauri` 复用 |
 | `clipsync-tauri` | Rust + Tauri 2 | GUI app：内嵌引擎线程 + Tauri 命令 + 托盘 + vibrancy + 静态前端 |
 | `clipsync-relay` | Go 单二进制 | content-confidential WS hub |
+| `clipsync-jni` | Rust **cdylib** | Android JNI 桥：导出 `nativeStart` / `nativePushClipboard(Image)` / `nativeTakePendingWrite` / `nativeConfirmWrite` / `nativeStatus` / `nativeHistory` / `nativeStash*` / `nativePair*` 等。**单向**：Kotlin 调 Rust，引擎**从不回调 JVM**（回调要 attach 线程到 JVM，等于把 tokio worker 的生命周期绑上 JVM）|
+| `clipsync-android` | Kotlin + Gradle | Android app：前台服务 + 剪贴板泵 + 分享菜单入口 + Material UI |
 
-workspace 成员：`["clipsync-daemon", "clipsync-tauri"]`（`clipsync-app`、`spike-0` 已 exclude）。
+workspace 成员：`["clipsync-daemon", "clipsync-tauri", "clipsync-jni"]`（`clipsync-app`、`spike-0` 已 exclude）。`clipsync-android` 不是 cargo 成员，走 Gradle。
 
 ## clipsync-daemon（引擎内核）
 
@@ -37,7 +48,7 @@ workspace 成员：`["clipsync-daemon", "clipsync-tauri"]`（`clipsync-app`、`s
 | `sync.rs` | 状态机：连 relay、`hello`、收发 event、HLC LWW 全序、防回环（**像素级 `image_fp` + `current_content_fp` 5s 窗 + `WriteOutcome` 三态**，v0.2.9）、断线重连、`Devices` 名册（relay 广播驱动）、`EngineFlags.conn_status`（0 离线 / 1 连接中 / 2 在线）|
 | `crypto.rs` | GroupKey→HKDF 子密钥（`K_clip` / `K_event_id`）；XChaCha20-Poly1305 内容加密；`event_id = HMAC(K_event_id, …)`（不含明文哈希）；定长二进制 AAD 绑进 AEAD；**SPAKE2 平衡 PAKE 配对握手**（`spake2` crate，v0.3.0 起接 relay `/pair` 线，取代早期裸 ephemeral X25519） |
 | `model.rs` | `Bundle`（多格式：text/plain · image/png · text/rtf）、`DeviceInfo`、WS 消息类型、HLC |
-| `platform/` | `Clipboard` trait + 3 后端：`macos`(NSPasteboard/objc)、`windows`(Win32；读优先 PNG 格式，回落 `CF_DIBV5`→`CF_DIB`；写 **`CF_DIBV5`（定义 alpha 通道）+ 不透明 `CF_DIB` 兜底 + PNG**，v0.3.1 修透明图粘贴成空白)、`mock`(内存，测试) |
+| `platform/` | `Clipboard` trait + 4 后端：`macos`(NSPasteboard/objc)、`windows`(Win32；读优先 PNG 格式，回落 `CF_DIBV5`→`CF_DIB`；写 **`CF_DIBV5`（定义 alpha 通道）+ 不透明 `CF_DIB` 兜底 + PNG**，v0.3.1 修透明图粘贴成空白)、**`android`**(**邮箱式**：引擎不直接碰剪贴板，只往 mailbox 投递「待写入」、从 mailbox 取「已观察到」，由 Kotlin 侧在有焦点时搬运，v0.8.0)、`mock`(内存，测试) |
 | `config.rs` | `~/.config/clipsync/config.json` 的读写/模板 |
 | `control.rs` | 本地控制 socket（mock/E2E 测试驱动）|
 
@@ -80,6 +91,55 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 
   因此 **Windows 不在 app 内自绘窗口控制钮、也不重复画品牌头**（原生标题栏已提供）；macOS 两者都必须有（主窗隐藏标题、设置窗无边框，没有别处显示）。前端用 `html.win` 门控这些差异，但**判断依据是「该窗口在该平台是否真无边框」而非平台本身**。
 - **前端**：单页（`index.html` / `app.js` / `style.css`，静态无构建），**D2 霓虹描边**设计语言（深色玻璃面板 + 品牌蓝 `#0a84ff` 描边/辉光，v0.6.0 起取代早期 Frost 青色）。三个视图：**主窗口**（左导航栏：全部/置顶/按类型/按设备 + 列表 + 底部快捷键状态栏，状态胶囊显示「已同步 · N 台设备」）、**独立设置窗**（左侧 6 分区侧栏：同步/设备/存储/外观/配对/关于；两平台都是独立窗口，Windows 早期的就地覆盖层已废）、**菜单栏 popover**（仅 macOS，搜索优先 + ⚙︎ 快速设置）。设备名册每 2s 由 `get_config` 刷新（`get_state` 不含 devices），主窗口与 popover 也刷，否则计数会冻在启动值。
+
+## Android app 层（`clipsync-android` + `clipsync-jni`）
+
+### 为什么是「收自动 + 发手动」
+
+Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()` 直接返回 null，除非应用有窗口焦点或本身是当前输入法。所以「手机复制什么都自动同步出去」在不做自定义 IME / 无障碍服务的前提下**根本做不到**——那两条路都要用户换键盘或授高危权限，商店也基本过不去。
+
+于是行为边界拍板为：**收（桌面→手机）自动，发（手机→桌面）手动**。发送入口是**系统分享菜单**（`ACTION_SEND`，`text/plain` + `image/*`）——内容直接在 intent 里，完全绕开读取限制，而且能分享那些从不往剪贴板放东西的 app（照片就是典型：没有哪个 app 会去"复制"一张照片）。另有前台通知上的「推送剪贴板」按钮和 app 内 FAB，两者都在有焦点的瞬间读。
+
+### 邮箱式 Clipboard 后端
+
+`platform/android.rs` 实现的 `Clipboard` trait **不碰任何 Android API**——它是一个纯 Rust 的邮箱：
+
+- 引擎要写 → `PendingWrite` 进 mailbox → Kotlin 侧 400ms 泵调 `nativeTakePendingWrite()` 取走、落到真剪贴板、再 `nativeConfirmWrite(marker)` 回执。
+- Kotlin 侧读到剪贴板 → `nativePushClipboard(text, marker, read_ok)` 投进 mailbox → 引擎下次 `snapshot()` 看到。
+
+**关键复用**：`read_ok: false` 这个字段本是 v0.2.11 为 Windows `OpenClipboard` 抢锁失败加的，语义是「这次读不到，别推进 `last_change`、别标 unsynced、下次重试」——**正好等于 Android 后台读不到的情形**，引擎侧零改动。写失败时**不回执**，引擎因此不认为内容已在剪贴板上，之后会重试。
+
+图片走**文件路径**而非字节数组：一张截图好几 MB，而这条路每次读都会走。引擎把入站图片落到 `filesDir/clipcache/`，Kotlin 通过 FileProvider 发 `content://` URI（Android 的剪贴板只收 URI，从不收字节）。
+
+### 前台服务与两个耗电开关
+
+前台服务（`foregroundServiceType=dataSync`）托管引擎线程；两个开关都默认开：
+
+- **后台运行** —— 关掉后不起前台服务、不常驻，只在 app 打开时同步。★ `startForegroundService()` 是一个**承诺**：必须 ~5s 内 `startForeground()`，否则系统抛 `ForegroundServiceDidNotStartInTimeException` 杀进程。所以启动方式与 `startForeground` 必须读**同一个 flag**（`SyncService.launch()`），不许分开写。
+- **自动写入剪贴板** —— 关掉后远端内容只进历史列表，用户点一条才写剪贴板。
+
+### 截图自动同步：为什么它不受剪贴板限制约束
+
+「发手动」是**剪贴板**的约束，截图不在其内——**截图是文件**。系统把它写进 MediaStore，任何持有图片权限的 app 都能收到 `ContentObserver` 通知，**不需要窗口焦点**。所以 `ScreenshotWatcher` 能做到真正的自动发送，而剪贴板做不到。
+
+实现要点：
+- **回调驱动，不轮询**：`ContentObserver` 在系统写入图片前不消耗任何东西。
+- **延迟 800ms 再读**：MediaStore 在文件还没写完时就会通知，且一张截图会触发多次通知；延迟同时解决"读到半个文件"和"重复发送"。查询另加 `IS_PENDING = 0 AND SIZE > 0` 双保险。
+- **按 `RELATIVE_PATH LIKE '%Screenshots%'` 过滤**，不按文件名——文件名在部分 OEM 上是本地化的。
+- **起始水位取当前最新截图 id**：打开开关只发之后的新截图，不会把历史相册灌出去。
+- **默认关**。把每张截图转发到所有设备是用户的隐私决定，也是本 app 唯一需要额外权限的功能。★ Android 14 起权限对话框有第三态「仅选择照片」（授予 `READ_MEDIA_VISUAL_USER_SELECTED`）：只查 `READ_MEDIA_IMAGES` 会误判为拒绝，只查"任一已授予"会误判为成功——**局部授权看不到新截图**，所以它被当作独立状态报给用户，而不是当作成功。
+
+### 收纳箱：Android 侧收发
+
+- **收**：`nativeStashList` 列出，`nativeStashSave` 先写 app 私有目录，再由 Kotlin 经 **MediaStore** 发布到「下载」。★ Android 11 起 app 不能按路径在公共下载目录建文件，`std::fs::write` 会**报成功但什么都没有**——这正是早期"显示已保存、实际没下载"的真因。
+- **发**：`nativeStashAdd(path, name, mime)` —— 传**路径**，由 Rust 自己读盘。走 Java 字节数组等于把整个文件放上 JVM 堆（上限远低于设备内存）再原样交回 native，没有意义。
+- 入口两个：app 内「添加文件」（`ACTION_OPEN_DOCUMENT`）与系统分享菜单的 `*/*` 过滤器。两者都在 **activity 存活期间**就把字节拷进 app 缓存——picked/shared URI 的读取授权随 activity 结束失效，交给 service 稍后再读必然 `has no access`。
+
+### 与桌面端的 UI 关系
+
+**配色沿用桌面 D2、结构走 Material**：底部导航（剪贴板 / 收纳箱 / 设备 / 设置）+ FAB + 原生 `Switch` + adaptive icon。用普通 View + 程序化 drawable，没上 Compose——这个 app 的价值在系统集成，UI 只是四个列表和一排开关。
+
+> ★ **收纳箱：Android 绝不许调小 `MAX_STASH_BYTES`**。它同时是**入站校验依据**（`total > MAX_STASH_BYTES / STASH_CHUNK_BYTES + 64` 即拒收），调小等于**静默拒收桌面发来的大件**——症状与 v0.7.0 relay 分片数上限手写旧值那个 bug 一模一样（发送端干等、接收端永远装不满、无任何错误）。正确做法是超本地内存预算的条目**只显示元信息、不落内存**。
 
 ## 持久化 / 配置
 
@@ -126,10 +186,13 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 | macOS `.app` + `.dmg` | `build_macos_app.sh`（系统工具链 sips/iconutil/hdiutil，**稳定自签**「Clipsync Self-Signed」若存在否则 ad-hoc，`LSUIElement=true`）；一次性 `setup-signing.sh` 建证书使权限授权跨重建保留 |
 | Windows `.exe` | `build_windows_installer.sh`（**cargo-xwin** 交叉编译 MSVC + `crt-static` + **makensis** NSIS per-user，`$LOCALAPPDATA\Programs\Clipsync`）；`build_windows.sh` 另出免安装 zip（自包含，不需 WebView2Loader.dll / VC++ 运行时，仅需目标机 WebView2 Runtime）|
 | relay | `go build` → VPS systemd 常驻；默认 `-addr 127.0.0.1:9099`（不对公网监听）、`-token` **必填**（旧编译期默认 `testtoken` 会被显式拒绝启动），由 **Caddy 反代 + 域名出 `wss://`**；更新只做同盘**原子换二进制**（避 `Text file busy`）+ `systemctl restart`，不碰 unit/token |
-| 发布 | GitHub 私库 `zhuisen/clipsync` Release，三件产物：`Clipsync-X.Y.Z-macos.dmg` + `-windows-setup.exe` + `-windows-portable.zip` |
+| Android `.apk` | `clipsync-android/build.sh`（**cargo-ndk** 交叉编译 `clipsync-jni` → `arm64-v8a` `.so` → 拷进 `jniLibs` → `gradle assembleRelease`）；需 `ANDROID_NDK_HOME`。minSdk 29 / targetSdk 36 |
+| 发布 | GitHub 私库 `zhuisen/clipsync` Release，四件产物：`Clipsync-X.Y.Z-macos.dmg` + `-windows-setup.exe` + `-windows-portable.zip` + `-android.apk` |
 
-版本号三处需一致：`clipsync-tauri/tauri.conf.json` · `clipsync-tauri/Cargo.toml` · `clipsync-tauri/installer/clipsync.nsi`（`APPVER`）。`app_version` 命令读 `CARGO_PKG_VERSION`。
+版本号**四处**需一致：`clipsync-tauri/tauri.conf.json` · `clipsync-tauri/Cargo.toml` · `clipsync-tauri/installer/clipsync.nsi`（`APPVER`）· `clipsync-android/app/build.gradle.kts`（`versionName`，另有单调递增的 `versionCode`）。`app_version` 命令读 `CARGO_PKG_VERSION`。
 
 ## 已知边界 / 未做
 
 macOS 公证（notarization；本地稳定自签已做，见构建表）· Windows 签名 / SmartScreen · **relay 自身不终止 TLS**（`wss` 靠反代；生产已是 `wss`，故 hello 帧里的 relay token 在传输中受 TLS 保护——但若有人把 relay 直接暴露成 `ws://`，token 就是明文上行）· config.json/history.json 落盘（Unix 创建即 0600 原子写；history.json 仍明文，静态加密未做）· 通用文件/虚拟文件剪贴板（stash 已按 256KB chunk 分块传输，普通文件粘贴未做）· stash 配额/TTL 已上（chunk 上传每账号字节+条数上限 + chunk-set TTL，见 relay 节；legacy whole-item stash 路径的更细粒度淘汰待完善）· OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对（当前短码文本）· 设备移除为本地隐藏（非 relay 级 forget）· 引擎宿主 API（无 stop/reconfigure，状态靠轮询；抽成 Snapslate helper 的前置）· 早期 `docs/` 提到的 tusd / SQLite / Caddy 是规划项，当前 relay 是单一内存 WS hub。
+
+**Android 特有**：手机→桌面无自动发送（设计取舍，见 Android 节）· 收纳箱只做小件 · APK 未走 Play 商店分发 · 只出 `arm64-v8a`（没有 x86_64 模拟器产物）· 未测 Doze 长时存活的实际上限。
