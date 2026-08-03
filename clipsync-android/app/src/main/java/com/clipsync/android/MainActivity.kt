@@ -295,7 +295,8 @@ class MainActivity : Activity() {
         filterRow.visibility = if (tab == "clip") View.VISIBLE else View.GONE
         if (tab != "clip") return
         filterRow.removeAllViews()
-        for ((k, label) in listOf("all" to "全部", "pinned" to "置顶", "text" to "文本", "url" to "链接")) {
+        for ((k, label) in listOf("all" to "全部", "pinned" to "置顶", "text" to "文本",
+            "url" to "链接", "img" to "图片")) {
             val chip = tabChip(label, k, clipFilter) { clipFilter = it }
             chip.layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT

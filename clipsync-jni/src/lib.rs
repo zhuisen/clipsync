@@ -485,24 +485,51 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeHistory(
             .lock()
             .map(|d| d.iter().map(|x| (x.device_id.clone(), x.label.clone())).collect())
             .unwrap_or_default();
+        let dir = e.cache_dir.join("hist");
+        let _ = std::fs::create_dir_all(&dir);
         let items: Vec<serde_json::Value> = e
             .history
             .lock()
             .map(|h| {
                 h.iter()
                     .filter_map(|i| {
-                        i.text.as_ref().map(|t| {
+                        // Empty when the sender left before we joined; the UI falls back rather
+                        // than inventing a name.
+                        let from = names.get(&i.origin).cloned().unwrap_or_default();
+                        let common = |kind: &str| {
                             serde_json::json!({
-                                "text": t,
+                                "kind": kind,
                                 "from_self": i.from_self,
                                 "ts": i.ts_ms,
                                 "pinned": i.pinned,
                                 "fp": i.fp,
-                                // Empty when the sender is not in the roster (it disconnected
-                                // before we joined); the UI falls back rather than inventing one.
-                                "from": names.get(&i.origin).cloned().unwrap_or_default(),
+                                "from": from,
                             })
-                        })
+                        };
+                        if let Some(t) = i.text.as_ref() {
+                            let mut v = common("text");
+                            v["text"] = serde_json::json!(t);
+                            return Some(v);
+                        }
+                        // Image entries were dropped here, so copied images vanished from the
+                        // phone's history even though the engine had them. Spill each one once,
+                        // keyed by fingerprint, so the list can show a thumbnail without paying
+                        // a re-write on every refresh.
+                        if let Some(png) = i.image.as_ref() {
+                            let key = i.fp.clone().unwrap_or_else(|| format!("{}", i.ts_ms));
+                            let path = dir.join(format!("h_{key}.png"));
+                            if !path.exists() {
+                                if let Err(err) = std::fs::write(&path, png) {
+                                    tracing::error!("history image spill failed: {err}");
+                                    return None;
+                                }
+                            }
+                            let mut v = common("image");
+                            v["path"] = serde_json::json!(path.to_string_lossy());
+                            v["size"] = serde_json::json!(png.len());
+                            return Some(v);
+                        }
+                        None
                     })
                     .take(50)
                     .collect()
@@ -531,12 +558,28 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeCopyItem(
             .lock()
             .ok()
             .and_then(|h| h.iter().find(|i| i.fp.as_deref() == Some(fp.as_str())).and_then(|i| i.text.clone()));
-        match text {
+        if let Some(t) = text {
             // Route through the clipboard mailbox so the write goes out the same path as a
             // remote clip: Kotlin performs it, and the loop guard recognises the echo.
-            Some(t) => {
+            let cc = e.clipboard.change_count();
+            return !matches!(
+                e.clipboard.write_text(&t, crypto::random_bytes::<16>(), cc),
+                clipsync_daemon::platform::WriteOutcome::Failed
+            );
+        }
+        // Same for an image entry — reusing a copied image is the whole point of keeping it.
+        let png = e
+            .history
+            .lock()
+            .ok()
+            .and_then(|h| h.iter().find(|i| i.fp.as_deref() == Some(fp.as_str())).and_then(|i| i.image.clone()));
+        match png {
+            Some(b) => {
                 let cc = e.clipboard.change_count();
-                !matches!(e.clipboard.write_text(&t, crypto::random_bytes::<16>(), cc), clipsync_daemon::platform::WriteOutcome::Failed)
+                !matches!(
+                    e.clipboard.write_image(&b, crypto::random_bytes::<16>(), cc),
+                    clipsync_daemon::platform::WriteOutcome::Failed
+                )
             }
             None => false,
         }

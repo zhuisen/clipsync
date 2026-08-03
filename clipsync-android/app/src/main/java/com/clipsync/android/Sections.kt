@@ -34,10 +34,12 @@ object Sections {
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
             val t = o.optString("text")
+            val isImage = o.optString("kind") == "image"
             val keep = when (filter) {
                 "pinned" -> o.optBoolean("pinned")
-                "url" -> looksLikeUrl(t)
-                "text" -> !looksLikeUrl(t)
+                "img" -> isImage
+                "url" -> !isImage && looksLikeUrl(t)
+                "text" -> !isImage && !looksLikeUrl(t)
                 else -> true
             }
             if (keep) rows.add(o)
@@ -88,9 +90,29 @@ object Sections {
                 }
             })
             row.addView(head)
-            row.addView(
-                Ui.text(act, if (text.length > 200) text.take(200) + "…" else text, 14f, Ui.TEXT)
-                    .also { it.layoutParams = Ui.rowParams(act, 4) })
+            if (o.optString("kind") == "image") {
+                val thumb = decodeThumb(o.optString("path"), Ui.dp(act, 160))
+                if (thumb != null) {
+                    row.addView(android.widget.ImageView(act).apply {
+                        setImageBitmap(thumb)
+                        scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                        // Fixed height, cropped: a full-bleed thumbnail made one image taller
+                        // than the whole list and buried everything under it.
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(act, 120)
+                        ).apply { topMargin = Ui.dp(act, 6) }
+                        background = Ui.card(act, 0xFF0F131A.toInt(), Ui.CARD_BORDER)
+                        clipToOutline = true
+                    })
+                }
+                row.addView(
+                    Ui.text(act, "图片 · " + humanSize(o.optLong("size")), 12f, Ui.TEXT_SUB)
+                        .also { it.layoutParams = Ui.rowParams(act, 4) })
+            } else {
+                row.addView(
+                    Ui.text(act, if (text.length > 200) text.take(200) + "…" else text, 14f, Ui.TEXT)
+                        .also { it.layoutParams = Ui.rowParams(act, 4) })
+            }
             // Tapping the row reuses the clip — the phone equivalent of clicking it on desktop.
             row.setOnClickListener {
                 if (fp.isNotEmpty() && NativeBridge.nativeCopyItem(fp)) {
@@ -99,6 +121,25 @@ object Sections {
             }
             into.addView(row)
         }
+    }
+
+    /**
+     * Decode a history image down to a thumbnail.
+     *
+     * Never decode at full size: a list of phone screenshots at native resolution is tens of
+     * megabytes of bitmaps and the app would be killed for it. inSampleSize is chosen from the
+     * bounds pass so decoding costs roughly the thumbnail, not the original.
+     */
+    private fun decodeThumb(path: String, maxPx: Int): android.graphics.Bitmap? = try {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > maxPx || bounds.outHeight / sample > maxPx) sample *= 2
+        android.graphics.BitmapFactory.decodeFile(
+            path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        )
+    } catch (e: Exception) {
+        null
     }
 
     private fun looksLikeUrl(s: String): Boolean {
