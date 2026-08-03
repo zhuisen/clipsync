@@ -30,6 +30,9 @@ struct Engine {
     history: sync::History,
     stash: sync::Stash,
     flags: Arc<sync::EngineFlags>,
+    /// App-private cache dir: incoming images are spilled here because Android's clipboard takes
+    /// a content:// URI, not bytes, and a multi-MB JNI byte array per clip is a bad trade.
+    cache_dir: std::path::PathBuf,
     /// Kept so the runtime (and the engine task with it) is dropped on stop.
     runtime: Option<tokio::runtime::Runtime>,
 }
@@ -179,7 +182,11 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStart(
         }
     });
 
-    *guard = Some(Engine { clipboard, devices, history, stash, flags, runtime: Some(runtime) });
+    *guard = Some(Engine {
+        clipboard, devices, history, stash, flags,
+        cache_dir: std::path::PathBuf::from(&dir).join("clipcache"),
+        runtime: Some(runtime),
+    });
     JNI_TRUE
 }
 
@@ -221,18 +228,38 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeTakePendingW
     _class: JClass,
 ) -> jstring {
     let pending = with_engine(|e| e.clipboard.take_pending_write()).flatten();
-    match pending {
-        Some(w) => out(
+    let Some(w) = pending else { return std::ptr::null_mut() };
+    if let Some(png) = w.image {
+        // Spill to a file Kotlin can hand to a FileProvider. Named by marker so the same clip
+        // reuses one file instead of growing the cache on every re-apply.
+        let dir = with_engine(|e| e.cache_dir.clone()).unwrap_or_else(std::env::temp_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("clip_{}.png", to_hex(&w.marker)));
+        if let Err(e) = std::fs::write(&path, &png) {
+            tracing::error!("spilling clipboard image failed: {e}");
+            return std::ptr::null_mut();
+        }
+        return out(
             &env,
             &serde_json::json!({
-                "text": w.text,
+                "kind": "image",
+                "path": path.to_string_lossy(),
                 "marker": to_hex(&w.marker),
-                "sensitive": w.sensitive,
+                "sensitive": false,
             })
             .to_string(),
-        ),
-        None => std::ptr::null_mut(),
+        );
     }
+    out(
+        &env,
+        &serde_json::json!({
+            "kind": "text",
+            "text": w.text,
+            "marker": to_hex(&w.marker),
+            "sensitive": w.sensitive,
+        })
+        .to_string(),
+    )
 }
 
 /// Kotlin confirms `setPrimaryClip` succeeded, so the engine's change counter matches reality
@@ -339,7 +366,9 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeImportPairCo
         "epoch": v.get("epoch").and_then(|x| x.as_u64()).unwrap_or(1),
         "device": label.unwrap_or_else(|| "Android".into()),
         "device_uuid": to_hex(&crypto::random_bytes::<16>()),
-        "image_sync": false,
+        // Images on by default: a phone that silently ignores every image because of a hidden
+        // default reads as broken. The 设置 toggle is there for anyone who wants text only.
+        "image_sync": true,
         "retention": 200,
     });
     out(&env, &cfg.to_string())
@@ -431,7 +460,9 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativePairJoin(
         "epoch": bundle.epoch,
         "device": label.unwrap_or_else(|| "Android".into()),
         "device_uuid": to_hex(&crypto::random_bytes::<16>()),
-        "image_sync": false,
+        // Images on by default: a phone that silently ignores every image because of a hidden
+        // default reads as broken. The 设置 toggle is there for anyone who wants text only.
+        "image_sync": true,
         "retention": 200,
     });
     out(&env, &cfg.to_string())
@@ -746,4 +777,26 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativePairHostStat
         &env,
         &serde_json::json!({ "state": st.state, "code": st.code, "error": st.error }).to_string(),
     )
+}
+
+
+/// Kotlin reports an IMAGE it read from the clipboard, handed over as a file path.
+///
+/// A path rather than a byte array: a phone screenshot is several megabytes, and copying that
+/// through JNI on every observation would be paid on every poll, not just when it changed.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativePushClipboardImage(
+    mut env: JNIEnv,
+    _class: JClass,
+    png_path: JString,
+    marker_hex: JString,
+) {
+    let Some(path) = jstr(&mut env, &png_path) else { return };
+    let m = jstr(&mut env, &marker_hex).as_deref().and_then(hex16);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            with_engine(|e| e.clipboard.push_observed_image(bytes, m));
+        }
+        Err(e) => tracing::error!("reading clipboard image failed: {e}"),
+    }
 }

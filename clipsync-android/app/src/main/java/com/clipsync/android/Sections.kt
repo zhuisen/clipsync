@@ -298,10 +298,12 @@ object Sections {
         into.addView(sectionLabel(act, "同步"))
         into.addView(toggleRow(act, "暂停同步", "暂停后不收发任何内容", f.optBoolean("paused")) {
             NativeBridge.nativeSetFlags(JSONObject().put("paused", it).toString())
+            ConfigStore.setFlag(act, "paused", it)   // survive a restart, not just this session
             onChanged()
         })
         into.addView(toggleRow(act, "同步图片", "关闭后只同步文本", f.optBoolean("image_sync")) {
             NativeBridge.nativeSetFlags(JSONObject().put("image_sync", it).toString())
+            ConfigStore.setFlag(act, "image_sync", it)   // survive a restart, not just this session
             onChanged()
         })
 
@@ -309,6 +311,7 @@ object Sections {
         into.addView(toggleRow(act, "自动清理 7 天前的记录", "置顶项不受影响",
             f.optBoolean("autoclean_7d")) {
             NativeBridge.nativeSetFlags(JSONObject().put("autoclean_7d", it).toString())
+            ConfigStore.setFlag(act, "autoclean_7d", it)   // survive a restart, not just this session
             onChanged()
         })
         into.addView(infoRow(act, "保留条数", f.optInt("retention", 200).toString()))

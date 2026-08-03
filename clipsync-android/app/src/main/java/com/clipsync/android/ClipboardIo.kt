@@ -4,41 +4,53 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.util.Log
+import androidx.core.content.FileProvider
+import java.io.File
+import java.io.FileOutputStream
 
 /**
- * Every touch of the Android clipboard lives here, so the platform's rules are stated in one place
- * instead of being rediscovered at each call site.
+ * Every touch of the Android clipboard lives here, so the platform's rules are stated once rather
+ * than rediscovered at each call site.
  *
- * Two rules drive the whole design:
- *  1. **Reads only work with focus.** Since API 29 `getPrimaryClip()` returns null for a
- *     background app. We never pretend otherwise: a failed read is reported as `readOk = false`
- *     so the engine retries, rather than as empty content which would look like the user cleared
- *     the clipboard and would propagate that to every other device.
+ * Three rules shape all of it:
+ *  1. **Reads need window focus.** Since API 29 `getPrimaryClip()` returns null for a background
+ *     app. A failed read is reported as `readOk = false`, never as empty content — empty would
+ *     look like the user cleared the clipboard and would propagate that to every other device.
  *  2. **Our own writes must be recognisable.** Each write carries an app-private marker in the
- *     clip's extras; when we later observe that same clip we hand the marker back to the engine,
- *     which recognises the echo instead of broadcasting it round the loop again.
+ *     clip's extras; when that clip is later observed the marker goes back to the engine, which
+ *     recognises the echo instead of broadcasting it round the loop.
+ *  3. **Images travel as URIs, never bytes.** Android will not accept image bytes in a clip, so
+ *     incoming images are spilled to a file and published through a FileProvider, and outgoing
+ *     ones are read back through the content resolver.
  */
 object ClipboardIo {
     private const val TAG = "clipsync"
     private const val EXTRA_MARKER = "com.clipsync.marker"
+    private const val AUTHORITY = "com.clipsync.android.fileprovider"
 
     private fun cm(ctx: Context) =
         ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
+    private fun cacheDir(ctx: Context) = File(ctx.cacheDir, "clipcache").apply { mkdirs() }
+
     /**
-     * Read the clipboard and hand the result to the engine. Call only from a moment where we
-     * plausibly have focus (activity resumed, tile click, notification action).
+     * Read the clipboard and hand the result to the engine. Only call from a moment where we
+     * plausibly hold focus (window focused, tile click, notification action).
      *
-     * @return true if the read succeeded (whatever the content), false if Android denied it.
+     * @return true if the read succeeded, whatever the content; false if Android denied it.
      */
     fun readAndPush(ctx: Context): Boolean {
         val clip = try {
             cm(ctx).primaryClip
         } catch (e: SecurityException) {
-            // Explicit denial — treat exactly like "no focus": tell the engine we could not read.
+            // Explicit denial — same as no focus: tell the engine we could not read.
             Log.i(TAG, "clipboard read denied: ${e.message}")
             NativeBridge.nativePushClipboard(null, null, false)
             return false
@@ -50,7 +62,7 @@ object ClipboardIo {
             return false
         }
 
-        // A password manager (or any app that flags its clip) must never leave this device.
+        // A password manager (or any app flagging its clip) must never leave this device.
         if (Build.VERSION.SDK_INT >= 33 &&
             clip.description?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true
         ) {
@@ -59,19 +71,53 @@ object ClipboardIo {
             return false
         }
 
-        val text = clip.getItemAt(0)?.coerceToText(ctx)?.toString()
         val marker = clip.description?.extras?.getString(EXTRA_MARKER)
-        NativeBridge.nativePushClipboard(text, marker, true)
+        val item = clip.getItemAt(0)
+        val mime = clip.description?.getMimeType(0) ?: ""
+        val uri = item?.uri
+
+        if (uri != null && mime.startsWith("image/")) {
+            val png = cacheImageFromUri(ctx, uri)
+            if (png != null) {
+                // A path, not a byte array: a screenshot is several MB and this runs on every read.
+                NativeBridge.nativePushClipboardImage(png.absolutePath, marker)
+                return true
+            }
+            // Undecodable: report "could not read" rather than an empty clipboard, which other
+            // devices would apply as a deletion.
+            NativeBridge.nativePushClipboard(null, null, false)
+            return false
+        }
+
+        NativeBridge.nativePushClipboard(item?.coerceToText(ctx)?.toString(), marker, true)
         return true
+    }
+
+    /** Decode a clipboard image URI into a PNG in app cache. Null if it cannot be read. */
+    private fun cacheImageFromUri(ctx: Context, uri: Uri): File? = try {
+        val out = File(cacheDir(ctx), "outgoing.png")
+        ctx.contentResolver.openInputStream(uri).use { input ->
+            val bmp = BitmapFactory.decodeStream(input)
+            if (bmp == null) {
+                null
+            } else {
+                // PNG because that is the wire format. The engine fingerprints DECODED pixels,
+                // so re-encoding here cannot break the loop guard.
+                FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                out
+            }
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "reading clipboard image failed: ${e.message}")
+        null
     }
 
     /**
      * Put text the user shared onto the real clipboard, then report it.
      *
      * Shared text must become the actual clipboard content, not just a value handed to the
-     * engine: the app re-reads the OS clipboard while it is open, so anything that exists only
-     * inside the engine gets overwritten by the next read a second later — the share would
-     * appear to send and then silently lose to the clipboard's real contents.
+     * engine: the app re-reads the OS clipboard while open, so anything living only inside the
+     * engine is overwritten by the next read a second later and the share silently loses.
      */
     fun shareText(ctx: Context, text: String): Boolean = try {
         cm(ctx).setPrimaryClip(ClipData.newPlainText("clipsync", text))
@@ -87,14 +133,16 @@ object ClipboardIo {
     /**
      * Drain one queued write from the engine onto the real clipboard.
      *
-     * Whether this is allowed from a background service is exactly one of the things this app
-     * measures on-device; [onResult] reports it so the caller can log the answer instead of
-     * assuming one. On failure nothing is confirmed to the engine, so it does not record the
-     * content as current and a later retry still applies it.
+     * Whether a background app may write at all is measured on-device rather than assumed, so
+     * [onResult] reports the outcome. On failure nothing is confirmed to the engine, which
+     * therefore does not record the content as current and will re-apply it later.
      *
      * @return true if something was written.
      */
-    fun drainPendingWrite(ctx: Context, onResult: (ok: Boolean, detail: String) -> Unit = { _, _ -> }): Boolean {
+    fun drainPendingWrite(
+        ctx: Context,
+        onResult: (ok: Boolean, detail: String) -> Unit = { _, _ -> }
+    ): Boolean {
         val json = NativeBridge.nativeTakePendingWrite() ?: return false
         val obj = try {
             org.json.JSONObject(json)
@@ -102,13 +150,16 @@ object ClipboardIo {
             Log.w(TAG, "bad pending write: $json")
             return false
         }
-        val text = obj.optString("text")
         val marker = obj.optString("marker")
-        val sensitive = obj.optBoolean("sensitive")
+        if (obj.optString("kind", "text") == "image") {
+            return writeImageClip(ctx, obj.optString("path"), marker, onResult)
+        }
 
+        val text = obj.optString("text")
+        val sensitive = obj.optBoolean("sensitive")
         return try {
             val clip = ClipData.newPlainText("clipsync", text)
-            val extras = PersistableBundle().apply {
+            clip.description.extras = PersistableBundle().apply {
                 putString(EXTRA_MARKER, marker)
                 // The pair code carries the E2EE group_key: flag it so neither clipboard history
                 // nor another clipboard manager keeps a copy.
@@ -116,7 +167,6 @@ object ClipboardIo {
                     putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
                 }
             }
-            clip.description.extras = extras
             cm(ctx).setPrimaryClip(clip)
             NativeBridge.nativeConfirmWrite(text, marker)
             onResult(true, "wrote ${text.length} chars")
@@ -127,5 +177,34 @@ object ClipboardIo {
             onResult(false, e.message ?: e.javaClass.simpleName)
             false
         }
+    }
+
+    /**
+     * Put an image on the clipboard. Android takes a content:// URI, never bytes, so the engine's
+     * spilled PNG is published through the FileProvider and the clip carries a read grant.
+     */
+    private fun writeImageClip(
+        ctx: Context,
+        path: String,
+        marker: String,
+        onResult: (Boolean, String) -> Unit
+    ): Boolean = try {
+        val file = File(path)
+        val uri = FileProvider.getUriForFile(ctx, AUTHORITY, file)
+        val clip = ClipData.newUri(ctx.contentResolver, "clipsync", uri)
+        clip.description.extras = PersistableBundle().apply { putString(EXTRA_MARKER, marker) }
+        cm(ctx).setPrimaryClip(clip)
+        // The grant must be explicit, or the pasting app receives a URI it cannot open — which
+        // presents as a corrupt image rather than as a permissions problem.
+        ctx.grantUriPermission("android", uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        // Confirm with empty text: the engine only needs to know the write landed and under which
+        // marker, so the echo it observes next is recognised as ours.
+        NativeBridge.nativeConfirmWrite("", marker)
+        onResult(true, "image ${file.length()} bytes")
+        true
+    } catch (e: Exception) {
+        Log.w(TAG, "clipboard image write failed: ${e.message}")
+        onResult(false, e.message ?: e.javaClass.simpleName)
+        false
     }
 }

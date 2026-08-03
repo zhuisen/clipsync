@@ -36,6 +36,24 @@ object ConfigStore {
         File(ctx.filesDir, HIDDEN).delete()
     }
 
+    /**
+     * Persist a settings toggle into config.json as well as applying it to the running engine.
+     *
+     * Without this the 设置 switches only reach the live engine and are lost on restart — the
+     * user flips 同步图片 on, restarts, and images silently stop arriving again with nothing to
+     * indicate why.
+     */
+    fun setFlag(ctx: Context, key: String, value: Any) {
+        val cur = load(ctx) ?: return
+        val obj = try {
+            org.json.JSONObject(cur)
+        } catch (e: Exception) {
+            return
+        }
+        obj.put(key, value)
+        save(ctx, obj.toString())
+    }
+
     // ---- locally hidden devices -------------------------------------------------------
     //
     // The relay's roster accumulates every device id that ever connected and only forgets on a

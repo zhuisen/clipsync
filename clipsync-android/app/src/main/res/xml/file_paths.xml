@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- The engine spills incoming clipboard images under filesDir/clipcache (it is handed
+         filesDir at startup, the same place the watermark lives), so THAT is the root the
+         provider must expose. Declaring only cache-path made every image write fail with
+         "Failed to find configured root" — the file existed, the provider just could not see it.
+         Both roots are listed because outgoing images are staged in cacheDir. -->
+    <files-path name="clipimages" path="clipcache/" />
+    <cache-path name="clipcache" path="clipcache/" />
+</paths>

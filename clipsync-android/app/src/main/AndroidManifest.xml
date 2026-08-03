@@ -42,6 +42,19 @@
             </intent-filter>
         </activity>
 
+        <!-- Android's clipboard takes a content:// URI for images, never raw bytes, so incoming
+             images are published through this provider. Not exported: access is granted per-clip
+             via FLAG_GRANT_READ_URI_PERMISSION. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.clipsync.android.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <service
             android:name=".SyncService"
             android:exported="false"

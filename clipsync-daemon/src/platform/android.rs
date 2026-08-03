@@ -29,6 +29,10 @@ use super::{ClipSnapshot, Clipboard, WriteOutcome};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingWrite {
     pub text: String,
+    /// PNG bytes when the engine wants an IMAGE on the clipboard. Android cannot accept raw
+    /// image bytes in a clip — it needs a content:// URI — so the JNI layer spills these to a
+    /// file and Kotlin publishes it through a FileProvider.
+    pub image: Option<Vec<u8>>,
     /// App-private marker travelling with the write so the echo we later observe is recognised
     /// as our own (the loop guard's fast path; content fingerprints still back it up if Android
     /// drops the extras).
@@ -41,6 +45,8 @@ pub struct PendingWrite {
 #[derive(Default)]
 struct State {
     observed: Option<String>,
+    /// PNG of the image currently on the clipboard, when it holds one.
+    observed_image: Option<Vec<u8>>,
     read_ok: bool,
     observed_marker: Option<[u8; 16]>,
     pending: Option<PendingWrite>,
@@ -72,6 +78,21 @@ impl AndroidClipboard {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Kotlin reports an IMAGE read from the clipboard (PNG bytes).
+    pub fn push_observed_image(&self, png: Vec<u8>, marker: Option<[u8; 16]>) {
+        let mut st = self.lock();
+        st.read_ok = true;
+        st.primed = true;
+        let changed = st.observed_image.as_deref() != Some(png.as_slice());
+        st.observed_image = Some(png);
+        st.observed = None; // a clipboard holds one thing; an image replaces any text
+        st.observed_marker = marker;
+        drop(st);
+        if changed {
+            self.change.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     /// Kotlin reports what it read. `text == None` with `read_ok == false` is the normal
     /// background case ("could not read"), which must NOT be confused with "clipboard is empty".
     pub fn push_observed(&self, text: Option<String>, marker: Option<[u8; 16]>, read_ok: bool) {
@@ -81,6 +102,7 @@ impl AndroidClipboard {
             return; // keep the last known content; the engine will retry
         }
         st.primed = true;
+        st.observed_image = None; // text replaces any image, same one-slot rule
         let changed = st.observed.as_deref() != text.as_deref();
         st.observed = text;
         st.observed_marker = marker;
@@ -114,7 +136,7 @@ impl AndroidClipboard {
     fn queue(&self, text: &str, marker: [u8; 16], sensitive: bool) {
         // A clipboard holds one thing: a newer write replaces an unconsumed older one.
         self.lock().pending =
-            Some(PendingWrite { text: text.to_string(), marker, sensitive });
+            Some(PendingWrite { text: text.to_string(), image: None, marker, sensitive });
     }
 }
 
@@ -129,7 +151,7 @@ impl Clipboard for AndroidClipboard {
             read_ok: st.read_ok,
             change_count: self.change.load(Ordering::SeqCst),
             text: st.observed.clone(),
-            image: None, // v1 syncs text on Android; files/images ride the stash
+            image: st.observed_image.clone(),
             rtf: None,
             // EXTRA_IS_SENSITIVE is inspected on the Kotlin side, which then simply does not
             // report the clip at all — anything reaching here is already non-sensitive.
@@ -151,6 +173,21 @@ impl Clipboard for AndroidClipboard {
         // Queued, NOT yet on the OS clipboard, so report the CURRENT counter: the engine records
         // `last_change` from this, and claiming a bump that has not happened would make the real
         // observation that follows look like somebody else's copy.
+        WriteOutcome::Written(now)
+    }
+
+    fn write_image(&self, png: &[u8], write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
+        // Same CAS contract as text: never clobber a copy that landed while we were deciding.
+        let now = self.change.load(Ordering::SeqCst);
+        if now != expected_change {
+            return WriteOutcome::Abandoned;
+        }
+        self.lock().pending = Some(PendingWrite {
+            text: String::new(),
+            image: Some(png.to_vec()),
+            marker: write_token,
+            sensitive: false,
+        });
         WriteOutcome::Written(now)
     }
 
@@ -250,6 +287,37 @@ mod tests {
         c.confirm_write("x", [3u8; 16]);
         assert!(c.change_count() > before, "confirmation is");
         assert_eq!(c.snapshot().our_marker, Some([3u8; 16]), "echo must be recognisable as ours");
+    }
+
+    #[test]
+    fn image_write_queues_png_and_respects_cas() {
+        let c = AndroidClipboard::new();
+        let m = [5u8; 16];
+        assert!(matches!(c.write_image(b"\x89PNGfake", m, c.change_count()), WriteOutcome::Written(_)));
+        let w = c.take_pending_write().expect("image must be queued for Kotlin");
+        assert_eq!(w.image.as_deref(), Some(&b"\x89PNGfake"[..]));
+        assert_eq!(w.marker, m);
+
+        // A copy that lands first must not be clobbered.
+        c.push_observed(Some("user copied".into()), None, true);
+        assert_eq!(c.write_image(b"x", m, 0), WriteOutcome::Abandoned);
+    }
+
+    /// A clipboard holds ONE thing: observing an image must clear remembered text and vice
+    /// versa, or the engine would see both and could broadcast the stale one.
+    #[test]
+    fn image_and_text_observations_replace_each_other() {
+        let c = AndroidClipboard::new();
+        c.push_observed(Some("hello".into()), None, true);
+        c.push_observed_image(b"\x89PNGa".to_vec(), None);
+        let snap = c.snapshot();
+        assert!(snap.text.is_none(), "image must clear remembered text");
+        assert_eq!(snap.image.as_deref(), Some(&b"\x89PNGa"[..]));
+
+        c.push_observed(Some("world".into()), None, true);
+        let snap2 = c.snapshot();
+        assert_eq!(snap2.text.as_deref(), Some("world"));
+        assert!(snap2.image.is_none(), "text must clear remembered image");
     }
 
     /// The pair code carries the group_key: it must be flagged sensitive so Kotlin can set

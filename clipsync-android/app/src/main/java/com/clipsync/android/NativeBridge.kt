@@ -101,4 +101,10 @@ object NativeBridge {
 
     /** `{"state":"idle|waiting|paired|failed","code":..,"error":..}` */
     external fun nativePairHostState(): String
+
+    /**
+     * Report an IMAGE read from the clipboard, handed over as a file path — a screenshot is
+     * several MB and copying that through JNI on every observation would be paid on every poll.
+     */
+    external fun nativePushClipboardImage(pngPath: String, markerHex: String?)
 }

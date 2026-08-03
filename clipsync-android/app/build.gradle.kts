@@ -50,4 +50,6 @@ android {
 
 dependencies {
     implementation("androidx.annotation:annotation:1.9.1")
+    // FileProvider — the only supported way to put an image on Android's clipboard.
+    implementation("androidx.core:core:1.15.0")
 }
