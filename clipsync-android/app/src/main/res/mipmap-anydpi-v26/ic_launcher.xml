@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Without this file Android treats the PNG mipmaps as a LEGACY icon: the launcher shrinks them and
+  drops them onto a system-drawn white circle. That white ring is not our icon — it is the platform
+  saying "this app never declared an adaptive one".
+-->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
+</adaptive-icon>

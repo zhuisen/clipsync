@@ -103,6 +103,16 @@ Pixel 10a / Android 17 上跑通并逐项真机验收（不是"单测绿"）：
 1. ★ **`startForegroundService()` 是一个承诺**：调用方必须在 ~5s 内 `startForeground()`，否则系统抛 `ForegroundServiceDidNotStartInTimeException` 杀进程。后台运行=关时我们故意不调 `startForeground` → **启动方式必须同时改成 `startService`**。现由 `SyncService.launch()` 统一按同一个 flag 决策，两处决定不许分开写。
 2. ★ **分享 intent 的 URI 授权随 activity 结束就失效**：`ShareReceiverActivity` 把 URI 转交给 service 再读，必然 `has no access`。正解是**趁 activity 还活着就把字节读进缓存**，下游一律只传路径。
 
+### 图标：没有 adaptive icon = 白圈（2026-08-03）
+
+★ 只放传统 PNG mipmap，Android 8+ 会把它当 **legacy icon**：启动器缩小它、垫在一个**系统生成的白色圆底**上。那个白圈不是我们的图标，是平台在说「这个 app 没声明自适应图标」。正解是 `mipmap-anydpi-v26/ic_launcher.xml` 三层（background / foreground / monochrome）。
+
+几何是这件事的全部难点：圆形遮罩只保证 108dp 画布中心 **72dp（半径 36）**可见，而圆角矩形最宽在中部，**约束点是它的四角**——板子横跨 x 36..72 时纵向最多到 y≈78，我第一版写到 87 就被切掉了上下两头（大尺寸下肉眼可见）。现版全部收在半径 32 内，留出可见余量。
+
+单色层（主题化图标）**在设备上没法直接触发**（要启动器开主题化图标），验证办法是临时把 `<foreground>` 指向单色 drawable 构建一次、截图、再改回来——`evenOdd` 挖空写错的话它会渲染成一坨黑块。
+
+常驻通知的小图标同批从系统自带的 `ic_menu_share` 换成 `ic_notification`（同一个 clip 字形）。注意它与 `ic_clipboard` 是两个文件：后者给导航栏用、烘了白色 tint，而状态栏只取 alpha 自己上色。
+
 > 测试口径提醒：`adb shell am start --grant-read-uri-permission` **伪造不出真实 share 授权**（shell 不是授权源），推到 `/sdcard/Android/data/<pkg>/files/` 的文件也因 FUSE 属主是 `shell` 而 EACCES。要验分享路径**只能走真实系统分享面板**（不带 `-n` 让系统弹选择器，再点 Clipsync）。
 
 ## 5. 必须在真机 spike 验证的未知项（不要当既定事实用）

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The adaptive icon's background layer: the desktop icon's blue, edge to edge.
+
+  It must fill the whole 108dp canvas. A layer with its own rounded corners or padding would be
+  composited INSIDE the launcher's mask and read as a small badge floating on white — which is
+  exactly what a legacy icon looks like, and what this replaces.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0" android:startY="0"
+                android:endX="108" android:endY="108"
+                android:type="linear">
+                <item android:color="#FF5EA0FF" android:offset="0" />
+                <item android:color="#FF2F63EE" android:offset="0.55" />
+                <item android:color="#FF2B45D9" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

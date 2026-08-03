@@ -282,7 +282,7 @@ class SyncService : Service() {
         )
         val b = Notification.Builder(this, CHANNEL)
             .setContentTitle(title)
-            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentIntent(open)
             .setOngoing(true)
             // The manual half of "auto-receive + manual-send": one tap ships what is on this
