@@ -345,6 +345,21 @@ object Sections {
         }
     }
 
+    /**
+     * The APK's own version — the number on the release the user installed.
+     *
+     * This used to show the native crate's CARGO_PKG_VERSION, which nobody ever bumped: the label
+     * read "引擎版本 0.1.0" on a device running 0.9.0, which is worse than showing nothing because
+     * it looks like the update did not take. Read from the package manager so it cannot drift from
+     * what was actually installed.
+     */
+    private fun appVersion(ctx: Context): String = try {
+        @Suppress("DEPRECATION")
+        ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?"
+    } catch (e: Exception) {
+        "?"
+    }
+
     /** 同步 / 存储 / 关于, matching the desktop's settings sections that apply on a phone. */
     fun settings(act: Activity, into: LinearLayout, onChanged: () -> Unit) {
         val f = try {
@@ -447,7 +462,7 @@ object Sections {
         }.also { it.layoutParams = Ui.rowParams(act, 8) })
 
         into.addView(sectionLabel(act, "关于"))
-        into.addView(infoRow(act, "引擎版本", f.optString("version", "?")))
+        into.addView(infoRow(act, "版本", appVersion(act)))
         into.addView(infoRow(act, "端到端加密", "XChaCha20-Poly1305"))
         into.addView(
             Ui.text(act, "手机 → 其他设备需要手势（分享菜单 / 快捷设置磁贴 / 本页按钮）：" +
