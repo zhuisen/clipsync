@@ -1,6 +1,6 @@
 # Clipsync 架构
 
-> 当前状态文档（v0.8.0）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
+> 当前状态文档（v0.9.0）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
 > 设计/研究的历史记录见 `docs/` 下其它时点性文件（`architecture_decision_3way_*` 等）。
 
 ## 总体形态
@@ -134,6 +134,20 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 - **收**：`nativeStashList` 列出，`nativeStashSave` 先写 app 私有目录，再由 Kotlin 经 **MediaStore** 发布到「下载」。★ Android 11 起 app 不能按路径在公共下载目录建文件，`std::fs::write` 会**报成功但什么都没有**——这正是早期"显示已保存、实际没下载"的真因。
 - **发**：`nativeStashAdd(path, name, mime)` —— 传**路径**，由 Rust 自己读盘。走 Java 字节数组等于把整个文件放上 JVM 堆（上限远低于设备内存）再原样交回 native，没有意义。
 - 入口两个：app 内「添加文件」（`ACTION_OPEN_DOCUMENT`）与系统分享菜单的 `*/*` 过滤器。两者都在 **activity 存活期间**就把字节拷进 app 缓存——picked/shared URI 的读取授权随 activity 结束失效，交给 service 稍后再读必然 `has no access`。
+
+### 桌面微件（v0.9.0）
+
+两个，回答不同的问题：**快速粘贴 2×2**（我刚才复制了什么 → 点一下进剪贴板）· **状态与操作 4×2**（同步正常吗 + 把这台的内容发出去）。结构照抄系统自家微件的语法：**强调色药丸压在中性色子块之上**，和 Gemini 微件同构。
+
+- **配色走系统 token，不写死**（`values-v31/colors.xml`）。从用户主屏采到的每个颜色都精确等于一个 Material You token，所以微件跟着壁纸重新取色，和主屏其余部分同步变化——**这种"跟着变"才是 Pixel 观感的本体**，不是某个特定的绿。
+- ★ **强调色在 `accent3`，不是 `accent1`**。实测某壁纸下 `accent1_800` = `#29322F`，与其身后的容器几乎同色，药丸会渲染成"一块略深的方块"；`accent3_700` = `#3C4B2F` 才是系统微件用于此处的色。**"哪一族强调色"不可互换，改之前先在真机 dump 调色板。**
+- **三行写死，不用 ListView**。三条就是这个微件的全部，用 adapter 只会换来一个 API 31+ 分支和一套 template/fill-in。行必须 `wrap_content`：用 `layout_weight` 会让两条内容被撑满三条的空间，看着像半空的微件。
+- **微件从不调用引擎**，只读一个小缓存文件——它必须在重启后、启动器重启时、以及服务被主动停掉时都能画出来。服务负责写缓存，且**只在真的放了微件时**每 2s 写一次，否则就是白白把整个历史序列化给没人看。
+
+★ **两处"按钮看着能用、其实什么都没做"，都是量出来的**：
+1. **微件点击不给窗口焦点**，而 Android 10+ 对无焦点的应用 `getPrimaryClip()` 返回 null → 推送块实测恒为 `readOk=false`。读取必须发生在一个短暂持有焦点的透明 Activity 里（`PushActivity`）。**常驻通知的推送按钮是同一个毛病**。
+2. **「后台运行」关闭时，微件点击不能起普通后台服务** → 实测 `service start refused: app is in background`。官方那条微件豁免覆盖的是 `startForegroundService`，而一个关掉了后台同步的应用本就不该去起前台服务。正解是经同一个 Activity 跳板——**前台 Activity 起服务永远合法**。
+3. 附带：`PendingIntent.getActivity` 只带 `NEW_TASK` 时，若任务已存在则系统只把它切到前台、**新 intent 根本不投递**（onCreate / onNewIntent 都不走），extra 被静默丢弃。需要 `SINGLE_TOP` + `onNewIntent`。
 
 ### 与桌面端的 UI 关系
 

@@ -13,8 +13,8 @@ android {
         // i.e. the rule this app is designed around. Below it the design would be different.
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.8.0"
+        versionCode = 3
+        versionName = "0.9.0"
         // Only the ABI we build the engine for; adding more means building more .so files.
         ndk { abiFilters += "arm64-v8a" }
     }
