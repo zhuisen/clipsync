@@ -217,13 +217,7 @@ class SyncService : Service() {
                 val fp = intent.getStringExtra(EXTRA_FP)
                 if (!fp.isNullOrBlank()) {
                     if (!running) startEngine()
-                    if (running) {
-                        // The user asked for this one explicitly, so it must land even with
-                        // 自动写入剪贴板 off — otherwise tapping the widget would do nothing.
-                        userRequestedCopy = true
-                        val ok = NativeBridge.nativeCopyItem(fp)
-                        Log.i(TAG, "widget copy = $ok")
-                    }
+                    if (running) copyByFingerprint(fp, tries = 12)
                 }
             }
             ACTION_PUSH_CLIPBOARD -> {
@@ -235,6 +229,31 @@ class SyncService : Service() {
         }
         if (!running) startEngine()
         return START_STICKY
+    }
+
+    /**
+     * Put a history entry on the clipboard, retrying briefly.
+     *
+     * The engine loads its history asynchronously, so a widget tap that had to START the engine
+     * first arrives before there is anything to look up — measured on a Pixel 10a:
+     * `engine start = true` and `widget copy = false` three milliseconds apart, with 后台运行 off.
+     *
+     * Retrying is the honest fix. The tempting alternative — carrying the text in the widget's
+     * PendingIntent — would paste the widget's TRUNCATED preview instead of the real clip.
+     */
+    private fun copyByFingerprint(fp: String, tries: Int) {
+        // Set before the attempt: the pump may run in between, and with 自动写入剪贴板 off it
+        // skips draining unless this is set. A spare true costs one no-op drain.
+        userRequestedCopy = true
+        if (NativeBridge.nativeCopyItem(fp)) {
+            Log.i(TAG, "widget copy = true")
+            return
+        }
+        if (tries <= 0) {
+            Log.w(TAG, "widget copy failed: engine has no entry for that clip")
+            return
+        }
+        handler.postDelayed({ copyByFingerprint(fp, tries - 1) }, 250)
     }
 
     private fun startEngine() {
@@ -295,6 +314,9 @@ class SyncService : Service() {
             userRequestedCopy = false
             // Every 2s, and only when a widget is actually on a home screen — otherwise this
             // serialises the whole history for nobody.
+            // Android kills backgrounded processes without warning, and nativeStop only covers
+            // the orderly exit, so flush on a slow cadence too.
+            if (tick % 75 == 0) NativeBridge.nativeSaveHistory()
             if (++tick % 5 == 0 && WidgetData.isPlaced(this@SyncService)) {
                 try {
                     val st = JSONObject(NativeBridge.nativeStatus())

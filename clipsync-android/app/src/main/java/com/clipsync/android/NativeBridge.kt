@@ -87,6 +87,9 @@ object NativeBridge {
     external fun nativeStashSave(id: String, destPath: String): Boolean
 
     /** Put a file into the stash. Rust reads the path itself, so no file ever lands on the JVM heap. */
+    /** Flush clipboard history to disk without stopping the engine. */
+    external fun nativeSaveHistory()
+
     external fun nativeStashAdd(path: String, name: String, mime: String): Boolean
 
     /** Drop a stash item locally (same semantics as the desktop's delete). */

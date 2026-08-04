@@ -33,6 +33,8 @@ struct Engine {
     /// App-private cache dir: incoming images are spilled here because Android's clipboard takes
     /// a content:// URI, not bytes, and a multi-MB JNI byte array per clip is a bad trade.
     cache_dir: std::path::PathBuf,
+    /// Where history.json lives. Written on stop and on demand — see `nativeSaveHistory`.
+    history_path: std::path::PathBuf,
     /// Commands into the running engine (add / delete stash). Unbounded, so a send from the JVM
     /// thread never blocks it.
     cmd_tx: sync::CmdTx,
@@ -158,7 +160,14 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStart(
 
     let clipboard = Arc::new(AndroidClipboard::new());
     let devices: sync::Devices = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let history: sync::History = Arc::new(std::sync::Mutex::new(Vec::new()));
+    // ★ Loaded from disk, not started empty. Android stops the engine far more often than the
+    // desktop does — with 后台运行 off it stops every time the user leaves the app — and an
+    // in-memory-only history meant the list was wiped on every one of those. It also broke the
+    // widget: its cache persists, so a tap referred to a fingerprint the fresh engine had never
+    // seen ("engine has no entry for that clip").
+    let history_path = std::path::PathBuf::from(&dir).join("history.json");
+    let history: sync::History =
+        Arc::new(std::sync::Mutex::new(sync::load_history(&history_path)));
     // Wire the stash: it was passed as None, which silently disabled the whole shared-files
     // feature on Android — items arrived at the relay and were dropped on the floor here.
     let stash: sync::Stash = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -189,6 +198,7 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStart(
     *guard = Some(Engine {
         clipboard, devices, history, stash, flags, cmd_tx,
         cache_dir: std::path::PathBuf::from(&dir).join("clipcache"),
+        history_path,
         runtime: Some(runtime),
     });
     JNI_TRUE
@@ -202,11 +212,33 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStop(
 ) {
     let mut guard = slot().lock().unwrap_or_else(|p| p.into_inner());
     if let Some(mut e) = guard.take() {
+        // Persist BEFORE tearing down: on Android this path runs every time the user leaves the
+        // app with background sync off, so it is the normal way the engine ends, not an edge case.
+        if let Ok(h) = e.history.lock() {
+            sync::save_history(&e.history_path, &h);
+        }
         if let Some(rt) = e.runtime.take() {
             // Don't block the calling (often main) thread on in-flight tasks.
             rt.shutdown_background();
         }
     }
+}
+
+/// Flush history to disk without stopping the engine.
+///
+/// Called on a slow cadence and when the app goes to background: `nativeStop` covers the orderly
+/// exit, but Android kills backgrounded processes without warning and everything since the last
+/// write would be lost.
+#[no_mangle]
+pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeSaveHistory(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    with_engine(|e| {
+        if let Ok(h) = e.history.lock() {
+            sync::save_history(&e.history_path, &h);
+        }
+    });
 }
 
 /// Kotlin reports a clipboard read. `text` may be null; `read_ok=false` means "could not read"

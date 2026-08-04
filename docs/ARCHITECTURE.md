@@ -144,6 +144,8 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 - **三行写死，不用 ListView**。三条就是这个微件的全部，用 adapter 只会换来一个 API 31+ 分支和一套 template/fill-in。行必须 `wrap_content`：用 `layout_weight` 会让两条内容被撑满三条的空间，看着像半空的微件。
 - **微件从不调用引擎**，只读一个小缓存文件——它必须在重启后、启动器重启时、以及服务被主动停掉时都能画出来。服务负责写缓存，且**只在真的放了微件时**每 2s 写一次，否则就是白白把整个历史序列化给没人看。
 
+★ **剪贴板历史必须落盘**（`nativeStart` 里 `sync::load_history`，`nativeStop` / 定时 / 退到后台时 `save_history`）。Android 停引擎远比桌面频繁——「后台运行」关掉时**每次离开 app 都会停**——而 JNI 侧原来是 `Vec::new()`，从不加载也从不保存，于是历史每次都被清空。微件把它暴露出来：微件缓存落了盘、引擎历史没落盘，点一下就是 `engine has no entry for that clip`。
+
 ★ **两处"按钮看着能用、其实什么都没做"，都是量出来的**：
 1. **微件点击不给窗口焦点**，而 Android 10+ 对无焦点的应用 `getPrimaryClip()` 返回 null → 推送块实测恒为 `readOk=false`。读取必须发生在一个短暂持有焦点的透明 Activity 里（`PushActivity`）。**常驻通知的推送按钮是同一个毛病**。
 2. **「后台运行」关闭时，微件点击不能起普通后台服务** → 实测 `service start refused: app is in background`。官方那条微件豁免覆盖的是 `startForegroundService`，而一个关掉了后台同步的应用本就不该去起前台服务。正解是经同一个 Activity 跳板——**前台 Activity 起服务永远合法**。
