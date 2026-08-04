@@ -353,6 +353,17 @@ object Sections {
             JSONObject()
         }
 
+        into.addView(sectionLabel(act, "桌面微件"))
+        for ((title, sub, cls) in listOf(
+            Triple("快速粘贴 2×2", "最近 3 条，点一下即进剪贴板", PasteWidget::class.java),
+            Triple("状态与操作 4×2", "同步状态 + 推送剪贴板 / 收纳箱", StatusWidget::class.java)
+        )) {
+            into.addView(actionRow(act, title, sub) {
+                val ok = WidgetData.requestPin(act, cls)
+                if (!ok) Toast.makeText(act, "当前启动器不支持一键添加，请长按桌面手动添加", Toast.LENGTH_LONG).show()
+            })
+        }
+
         into.addView(sectionLabel(act, "接收方式"))
         into.addView(toggleRow(act, "后台运行",
             "关闭后不常驻、不耗电，只在打开本应用时同步",
@@ -488,6 +499,25 @@ object Sections {
             addView(View(ctx).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
             addView(Ui.text(ctx, value, 13f, Ui.TEXT_SUB))
         }
+
+    /** A tappable row shaped like [toggleRow], with an affordance instead of a switch. */
+    private fun actionRow(
+        ctx: Context, label: String, sub: String, onTap: () -> Unit
+    ): LinearLayout = LinearLayout(ctx).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        background = Ui.card(ctx, 0xFF13171F.toInt(), Ui.CARD_BORDER)
+        val p = Ui.dp(ctx, 12)
+        setPadding(p, p, p, p)
+        layoutParams = Ui.rowParams(ctx, 8)
+        val texts = Ui.column(ctx, 0).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(Ui.text(ctx, label, 14f, Ui.TEXT))
+        texts.addView(Ui.text(ctx, sub, 11.5f, Ui.TEXT_DIM).also { it.layoutParams = Ui.rowParams(ctx, 2) })
+        addView(texts)
+        addView(Ui.text(ctx, "添加", 13f, Ui.BLUE, bold = true))
+        setOnClickListener { onTap() }
+    }
 
     private fun toggleRow(
         ctx: Context, label: String, sub: String, on: Boolean, onToggle: (Boolean) -> Unit

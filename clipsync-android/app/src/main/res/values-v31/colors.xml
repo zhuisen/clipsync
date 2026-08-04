@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Material You. Every one of these was verified against the device rather than guessed: the colours
+  sampled from the user's own clock / weather / Gemini widgets each map EXACTLY to one of these
+  tokens, so the widget sits in the same palette as the rest of the home screen and re-tints with
+  the wallpaper along with it.
+
+  ★ The accent is accent3, not accent1. On this wallpaper accent1_800 is #29322F — all but identical
+  to the container behind it, so an accent1 pill renders as a slightly darker rectangle and reads as
+  a bug. accent3_700 is #3C4B2F, which is what the system's own widgets use for exactly this job.
+  "Which accent family" is not interchangeable; check it on a device before changing it.
+-->
+<resources>
+    <color name="w_bg">@android:color/system_accent2_800</color>       <!-- #2E312F 容器 -->
+    <color name="w_tile">@android:color/system_accent2_700</color>     <!-- #444845 子块 -->
+    <color name="w_accent">@android:color/system_accent3_700</color>   <!-- #3C4B2F 药丸 -->
+    <color name="w_on_accent">@android:color/system_accent3_100</color><!-- #D7E8C2 药丸文字 -->
+    <color name="w_text">@android:color/system_neutral1_100</color>    <!-- #E4E2E1 主文字 -->
+    <color name="w_text_2">@android:color/system_accent1_200</color>   <!-- #BFC9C3 次文字 -->
+    <color name="w_text_dim">@android:color/system_accent2_400</color> <!-- #8E918F 弱文字 -->
+</resources>

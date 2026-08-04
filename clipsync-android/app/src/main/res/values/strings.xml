@@ -1,9 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Clipsync</string>
+
     <!-- Shown in the launcher's widget picker. -->
-    <string name="widget_description">最近的剪贴板内容，点一下即可粘贴</string>
+    <string name="widget_paste_desc">最近复制的内容，点一下即进剪贴板</string>
+    <string name="widget_status_desc">同步状态，一键推送本机剪贴板</string>
+
     <string name="widget_loading">正在读取…</string>
-    <string name="widget_empty">还没有内容。复制点什么，或在其他设备上复制。</string>
-    <string name="widget_push">推送</string>
+    <string name="widget_empty">还没有内容</string>
+    <string name="widget_push_title">推送剪贴板</string>
+    <string name="widget_push_sub">把本机内容发出去</string>
+    <string name="widget_stash_title">收纳箱</string>
+    <string name="widget_stash_sub">查看共享文件</string>
 </resources>

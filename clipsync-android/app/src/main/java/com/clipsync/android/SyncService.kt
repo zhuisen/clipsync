@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -294,10 +295,15 @@ class SyncService : Service() {
             userRequestedCopy = false
             // Every 2s, and only when a widget is actually on a home screen — otherwise this
             // serialises the whole history for nobody.
-            if (++tick % 5 == 0 && ClipWidget.isPlaced(this@SyncService)) {
+            if (++tick % 5 == 0 && WidgetData.isPlaced(this@SyncService)) {
                 try {
-                    ClipWidget.refresh(
-                        this@SyncService, NativeBridge.nativeHistory(), widgetStatusLine()
+                    val st = JSONObject(NativeBridge.nativeStatus())
+                    WidgetData.refresh(
+                        this@SyncService,
+                        NativeBridge.nativeHistory(),
+                        widgetStatusLine(st),
+                        st.optInt("conn") == 2,
+                        JSONArray(NativeBridge.nativeStashList()).length()
                     )
                 } catch (e: Exception) {
                     Log.w(TAG, "widget refresh failed: ${e.message}")
@@ -317,8 +323,7 @@ class SyncService : Service() {
     }
 
     /** Same wording as the notification, so the two never disagree about the connection. */
-    private fun widgetStatusLine(): String = try {
-        val st = JSONObject(NativeBridge.nativeStatus())
+    private fun widgetStatusLine(st: JSONObject): String = try {
         when (st.optInt("conn")) {
             2 -> {
                 val devs = st.optJSONArray("devices")
@@ -371,9 +376,14 @@ class SyncService : Service() {
             )
         }
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val push = PendingIntent.getService(
+        // Same focus problem as the widget's push tile: a notification action gives the app no
+        // window focus, so a service-side clipboard read returns null. Route it through the
+        // activity that can actually hold focus.
+        val push = PendingIntent.getActivity(
             this, 1,
-            Intent(this, SyncService::class.java).setAction(ACTION_PUSH_CLIPBOARD), flags
+            Intent(this, PushActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION),
+            flags
         )
         val open = PendingIntent.getActivity(
             this, 2, Intent(this, MainActivity::class.java), flags

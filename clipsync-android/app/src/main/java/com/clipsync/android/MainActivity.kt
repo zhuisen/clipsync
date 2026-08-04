@@ -116,7 +116,28 @@ class MainActivity : Activity() {
             }.start()
         }
 
+        applyTabExtra()
+
         if (ConfigStore.isConfigured(this)) SyncService.start(this)
+    }
+
+    /**
+     * Honour the tab the launcher asked for (the status widget's 收纳箱 tile).
+     *
+     * Also called from [onNewIntent]: when the activity is already in the back stack, onCreate does
+     * NOT run again and `getIntent()` still returns the intent it was first started with, so a
+     * tab set only here would silently be ignored on every tap after the first.
+     */
+    private fun applyTabExtra() {
+        intent?.getStringExtra("tab")?.takeIf { it == "stash" }?.let { tab = it }
+    }
+
+    override fun onNewIntent(newIntent: Intent?) {
+        super.onNewIntent(newIntent)
+        setIntent(newIntent)
+        applyTabExtra()
+        renderNav()
+        renderSection()
     }
 
     // ---- layout ------------------------------------------------------------------------
@@ -357,6 +378,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        applyTabExtra()
+
         if (ConfigStore.isConfigured(this)) SyncService.start(this)
         renderNav()
         handler.post(refresh)
@@ -373,9 +396,14 @@ class MainActivity : Activity() {
      * next refresh — or forever, if 后台运行 is off and the service is about to be stopped below.
      */
     private fun refreshWidget() {
-        if (!ClipWidget.isPlaced(this)) return
+        if (!WidgetData.isPlaced(this)) return
         try {
-            ClipWidget.refresh(this, NativeBridge.nativeHistory(), statusTitle.text.toString())
+            val st = org.json.JSONObject(NativeBridge.nativeStatus())
+            WidgetData.refresh(
+                this, NativeBridge.nativeHistory(), statusTitle.text.toString(),
+                st.optInt("conn") == 2,
+                org.json.JSONArray(NativeBridge.nativeStashList()).length()
+            )
         } catch (e: Exception) {
             android.util.Log.w("clipsync", "widget refresh failed: ${e.message}")
         }

@@ -60,23 +60,36 @@
             </intent-filter>
         </activity>
 
-        <!-- Exported because the SYSTEM sends APPWIDGET_UPDATE to it. It handles nothing else. -->
-        <receiver
-            android:name=".ClipWidget"
-            android:exported="true">
+        <!-- Holds focus just long enough to read the clipboard; see PushActivity. Translucent
+             rather than NoDisplay because a window that never draws is a window that never gains
+             focus, which is the one thing this activity exists to have. -->
+        <activity
+            android:name=".PushActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleInstance"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Exported because the SYSTEM sends APPWIDGET_UPDATE to these. They handle nothing else. -->
+        <receiver android:name=".PasteWidget" android:exported="true">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
-                android:resource="@xml/clip_widget_info" />
+                android:resource="@xml/widget_paste_info" />
         </receiver>
 
-        <!-- Widget taps. NOT exported: these arrive via PendingIntent (which carries our own
-             identity), so nothing is lost, and "copy this clip" stays unreachable by other apps. -->
-        <receiver
-            android:name=".ClipWidgetAction"
-            android:exported="false" />
+        <receiver android:name=".StatusWidget" android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_status_info" />
+        </receiver>
+
 
         <!-- Android's clipboard takes a content:// URI for images, never raw bytes, so incoming
              images are published through this provider. Not exported: access is granted per-clip

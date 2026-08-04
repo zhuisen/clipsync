@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The launcher masks widgets to its own corner radius; matching it is what stops the widget
+     looking like a card sitting inside a widget. -->
+<resources>
+    <dimen name="w_radius">@android:dimen/system_app_widget_background_radius</dimen>
+    <dimen name="w_inner_radius">@android:dimen/system_app_widget_inner_radius</dimen>
+</resources>

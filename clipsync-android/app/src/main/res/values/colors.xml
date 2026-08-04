@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Fallback palette for API 29–30, sampled from a Pixel running Material You so the widget still
+  looks native there. The real values live in values-v31, where they come from the wallpaper.
+-->
+<resources>
+    <color name="w_bg">#E62E312F</color>
+    <color name="w_tile">#FF444845</color>
+    <color name="w_accent">#FF3C4B2F</color>
+    <color name="w_on_accent">#FFD7E8C2</color>
+    <color name="w_text">#FFE4E2E1</color>
+    <color name="w_text_2">#FFBFC9C3</color>
+    <color name="w_text_dim">#FF8E918F</color>
+</resources>
