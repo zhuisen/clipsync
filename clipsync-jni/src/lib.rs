@@ -441,7 +441,12 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, ()> {
 
 /// Relay rendezvous endpoint for SPAKE2 pairing. Must stay identical to DEFAULT_PAIR_URL in
 /// clipsync-tauri — a guest that dials a different rendezvous simply never meets its host.
-const PAIR_URL: &str = "wss://clip.43-160-245-214.sslip.io/pair";
+///
+/// ★ Unconditional, not a fallback: this is where pairing happens regardless of what is in
+/// config.json. So it survives a relay migration only if it is updated with one — the 2026-08-05
+/// move left it pointing at the old host, and pairing would have died the moment that host was
+/// switched off, long after everything else looked migrated.
+const PAIR_URL: &str = "wss://clip.doushutangmu.com/pair";
 
 /// Join a sync group with the SHORT code the desktop shows (e.g. `PX9M6-6SYCH9`, 2 min TTL).
 ///

@@ -1533,7 +1533,9 @@ fn import_pair_code(state: State<AppState>, code: String, device: Option<String>
 // same Caddy vhost the sync WS uses (wss, TLS) — the raw :9099 port is not exposed externally.
 // This is only the relay ADDRESS (public), NOT a secret: the pre-auth /pair mailbox needs no
 // token, and the real relay token is transferred inside the encrypted handshake.
-const DEFAULT_PAIR_URL: &str = "wss://clip.43-160-245-214.sslip.io/pair";
+// ★ Unconditional, not a fallback — see PAIR_URL in clipsync-jni. A relay migration MUST move
+// this too, or pairing keeps dialling a host that is about to be decommissioned.
+const DEFAULT_PAIR_URL: &str = "wss://clip.doushutangmu.com/pair";
 
 /// HOST: an already-configured device shows a one-time short code and, when a guest enters it,
 /// transfers its config (relay/account/token/group_key) over an X25519-handshake-encrypted

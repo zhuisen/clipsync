@@ -292,7 +292,7 @@ pub fn write_template(path: &Path) -> std::io::Result<()> {
     }
     let gk = crate::model::to_hex(&crate::crypto::random_bytes::<32>());
     let tmpl = FileConfig {
-        relay: Some("ws://203.0.113.20:9099/ws".to_string()),
+        relay: Some("wss://clip.doushutangmu.com/ws".to_string()),
         account: Some("me".to_string()),
         device: Some(hostname()),
         token: Some("<your-relay-token>".to_string()),
