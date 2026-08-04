@@ -60,6 +60,24 @@
             </intent-filter>
         </activity>
 
+        <!-- Exported because the SYSTEM sends APPWIDGET_UPDATE to it. It handles nothing else. -->
+        <receiver
+            android:name=".ClipWidget"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/clip_widget_info" />
+        </receiver>
+
+        <!-- Widget taps. NOT exported: these arrive via PendingIntent (which carries our own
+             identity), so nothing is lost, and "copy this clip" stays unreachable by other apps. -->
+        <receiver
+            android:name=".ClipWidgetAction"
+            android:exported="false" />
+
         <!-- Android's clipboard takes a content:// URI for images, never raw bytes, so incoming
              images are published through this provider. Not exported: access is granted per-clip
              via FLAG_GRANT_READ_URI_PERMISSION. -->

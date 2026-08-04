@@ -367,6 +367,20 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    /**
+     * Leaving the app is exactly when the user is about to look at the home screen, so leave the
+     * widget's cache fresh. Without this, adding a widget shows an empty one until the service's
+     * next refresh — or forever, if 后台运行 is off and the service is about to be stopped below.
+     */
+    private fun refreshWidget() {
+        if (!ClipWidget.isPlaced(this)) return
+        try {
+            ClipWidget.refresh(this, NativeBridge.nativeHistory(), statusTitle.text.toString())
+        } catch (e: Exception) {
+            android.util.Log.w("clipsync", "widget refresh failed: ${e.message}")
+        }
+    }
+
     override fun onStop() {
         // With background sync off, leaving the app must actually stop the engine — otherwise
         // "off" would only remove the notification while the connection kept draining battery,

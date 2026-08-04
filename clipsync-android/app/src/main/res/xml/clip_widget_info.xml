@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  updatePeriodMillis is 0 on purpose. The system clamps it to 30 minutes anyway, which is useless
+  for a clipboard, and the app already has a service that knows the instant history changes — it
+  pushes updates directly. Polling here would only cost battery to be half an hour stale.
+-->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:initialLayout="@layout/widget_clip"
+    android:previewLayout="@layout/widget_clip"
+    android:description="@string/widget_description"
+    android:updatePeriodMillis="0"
+    android:resizeMode="horizontal|vertical"
+    android:widgetCategory="home_screen"
+    android:minWidth="250dp"
+    android:minHeight="110dp"
+    android:minResizeWidth="180dp"
+    android:minResizeHeight="70dp"
+    android:targetCellWidth="4"
+    android:targetCellHeight="3" />

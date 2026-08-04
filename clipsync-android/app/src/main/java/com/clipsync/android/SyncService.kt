@@ -31,6 +31,7 @@ class SyncService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var running = false
     private var lastWriteOk: Boolean? = null
+    private var tick = 0
 
     companion object {
         private const val TAG = "clipsync"
@@ -40,6 +41,7 @@ class SyncService : Service() {
         const val ACTION_PUSH_TEXT = "com.clipsync.android.PUSH_TEXT"
         const val ACTION_PUSH_IMAGE = "com.clipsync.android.PUSH_IMAGE"
         const val ACTION_PUSH_FILE = "com.clipsync.android.PUSH_FILE"
+        const val ACTION_COPY_FP = "com.clipsync.android.COPY_FP"
         const val ACTION_RESTART = "com.clipsync.android.RESTART"
         const val ACTION_STOP = "com.clipsync.android.STOP"
         private const val EXTRA_TEXT = "text"
@@ -47,6 +49,7 @@ class SyncService : Service() {
         private const val EXTRA_FILE = "file"
         private const val EXTRA_NAME = "name"
         private const val EXTRA_MIME = "mime"
+        private const val EXTRA_FP = "fp"
 
         /**
          * Set when the user taps a history entry. With 自动写入剪贴板 off the pump leaves queued
@@ -97,6 +100,22 @@ class SyncService : Service() {
          */
         fun restart(ctx: Context) =
             launch(ctx, Intent(ctx, SyncService::class.java).setAction(ACTION_RESTART))
+
+        /**
+         * Put a history entry on the clipboard, identified by fingerprint. Used by the widget.
+         *
+         * A fingerprint, not a list index: an index names a different clip the moment history
+         * changes, and the widget's copy of the list is by definition a snapshot.
+         */
+        fun copyByFingerprint(ctx: Context, fp: String) = launch(
+            ctx,
+            Intent(ctx, SyncService::class.java).setAction(ACTION_COPY_FP).putExtra(EXTRA_FP, fp)
+        )
+
+        /** Read this phone's clipboard and ship it — the widget's 推送 button. */
+        fun pushClipboard(ctx: Context) = launch(
+            ctx, Intent(ctx, SyncService::class.java).setAction(ACTION_PUSH_CLIPBOARD)
+        )
 
         /** Ship a piece of text (share sheet) through the engine, starting it first if needed. */
         fun pushText(ctx: Context, text: String) = launch(
@@ -193,6 +212,19 @@ class SyncService : Service() {
                     }
                 }
             }
+            ACTION_COPY_FP -> {
+                val fp = intent.getStringExtra(EXTRA_FP)
+                if (!fp.isNullOrBlank()) {
+                    if (!running) startEngine()
+                    if (running) {
+                        // The user asked for this one explicitly, so it must land even with
+                        // 自动写入剪贴板 off — otherwise tapping the widget would do nothing.
+                        userRequestedCopy = true
+                        val ok = NativeBridge.nativeCopyItem(fp)
+                        Log.i(TAG, "widget copy = $ok")
+                    }
+                }
+            }
             ACTION_PUSH_CLIPBOARD -> {
                 // A gesture just gave us a moment of focus — read now, while we can.
                 val ok = ClipboardIo.readAndPush(this)
@@ -260,6 +292,17 @@ class SyncService : Service() {
                 return
             }
             userRequestedCopy = false
+            // Every 2s, and only when a widget is actually on a home screen — otherwise this
+            // serialises the whole history for nobody.
+            if (++tick % 5 == 0 && ClipWidget.isPlaced(this@SyncService)) {
+                try {
+                    ClipWidget.refresh(
+                        this@SyncService, NativeBridge.nativeHistory(), widgetStatusLine()
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "widget refresh failed: ${e.message}")
+                }
+            }
             ClipboardIo.drainPendingWrite(this@SyncService) { ok, detail ->
                 if (lastWriteOk != ok) {
                     // The measurement that matters: does a background write actually land on
@@ -271,6 +314,25 @@ class SyncService : Service() {
             }
             handler.postDelayed(this, PUMP_MS)
         }
+    }
+
+    /** Same wording as the notification, so the two never disagree about the connection. */
+    private fun widgetStatusLine(): String = try {
+        val st = JSONObject(NativeBridge.nativeStatus())
+        when (st.optInt("conn")) {
+            2 -> {
+                val devs = st.optJSONArray("devices")
+                var online = 0
+                if (devs != null) for (i in 0 until devs.length()) {
+                    if (devs.getJSONObject(i).optBoolean("online")) online++
+                }
+                if (online > 1) "已同步 · $online 台设备" else "已同步"
+            }
+            1 -> "连接中…"
+            else -> "离线"
+        }
+    } catch (e: Exception) {
+        "离线"
     }
 
     private fun updateNotification() {
