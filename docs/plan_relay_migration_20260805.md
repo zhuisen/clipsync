@@ -63,6 +63,36 @@
 
 **不能碰的**：`tomskill.caddy` / `mail-sites.caddy` 两个 import 文件，以及 :5055、:3000、:2019。新增配置**必须走独立文件 + 一行 import**，与现有租户同构。
 
+## 3.5 执行进度（2026-08-05 实时）
+
+| 阶段 | 状态 |
+|---|---|
+| Phase 1 新机装 relay | ✅ 二进制 sha256 `c93dbe00…` 三方一致（与 CLAUDE.md 记录的 v0.7.0 部署值相符）· 绑 `127.0.0.1:9099` · Caddy 独立文件 + import · **Let's Encrypt 证书已签发** · tomskill/mail 未受影响 |
+| Phase 2 隔离账号验证 | ✅ 5/5：文本双向 · 图片 · 收纳箱 3MB 分片 · 名册互见 |
+| Phase 3 Mac mini | ✅ 已切，relay 日志见 `device=fdd4e694` |
+| Phase 3 Pixel 10a | ✅ 已重新配对到新组，双向同步实测通过 |
+| Phase 3 **Macbook** | ⬜ **待办（需在那台机器上操作）** |
+| Phase 3 **ainuoke-PC** | ⬜ **待办（需在那台机器上操作）** |
+| Phase 4 停旧 relay | ⬜ 等 4 台齐了再做 |
+
+> ★ **当前处于预期中的"分裂"状态**：Mac mini + Pixel 10a 在新 relay，Macbook + ainuoke-PC 还在旧 relay，**两组互相看不见**。这不是故障，但**别在这期间依赖跨这两组的同步**。
+
+### 剩余两台的操作
+
+**Macbook（macOS）** —— 一行：
+
+```
+pkill -f "Clipsync.app/Contents/MacOS/clipsync"; python3 -c "import json,pathlib;p=pathlib.Path.home()/'.config/clipsync/config.json';d=json.loads(p.read_text());d['relay']='wss://clip.doushutangmu.com/ws';p.write_text(json.dumps(d,indent=2,ensure_ascii=False))" && open -a /Applications/Clipsync.app
+```
+
+**ainuoke-PC（Windows PowerShell）** —— 一行，跑完手动重新打开 Clipsync：
+
+```
+Stop-Process -Name clipsync -Force -EA 0; $p="$env:USERPROFILE\.config\clipsync\config.json"; $j=Get-Content $p -Raw | ConvertFrom-Json; $j.relay="wss://clip.doushutangmu.com/ws"; $j | ConvertTo-Json -Depth 9 | Set-Content $p -Encoding UTF8
+```
+
+改完在该机上确认设备列表能看到 Mac mini 与 Pixel 10a；看不到就是没生效，把 `relay` 改回 `wss://clip.43-160-245-214.sslip.io/ws` 回滚。
+
 ## 4. 执行步骤
 
 ### Phase 0 — 迁移前的"无损"前置（★ 唯一真正会丢的东西）
