@@ -201,11 +201,15 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 |---|---|
 | macOS `.app` + `.dmg` | `build_macos_app.sh`（系统工具链 sips/iconutil/hdiutil，**稳定自签**「Clipsync Self-Signed」若存在否则 ad-hoc，`LSUIElement=true`）；一次性 `setup-signing.sh` 建证书使权限授权跨重建保留 |
 | Windows `.exe` | `build_windows_installer.sh`（**cargo-xwin** 交叉编译 MSVC + `crt-static` + **makensis** NSIS per-user，`$LOCALAPPDATA\Programs\Clipsync`）；`build_windows.sh` 另出免安装 zip（自包含，不需 WebView2Loader.dll / VC++ 运行时，仅需目标机 WebView2 Runtime）|
-| relay | `go build` → VPS systemd 常驻；**`-addr 172.17.0.1:9099`**（Docker 网桥地址，不对公网监听——见下方 ★）、`-token` **必填**（旧编译期默认 `testtoken` 会被显式拒绝启动），由 **Caddy 反代 + 域名出 `wss://`**；更新只做同盘**原子换二进制**（避 `Text file busy`）+ `systemctl restart`，不碰 unit/token |
+| relay | `go build` → VPS systemd 常驻；**`-addr 127.0.0.1:9099`**（不对公网、也不对同机其它服务开放）、`-token` **必填**（旧编译期默认 `testtoken` 会被显式拒绝启动），由 **Caddy 反代 + 域名出 `wss://`**；更新只做同盘**原子换二进制**（避 `Text file busy`）+ `systemctl restart`，不碰 unit/token |
 | Android `.apk` | `clipsync-android/build.sh`（**cargo-ndk** 交叉编译 `clipsync-jni` → `arm64-v8a` `.so` → 拷进 `jniLibs` → `gradle assembleRelease`）；需 `ANDROID_NDK_HOME`。minSdk 29 / targetSdk 36 |
 | 发布 | GitHub 私库 `zhuisen/clipsync` Release，四件产物：`Clipsync-X.Y.Z-macos.dmg` + `-windows-setup.exe` + `-windows-portable.zip` + `-android.apk` |
 
-★ **relay 绑的是 `172.17.0.1`（docker0）而不是 `127.0.0.1`**，因为反代是容器里的 `kiro-caddy`（`/etc/caddy/Caddyfile` 写着 `reverse_proxy 172.17.0.1:9099`），而容器内的 `127.0.0.1` 指向容器自己、不是宿主机。**照"更安全"的直觉改回 `127.0.0.1` 会让反代立刻连不上、全部设备断线。** 代价是同宿主的任何容器都能连到该端口（仍不出公网）——这台机器上另有 13 个容器（sub2api / ai-direct-* / kiro-* / rustdesk / browser-chromium 等），所以 relay 的 `-token` 必填这条不是形式主义。
+★ **relay 所在主机（2026-08-05 起 `203.0.113.10`，key `relay.pem`）的 Caddy 是原生进程，不是容器**，所以 relay 绑 `127.0.0.1` 即可。旧主机 `203.0.113.20` 曾被迫绑 `172.17.0.1`（docker0），因为那里的反代跑在容器里、容器内的 `127.0.0.1` 不是宿主机——那是历史包袱，不要照抄。
+
+★ **端点域名与 IP 解耦**：`clip.doushutangmu.com`（Cloudflare，**必须 DNS only 灰云**——橙云代理会终止 TLS 并对 WebSocket 施加自己的超时与缓冲，而 relay 全靠长连接）。此前用 `clip.<ip-dashed>.sslip.io`，域名里编着 IP，导致换机器必须改**每一台设备**的 `config.json`；现在换机器只改 DNS 记录。
+
+★ **同机租户**：tomskill(:5055) · mail-receiver · mail-xshinova · ko01.edge。clipsync 的 Caddy 配置独占 `/etc/caddy/clipsync.caddy` + Caddyfile 一行 `import`，**只 `reload` 不 `restart`**（restart 会打断上述服务）。
 
 版本号**四处**需一致：`clipsync-tauri/tauri.conf.json` · `clipsync-tauri/Cargo.toml` · `clipsync-tauri/installer/clipsync.nsi`（`APPVER`）· `clipsync-android/app/build.gradle.kts`（`versionName`，另有单调递增的 `versionCode`）。`app_version` 命令读 `CARGO_PKG_VERSION`。
 
