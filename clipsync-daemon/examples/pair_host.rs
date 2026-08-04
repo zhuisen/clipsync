@@ -26,7 +26,9 @@ async fn main() {
         epoch: 1,
     };
     let pair_url = std::env::var("CLIPSYNC_PAIR_URL")
-        .unwrap_or_else(|_| "wss://clip.43-160-245-214.sslip.io/pair".to_string());
+        // Keep in step with PAIR_URL / DEFAULT_PAIR_URL in the shipped clients — a host on a
+        // different rendezvous than the guest simply never meets it.
+        .unwrap_or_else(|_| "wss://clip.doushutangmu.com/pair".to_string());
 
     match pairing_ws::host_link(&pair_url, bundle, |code| {
         // Flush immediately: the caller reads this line to drive the guest, and the code only
