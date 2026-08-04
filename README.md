@@ -74,7 +74,7 @@ Android 构建需要 NDK：`export ANDROID_NDK_HOME=~/Library/Android/sdk/ndk/<�
 - `docs/` — 设计与研究记录（架构三方评审、剪贴板同步 deep-research、菜单栏 & UX 研究、P0 spec）；多为时点性记录，非当前状态说明。
 
 ## relay 部署
-`clipsync-relay` 部署在 VPS，systemd 常驻。二进制默认 `-addr 127.0.0.1:9099`（**不直接对公网监听**）、`-token` 为**必填**（旧的编译期默认 `testtoken` 已被显式拒绝）；生产由 **Caddy 反代 + 域名出 `wss://`**，客户端连的就是 `wss://`。内容本身 E2EE，relay 只见密文 + `ct_len` + 路由元数据。详见 `vps-deploy` runbook。
+`clipsync-relay` 部署在 VPS，systemd 常驻。二进制监听 `-addr 172.17.0.1:9099`（Docker 网桥地址，**不对公网监听**；反代跑在容器里，容器内的 `127.0.0.1` 不是宿主机）、`-token` 为**必填**（旧的编译期默认 `testtoken` 已被显式拒绝）；生产由 **Caddy 反代 + 域名出 `wss://`**，客户端连的就是 `wss://`。内容本身 E2EE，relay 只见密文 + `ct_len` + 路由元数据。详见 `vps-deploy` runbook。
 
 ## 已知边界 / 未做
 macOS 公证 / Windows 代码签名（首启 Gatekeeper / SmartScreen 提示；macOS 本地稳定自签已做）· relay 自身不终止 TLS（`wss` 由反代提供，见上节）· OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对（当前短码文本）· 设备列表为本地隐藏（非 relay 级 forget，跨设备不同步）· 普通文件粘贴 / 虚拟文件（文件走收纳箱，不走系统剪贴板文件格式）· 引擎无宿主 API（无 stop/reconfigure，状态靠轮询）· 早期 `docs/` 提到的 tusd / SQLite 是规划项，当前 relay 是单一内存 WS hub。
