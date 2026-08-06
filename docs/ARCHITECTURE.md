@@ -148,6 +148,8 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 
 ★ **「其他应用复制的内容自动同步」在 Android 上做不到**（2026-08-07 穷尽验证）。官方 Android 10 隐私变更页原文：*"Unless your app is the default input method editor (IME) or is the app that currently has focus, your app cannot access clipboard data on Android 10 or higher."* 只有两个豁免。真机实测排除了其余所有路径：appop `READ_CLIPBOARD` **本来就是 allow**（卡住的不是它）· `READ_CLIPBOARD_IN_BACKGROUND` 是 `signature|role` 且无 `development` 标志，`pm grant` 报 *managed by role* · `cmd clipboard` **无 shell 实现**（Shizuku 提权也无用）· 无障碍服务不在豁免内 · `OnPrimaryClipChangedListener` 对后台应用不回调。**唯一合法途径是成为默认输入法**——代价是用户得放弃自己的键盘，因此不做。截图不受此限（截图是文件、走 MediaStore），所以「自动同步截图」能做且已做。
 
+**手动发送的三个入口，按省事程度排**：①**快捷设置磁贴**——任意应用里下拉+点一下，不切应用，最快；设置页有一键添加（`StatusBarManager.requestAddTileService`，API 33+，系统弹确认）②系统分享菜单（`ACTION_SEND`，文本/图片/文件）③app 内 FAB 与桌面微件的推送块。
+
 ★ **一切"应用外读剪贴板"的入口必须经 `PushActivity`**。Service / TileService / BroadcastReceiver **都没有窗口焦点**，Android 10+ 对三者一律返回 null。这个错误信念已经造成**四处**同样的 bug：微件推送块 · 常驻通知按钮 · 快捷设置磁贴（实测 `tile push: readOk=false`）· service 侧 `ACTION_PUSH_CLIPBOARD`（已删的死代码）。唯一允许的例外是 `SyncService.startEngine()` 里那次开机读取——它把 `readOk=false` 当作预期结果处理，而不是失败。
 
 ★ **两处"按钮看着能用、其实什么都没做"，都是量出来的**：

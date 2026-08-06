@@ -2,6 +2,7 @@ package com.clipsync.android
 
 import android.app.Activity
 import android.content.Context
+import android.os.Build
 import android.os.Environment
 import android.view.Gravity
 import android.view.View
@@ -379,6 +380,12 @@ object Sections {
             })
         }
 
+        into.addView(sectionLabel(act, "快捷设置"))
+        into.addView(actionRow(act, "推送剪贴板磁贴",
+            "加到下拉面板，任意应用里一下发出本机剪贴板") {
+            requestTile(act)
+        })
+
         into.addView(sectionLabel(act, "接收方式"))
         into.addView(toggleRow(act, "后台运行",
             "关闭后不常驻、不耗电，只在打开本应用时同步",
@@ -514,6 +521,46 @@ object Sections {
             addView(View(ctx).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
             addView(Ui.text(ctx, value, 13f, Ui.TEXT_SUB))
         }
+
+    /**
+     * Ask the system to add the push tile to Quick Settings.
+     *
+     * The tile is the cheapest manual send there is — two gestures from inside any app, with no
+     * app switch — but it is buried in the QS edit screen, so most users never find it. Android 13
+     * added a request API with its own confirmation dialog, which is the same bargain as the
+     * widget pin request: the app can offer it, the system still decides.
+     */
+    private fun requestTile(act: Activity) {
+        if (Build.VERSION.SDK_INT < 33) {
+            Toast.makeText(act, "请下拉通知栏 → 编辑 → 找到「推送剪贴板」拖进面板", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            // The request API lives on StatusBarManager, not TileService — TileService only hosts
+            // the tile once it exists.
+            val sbm = act.getSystemService(android.app.StatusBarManager::class.java)
+            sbm.requestAddTileService(
+                android.content.ComponentName(act, PushTileService::class.java),
+                "推送剪贴板",
+                android.graphics.drawable.Icon.createWithResource(act, R.drawable.ic_notification),
+                java.util.concurrent.Executor { it.run() },
+                java.util.function.Consumer<Int> { result ->
+                    act.runOnUiThread {
+                        val msg = when (result) {
+                            android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                                "已添加到快捷设置"
+                            android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                                "已经在快捷设置里了"
+                            else -> "未添加"
+                        }
+                        Toast.makeText(act, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            )
+        } catch (e: Exception) {
+            Toast.makeText(act, "系统不支持一键添加：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
 
     /** A tappable row shaped like [toggleRow], with an affordance instead of a switch. */
     private fun actionRow(
