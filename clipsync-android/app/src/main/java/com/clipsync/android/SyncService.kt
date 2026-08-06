@@ -38,7 +38,6 @@ class SyncService : Service() {
         private const val TAG = "clipsync"
         private const val CHANNEL = "clipsync.sync"
         private const val NOTE_ID = 1
-        const val ACTION_PUSH_CLIPBOARD = "com.clipsync.android.PUSH_CLIPBOARD"
         const val ACTION_PUSH_TEXT = "com.clipsync.android.PUSH_TEXT"
         const val ACTION_PUSH_IMAGE = "com.clipsync.android.PUSH_IMAGE"
         const val ACTION_PUSH_FILE = "com.clipsync.android.PUSH_FILE"
@@ -111,11 +110,6 @@ class SyncService : Service() {
         fun copyByFingerprint(ctx: Context, fp: String) = launch(
             ctx,
             Intent(ctx, SyncService::class.java).setAction(ACTION_COPY_FP).putExtra(EXTRA_FP, fp)
-        )
-
-        /** Read this phone's clipboard and ship it — the widget's 推送 button. */
-        fun pushClipboard(ctx: Context) = launch(
-            ctx, Intent(ctx, SyncService::class.java).setAction(ACTION_PUSH_CLIPBOARD)
         )
 
         /** Ship a piece of text (share sheet) through the engine, starting it first if needed. */
@@ -220,12 +214,6 @@ class SyncService : Service() {
                     if (running) copyByFingerprint(fp, tries = 12)
                 }
             }
-            ACTION_PUSH_CLIPBOARD -> {
-                // A gesture just gave us a moment of focus — read now, while we can.
-                val ok = ClipboardIo.readAndPush(this)
-                Log.i(TAG, "push-clipboard gesture: readOk=$ok")
-                updateNotification()
-            }
         }
         if (!running) startEngine()
         return START_STICKY
@@ -256,6 +244,11 @@ class SyncService : Service() {
         handler.postDelayed({ copyByFingerprint(fp, tries - 1) }, 250)
     }
 
+    // ★ The ONLY clipboard read outside a focused Activity that is allowed to exist. It is here
+    // because the engine boots "clipboard unknown, therefore protected", and it handles
+    // readOk=false as the expected outcome rather than a failure. Any NEW entry point that wants
+    // the clipboard must go through PushActivity — a Service, a TileService and a
+    // BroadcastReceiver all lack window focus, and Android 10+ returns null to all three.
     private fun startEngine() {
         val cfg = ConfigStore.load(this)
         if (cfg == null) {

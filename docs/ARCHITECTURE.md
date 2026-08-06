@@ -146,6 +146,10 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 
 ★ **剪贴板历史必须落盘**（`nativeStart` 里 `sync::load_history`，`nativeStop` / 定时 / 退到后台时 `save_history`）。Android 停引擎远比桌面频繁——「后台运行」关掉时**每次离开 app 都会停**——而 JNI 侧原来是 `Vec::new()`，从不加载也从不保存，于是历史每次都被清空。微件把它暴露出来：微件缓存落了盘、引擎历史没落盘，点一下就是 `engine has no entry for that clip`。
 
+★ **「其他应用复制的内容自动同步」在 Android 上做不到**（2026-08-07 穷尽验证）。官方 Android 10 隐私变更页原文：*"Unless your app is the default input method editor (IME) or is the app that currently has focus, your app cannot access clipboard data on Android 10 or higher."* 只有两个豁免。真机实测排除了其余所有路径：appop `READ_CLIPBOARD` **本来就是 allow**（卡住的不是它）· `READ_CLIPBOARD_IN_BACKGROUND` 是 `signature|role` 且无 `development` 标志，`pm grant` 报 *managed by role* · `cmd clipboard` **无 shell 实现**（Shizuku 提权也无用）· 无障碍服务不在豁免内 · `OnPrimaryClipChangedListener` 对后台应用不回调。**唯一合法途径是成为默认输入法**——代价是用户得放弃自己的键盘，因此不做。截图不受此限（截图是文件、走 MediaStore），所以「自动同步截图」能做且已做。
+
+★ **一切"应用外读剪贴板"的入口必须经 `PushActivity`**。Service / TileService / BroadcastReceiver **都没有窗口焦点**，Android 10+ 对三者一律返回 null。这个错误信念已经造成**四处**同样的 bug：微件推送块 · 常驻通知按钮 · 快捷设置磁贴（实测 `tile push: readOk=false`）· service 侧 `ACTION_PUSH_CLIPBOARD`（已删的死代码）。唯一允许的例外是 `SyncService.startEngine()` 里那次开机读取——它把 `readOk=false` 当作预期结果处理，而不是失败。
+
 ★ **两处"按钮看着能用、其实什么都没做"，都是量出来的**：
 1. **微件点击不给窗口焦点**，而 Android 10+ 对无焦点的应用 `getPrimaryClip()` 返回 null → 推送块实测恒为 `readOk=false`。读取必须发生在一个短暂持有焦点的透明 Activity 里（`PushActivity`）。**常驻通知的推送按钮是同一个毛病**。
 2. **「后台运行」关闭时，微件点击不能起普通后台服务** → 实测 `service start refused: app is in background`。官方那条微件豁免覆盖的是 `startForegroundService`，而一个关掉了后台同步的应用本就不该去起前台服务。正解是经同一个 Activity 跳板——**前台 Activity 起服务永远合法**。
