@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 const RECENT_WRITES_CAP: usize = 8;
 const SEEN_CAP: usize = 1000;
@@ -110,21 +110,27 @@ fn writer_stall_expired(since: Option<std::time::Instant>, now: std::time::Insta
     since.is_some_and(|s| now.checked_duration_since(s).is_some_and(|d| d > WRITER_STALL_TIMEOUT))
 }
 
-/// A rising writer-fed count proves the link is DRAINING (alive): refresh the liveness clock
-/// and clear any stall mark so a full-but-draining queue (a bulk stash upload) is never
-/// mistaken for a half-open link — the false-positive that used to reconnect mid-upload and
-/// kill it. A genuinely dead link stops feeding → count freezes → liveness_expired still fires.
+/// A rising writer-fed count proves the OUTBOUND queue is draining, so a full-but-draining
+/// queue (a bulk stash upload) is not mistaken for a stall. That is all it proves.
+///
+/// ★ It must NOT touch the inbound liveness clock. Draining means the writer task handed bytes
+/// to the kernel socket — which keeps succeeding for minutes on a half-open link, so refreshing
+/// `last_rx` here launders our own sending into evidence that the peer is still there. That
+/// degraded half-open detection from LIVENESS_TIMEOUT_MS to the TCP retransmit timeout, and
+/// behind a userspace stack that ACKs locally (Clash TUN) it may never recover at all.
+///
+/// The upload false-positive this used to paper over cannot recur: WRITER_QUEUE_RESERVE keeps
+/// slots free precisely so a bulk upload never starves pings, and the pongs they draw are real
+/// inbound frames that refresh `last_rx` at its one legitimate write site.
+///
 /// Pure + testable; returns whether progress was observed since `last_fed`.
 fn note_writer_progress(
     fed_now: u64,
     last_fed: &mut u64,
-    last_rx: &mut std::time::Instant,
     stalled: &mut Option<std::time::Instant>,
-    now: std::time::Instant,
 ) -> bool {
     if fed_now != *last_fed {
         *last_fed = fed_now;
-        *last_rx = now;
         *stalled = None;
         true
     } else {
@@ -856,6 +862,8 @@ struct State {
     last_applied: Option<((u64, u32), [u8; 16])>,
     last_cursor: u64,
     last_change: i64,
+    /// Ticks since the last producer heartbeat log (poll tick is 250ms; 240 ≈ 60s).
+    producer_ticks: u32,
     /// Timestamp (ms) of the last clip the user copied locally and we broadcast.
     /// Used to protect the clipboard from being overwritten by remote events
     /// while the user is actively copying on this device.
@@ -1041,6 +1049,7 @@ pub async fn run(
         last_applied: la_loaded,
         last_cursor: 0,
         last_change: clipboard.change_count(),
+        producer_ticks: 0,
         // I-12 startup gap: whatever the user ALREADY had on the clipboard before clipsync
         // started is unsynced local content — and an UNREADABLE clipboard is unknown state,
         // which must also mean protected (we consumed last_change already, so a remote
@@ -1213,7 +1222,7 @@ pub async fn run(
                     // and reconnect mid-upload. A genuinely dead link stops feeding -> the count
                     // freezes -> liveness_expired still fires correctly after LIVENESS_TIMEOUT_MS.
                     let fed = writer_fed.load(std::sync::atomic::Ordering::Relaxed);
-                    note_writer_progress(fed, &mut last_writer_fed, &mut st.last_rx, &mut st.writer_stalled_since, std::time::Instant::now());
+                    note_writer_progress(fed, &mut last_writer_fed, &mut st.writer_stalled_since);
                     // Drive resumable stash uploads (bounded per tick + reserves queue headroom
                     // for pings/clips). Closed writer -> reconnect (its journal survives; resent).
                     if pump_uploads(&mut st, &out_tx, &stash) {
@@ -1226,6 +1235,21 @@ pub async fn run(
                         // The dirty flag clears ONLY on a confirmed write (failures retry).
                         st.wm_dirty = !save_watermark(&wm_path, &st, &config);
                         st.wm_ticks = 0;
+                    }
+                    // Producer heartbeat. The one number that would have settled this incident in
+                    // seconds: if the OS change count is moving while last_change tracks it and
+                    // nothing goes out, the producer is alive and the content is unsyncable; if the
+                    // OS count is frozen while the user is copying, the pasteboard handle is stale.
+                    st.producer_ticks = st.producer_ticks.wrapping_add(1);
+                    if st.producer_ticks >= 240 {
+                        st.producer_ticks = 0;
+                        debug!(
+                            os_change = clipboard.change_count(),
+                            last_change = st.last_change,
+                            paused = flag(&flags, |f| f.paused.load(std::sync::atomic::Ordering::Relaxed), false),
+                            unsynced = st.clipboard_local_unsynced,
+                            "clipboard producer heartbeat"
+                        );
                     }
                     if let Some(frame) = poll_clipboard(&mut st, clipboard.as_ref(), &history, &flags) {
                         // try_send, NEVER .await (watchdog starvation rule). A Full queue is
@@ -1513,7 +1537,8 @@ fn poll_clipboard(
         // it unsynced-local so the next remote event goes history-only instead of
         // clobbering what the user copied during the pause.
         st.clipboard_local_unsynced = true;
-    st.unsynced_from_unknown_since = 0; // we can see the clipboard now - this is real content
+        st.unsynced_from_unknown_since = 0; // we can see the clipboard now - this is real content
+        debug!(change = snap.change_count, "clipboard change ignored: sync paused");
         return None; // sync paused
     }
     // Any user clipboard change is provisionally "unsynced local content" that remote clips
@@ -1549,6 +1574,7 @@ fn poll_clipboard(
             Err(e) => { warn!("skip non-canonical text: {e}"); return None; }
         };
         if lf.is_empty() || lf.len() > MAX_TEXT_BYTES {
+            debug!(len = lf.len(), max = MAX_TEXT_BYTES, "clipboard change ignored: empty or oversized text");
             return None;
         }
         let h = bundle_hash(&lf);
@@ -1570,6 +1596,16 @@ fn poll_clipboard(
         // here). Usually user-originated, so protect it from remote overwrite via the grace window
         // rather than letting the next remote clip silently replace it.
         st.last_local_copy_at = now_ms();
+        // ★ The path that made a real incident undiagnosable: the change is CONSUMED
+        // (last_change already advanced) and nothing is emitted, with no trace at all. Whatever
+        // the clipboard actually held has to be visible here, or the next occurrence is another
+        // week of guessing.
+        debug!(
+            change = snap.change_count,
+            image_sync = allow_image,
+            had_text = snap.text.is_some(),
+            "clipboard change ignored: nothing syncable in this snapshot"
+        );
         return None;
     };
 
@@ -1580,7 +1616,15 @@ fn poll_clipboard(
         return None;
     }
 
-    let frame = make_event(st, &bundle)?;
+    let frame = match make_event(st, &bundle) {
+        Some(f) => f,
+        None => {
+            // encrypt / serialize failure. Vanishingly rare, but as a silent `?` it would look
+            // exactly like this incident: every copy consumed, nothing ever sent, no log.
+            error!("clipboard change dropped: could not build event frame");
+            return None;
+        }
+    };
     st.last_local_copy_at = now_ms(); // protect clipboard from remote overwrites for a grace window
     st.clipboard_local_unsynced = false; // successfully broadcast -> the local content is now synced
     st.set_current(&fp); // the clipboard now holds this; a bounce-back must not re-broadcast
@@ -2278,6 +2322,7 @@ mod tests {
             last_applied: None,
             last_cursor: 0,
             last_change: 0,
+        producer_ticks: 0,
             last_local_copy_at: 0,
             syncing: false,
             clipboard_local_unsynced: false,
@@ -3486,21 +3531,33 @@ mod tests {
     }
 
     #[test]
-    fn writer_drain_progress_refreshes_liveness_and_clears_stall() {
+    fn writer_drain_progress_clears_stall_but_never_touches_liveness() {
         let mut last_fed = 5u64;
         let old = std::time::Instant::now() - Duration::from_secs(60);
-        let mut last_rx = old;
         let mut stalled = Some(old);
-        let now = std::time::Instant::now();
-        // count advanced -> link is alive: liveness refreshed, stall mark cleared
-        assert!(note_writer_progress(7, &mut last_fed, &mut last_rx, &mut stalled, now));
+        assert!(note_writer_progress(7, &mut last_fed, &mut stalled));
         assert_eq!(last_fed, 7);
-        assert!(last_rx > old, "liveness clock refreshed by writer drain progress");
         assert!(stalled.is_none(), "a draining writer is not a stall");
-        // no advance -> nothing changes (a truly frozen writer still trips liveness elsewhere)
-        let rx_before = last_rx;
-        assert!(!note_writer_progress(7, &mut last_fed, &mut last_rx, &mut stalled, std::time::Instant::now()));
-        assert_eq!(last_rx, rx_before, "no progress => liveness clock untouched");
+        assert!(!note_writer_progress(7, &mut last_fed, &mut stalled), "no advance => no progress");
+    }
+
+    // I-half-open: our own sending must never count as proof the peer is alive. A half-open link
+    // accepts writes into the kernel buffer for minutes, so if outbound progress refreshed the
+    // inbound clock the session would keep "working" while every clip vanished — which is exactly
+    // the shape of the 2026-08-14 incident (device online, zero events reaching the relay).
+    #[test]
+    fn outbound_progress_alone_does_not_keep_liveness_alive() {
+        let stale = std::time::Instant::now() - Duration::from_millis(LIVENESS_TIMEOUT_MS + 5_000);
+        let mut last_fed = 0u64;
+        let mut stalled: Option<std::time::Instant> = None;
+        // Feed the writer repeatedly — the only inbound evidence is still `stale`.
+        for n in 1..=50u64 {
+            note_writer_progress(n, &mut last_fed, &mut stalled);
+        }
+        assert!(
+            liveness_expired(stale, std::time::Instant::now()),
+            "outbound drain must not postpone half-open detection"
+        );
     }
 
 }
