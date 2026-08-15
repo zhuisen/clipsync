@@ -258,7 +258,8 @@ clipsync-daemon-windows-x64.exe --clipboard windows --relay ws://<relay>:9099/ws
 | v0.8.0 | 08-03 | **Android 客户端**（第三个平台）：复用同一个 Rust 引擎与 E2EE，**relay 与桌面端零改动**。收自动 + 发手动（系统分享菜单）· **自动同步截图**（默认关，走 MediaStore 不受剪贴板限制）· 收纳箱收发文件 · Material 界面 + 自适应图标 · 后台运行 / 自动写入剪贴板两个耗电开关 |
 | v0.9.0 | 08-04 | **Android 桌面微件**（快速粘贴 2×2 / 状态与操作 4×2），走 Material You 系统取色跟随壁纸；app 内「添加到桌面」。修好两处"按钮看着能用其实没做事"：微件点击无窗口焦点导致推送恒失败（通知栏同款按钮一并修）、后台运行关闭时微件点击起不了服务。★ 并修好一个更大的问题：**Android 从来没有持久化剪贴板历史**（JNI 侧是空 Vec，从不 load/save），后台运行关闭时每次离开 app 历史就被清空 |
 | v0.9.1 | 08-05 | relay 迁移到新 VPS 配套：**配对会合点是写死在代码里的，不读 config.json**，迁移时若不跟着改，旧机一停配对就废。同时修正配置模板默认端点、Android「关于」显示内部 crate 版本而非 app 版本 |
+| v0.9.2 | 08-16 | ★ **桌面端此前从不产生任何日志**（无 tracing subscriber，所有日志调用是 no-op）——同步故障无从查起，现写入 `logs/clipsync.log`。**macOS 剪贴板两处"失败报成成功"**：pasteboard 为 nil 时 `change_count` 恒 0 且仍称读取成功，引擎便宜闸永久闭合（设备在线、零广播、零日志）；图片只读 `public.png`，而 `writeObjects([NSImage])` 只产 `public.tiff`，这类复制被静默丢弃。半开检测超时按 relay 常量重新推导（40s→70s），避免收大图时误重连 |
 
-**v0.9.1 时点仍缺**：macOS 公证 / Windows 代码签名 · OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对 ·
+**v0.9.2 时点仍缺**：macOS 公证 / Windows 代码签名 · OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对 ·
 relay 级设备 forget（当前本地隐藏）· 普通文件粘贴 / 虚拟文件 · 引擎宿主 API（无 stop/reconfigure）·
 Android 无自动发送剪贴板（平台限制，设计取舍）/ 只出 arm64-v8a / 未走 Play 商店分发。

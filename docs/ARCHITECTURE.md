@@ -1,6 +1,6 @@
 # Clipsync 架构
 
-> 当前状态文档（v0.9.1）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
+> 当前状态文档（v0.9.2）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
 > 设计/研究的历史记录见 `docs/` 下其它时点性文件（`architecture_decision_3way_*` 等）。
 
 ## 总体形态
@@ -48,7 +48,7 @@ workspace 成员：`["clipsync-daemon", "clipsync-tauri", "clipsync-jni"]`（`cl
 | `sync.rs` | 状态机：连 relay、`hello`、收发 event、HLC LWW 全序、防回环（**像素级 `image_fp` + `current_content_fp` 5s 窗 + `WriteOutcome` 三态**，v0.2.9）、断线重连、`Devices` 名册（relay 广播驱动）、`EngineFlags.conn_status`（0 离线 / 1 连接中 / 2 在线）|
 | `crypto.rs` | GroupKey→HKDF 子密钥（`K_clip` / `K_event_id`）；XChaCha20-Poly1305 内容加密；`event_id = HMAC(K_event_id, …)`（不含明文哈希）；定长二进制 AAD 绑进 AEAD；**SPAKE2 平衡 PAKE 配对握手**（`spake2` crate，v0.3.0 起接 relay `/pair` 线，取代早期裸 ephemeral X25519） |
 | `model.rs` | `Bundle`（多格式：text/plain · image/png · text/rtf）、`DeviceInfo`、WS 消息类型、HLC |
-| `platform/` | `Clipboard` trait + 4 后端：`macos`(NSPasteboard/objc)、`windows`(Win32；读优先 PNG 格式，回落 `CF_DIBV5`→`CF_DIB`；写 **`CF_DIBV5`（定义 alpha 通道）+ 不透明 `CF_DIB` 兜底 + PNG**，v0.3.1 修透明图粘贴成空白)、**`android`**(**邮箱式**：引擎不直接碰剪贴板，只往 mailbox 投递「待写入」、从 mailbox 取「已观察到」，由 Kotlin 侧在有焦点时搬运，v0.8.0)、`mock`(内存，测试) |
+| `platform/` | `Clipboard` trait + 4 后端：`macos`(NSPasteboard/objc；读**优先 `public.png`、回落 `public.tiff` 经 `NSBitmapImageRep` 重编码**——`writeObjects([NSImage])` 只产 TIFF，v0.9.2 前这类复制被静默丢弃)、`windows`(Win32；读优先 PNG 格式，回落 `CF_DIBV5`→`CF_DIB`；写 **`CF_DIBV5`（定义 alpha 通道）+ 不透明 `CF_DIB` 兜底 + PNG**，v0.3.1 修透明图粘贴成空白)、**`android`**(**邮箱式**：引擎不直接碰剪贴板，只往 mailbox 投递「待写入」、从 mailbox 取「已观察到」，由 Kotlin 侧在有焦点时搬运，v0.8.0)、`mock`(内存，测试) |
 | `config.rs` | `~/.config/clipsync/config.json` 的读写/模板 |
 | `control.rs` | 本地控制 socket（mock/E2E 测试驱动）|
 
@@ -106,6 +106,8 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 
 - 引擎要写 → `PendingWrite` 进 mailbox → Kotlin 侧 400ms 泵调 `nativeTakePendingWrite()` 取走、落到真剪贴板、再 `nativeConfirmWrite(marker)` 回执。
 - Kotlin 侧读到剪贴板 → `nativePushClipboard(text, marker, read_ok)` 投进 mailbox → 引擎下次 `snapshot()` 看到。
+
+★ **macOS 侧也会返回 `read_ok: false`**（v0.9.2 起）：`generalPasteboard` 可能为 nil（pasteboard server 不响应），而 Objective-C 给 nil 发消息返回 0——旧代码于是让 `change_count()` 恒为 0 且仍报 `read_ok: true`，引擎记下 `last_change = 0` 后便宜闸永久闭合：**设备在线、零广播、零日志**。现在 nil 时 `change_count()` 返回**永不重复**的探针值（强制每 tick 真取快照），快照诚实报 `read_ok: false`，`last_change` 不被污染，server 恢复即自愈；四条写入路径同样返回 `Failed` 而不是假装写成功。
 
 **关键复用**：`read_ok: false` 这个字段本是 v0.2.11 为 Windows `OpenClipboard` 抢锁失败加的，语义是「这次读不到，别推进 `last_change`、别标 unsynced、下次重试」——**正好等于 Android 后台读不到的情形**，引擎侧零改动。写失败时**不回执**，引擎因此不认为内容已在剪贴板上，之后会重试。
 
@@ -218,6 +220,14 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 ★ **同机租户**：tomskill(:5055) · mail-receiver · mail-xshinova · ko01.edge。clipsync 的 Caddy 配置独占 `/etc/caddy/clipsync.caddy` + Caddyfile 一行 `import`，**只 `reload` 不 `restart`**（restart 会打断上述服务）。
 
 版本号**四处**需一致：`clipsync-tauri/tauri.conf.json` · `clipsync-tauri/Cargo.toml` · `clipsync-tauri/installer/clipsync.nsi`（`APPVER`）· `clipsync-android/app/build.gradle.kts`（`versionName`，另有单调递增的 `versionCode`）。`app_version` 命令读 `CARGO_PKG_VERSION`。
+
+## 可观测性
+
+★ **桌面端在 v0.9.2 之前不产生任何日志**：`clipsync-tauri` 既没有 `tracing-subscriber` 依赖也从不初始化 subscriber，而 `tracing` 没有 subscriber 就是彻底的 no-op。所以引擎里所有 `info!/warn!/error!` 在**用户实际运行的那个构建**上从来没输出过一个字节——2026-08-14 那次"设备在线却零广播"事故拿不到任何客户端证据，不是没找到，是不存在。
+
+现在写到 **`<config 目录>/logs/clipsync.log`**（按天滚动，默认 `info`，`RUST_LOG` 可覆盖）。不走 stderr：Finder 启动的 GUI 没有地方接收。诊断同步问题第一步就是读这个文件。
+
+`poll_clipboard` 里每一条「消费了剪贴板变化却不广播」的路径都有日志（paused / 空或超长文本 / 无可同步内容 / 事件构造失败），外加每 60s 一条生产者心跳打 `os_change / last_change / paused / unsynced`——**这一个数字足以区分"没东西可同步"与"读不到剪贴板"**。
 
 ## 已知边界 / 未做
 
