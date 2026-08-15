@@ -65,6 +65,25 @@ const BARRIER_BUFFER_CAP: usize = 64;
 /// hack used to mask, with the trigger moved from sending a big file to RECEIVING one.
 /// Must stay > RELAY_PING_PERIOD_MS + RELAY_WRITE_WAIT_MS; pinned by
 /// `liveness_timeout_outlives_relay_ping_plus_write_deadline`.
+///
+/// ★ RESIDUAL — this constant cannot be made correct, only adequate. RFC 6455 lets a control
+/// frame interleave between FRAGMENTS, never inside one unfragmented frame, and gorilla writes a
+/// whole message as a single frame under a write mutex. So while a large clip is in flight the
+/// relay physically cannot send a ping AND `read.next()` yields nothing: inbound silence lasts
+/// exactly as long as the transfer, which no timeout bounds. At 70s a max-size image
+/// (MAX_IMAGE_BYTES 30 MiB, ~54 MiB on the wire after encrypt+base64) needs a link faster than
+/// ~790 KB/s or it will never finish downloading — every attempt trips the watchdog, reconnects,
+/// gets replayed, and fails again. Real screenshots (~1.5 MiB, ~2.7 MiB on the wire) need only
+/// ~39 KB/s, so the exposure is a narrow band near the cap on a slow link.
+///
+/// The structural fix is NOT a bigger number — it is chunking large images the way stash items
+/// are already chunked (see the "transient clip_chunk" debt item), which turns one silent
+/// multi-minute frame into a stream of small ones and lets liveness work as designed.
+///
+/// Note this residual was previously masked by accident: the writer-drain refresh removed in the
+/// preceding commit meant our own 15s pings kept `last_rx` fresh through a long download. That
+/// masking was unsound for its stated purpose (it also hid genuine half-open links) but it did
+/// cover this case, so removing it made large downloads on slow links strictly worse.
 const LIVENESS_TIMEOUT_MS: u64 = 70_000;
 
 /// Mirrors of clipsync-relay/main.go constants. Duplicated deliberately: they live in another
