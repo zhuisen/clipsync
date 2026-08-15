@@ -55,9 +55,23 @@ const OUTBOX_CAP: usize = 32;
 /// Max live events buffered while inside a sync barrier (I-08 race window).
 const BARRIER_BUFFER_CAP: usize = 64;
 /// No inbound frame for this long => the link is half-open (TCP gives no error in that
-/// state): reconnect. The relay pongs our 15s pings, so 40s of silence means the link is
-/// dead, not quiet — previously a half-open conn showed "online" while clips vanished.
-const LIVENESS_TIMEOUT_MS: u64 = 40_000;
+/// state): reconnect. Previously a half-open conn showed "online" while clips vanished.
+///
+/// ★ DERIVED FROM THE RELAY, not chosen. The relay pings every `pingPeriod` (30s) and gives its
+/// own writes `writeWait` (30s), so the longest gap between inbound frames on a HEALTHY link is
+/// ~60s: a ping can be queued behind a large outbound frame the relay is still pushing to us,
+/// while `read.next()` yields nothing until that frame is complete. At the old 40s this fired
+/// mid-download and reconnected a link that was working — the same false positive the writer-drain
+/// hack used to mask, with the trigger moved from sending a big file to RECEIVING one.
+/// Must stay > RELAY_PING_PERIOD_MS + RELAY_WRITE_WAIT_MS; pinned by
+/// `liveness_timeout_outlives_relay_ping_plus_write_deadline`.
+const LIVENESS_TIMEOUT_MS: u64 = 70_000;
+
+/// Mirrors of clipsync-relay/main.go constants. Duplicated deliberately: they live in another
+/// language and cannot be imported, so the coupling is asserted by a test instead of hoped for.
+/// CHANGING EITHER SIDE MUST CHANGE BOTH.
+const RELAY_PING_PERIOD_MS: u64 = 30_000; // main.go: pingPeriod
+const RELAY_WRITE_WAIT_MS: u64 = 30_000; // main.go: writeWait
 
 /// Pure liveness decision (separated for fault-injection tests): the link counts as
 /// half-open once no frame has arrived for longer than LIVENESS_TIMEOUT_MS. Guaranteed
@@ -119,9 +133,10 @@ fn writer_stall_expired(since: Option<std::time::Instant>, now: std::time::Insta
 /// degraded half-open detection from LIVENESS_TIMEOUT_MS to the TCP retransmit timeout, and
 /// behind a userspace stack that ACKs locally (Clash TUN) it may never recover at all.
 ///
-/// The upload false-positive this used to paper over cannot recur: WRITER_QUEUE_RESERVE keeps
-/// slots free precisely so a bulk upload never starves pings, and the pongs they draw are real
-/// inbound frames that refresh `last_rx` at its one legitimate write site.
+/// The upload false-positive this used to paper over cannot recur, but NOT for the reason first
+/// written here: what actually keeps `last_rx` fresh during a bulk upload is the relay's own WS
+/// ping every 30s, which is a real inbound frame. WRITER_QUEUE_RESERVE only keeps the outbound
+/// queue from being monopolised; it proves nothing about the peer.
 ///
 /// Pure + testable; returns whether progress was observed since `last_fed`.
 fn note_writer_progress(
@@ -3539,6 +3554,20 @@ mod tests {
         assert_eq!(last_fed, 7);
         assert!(stalled.is_none(), "a draining writer is not a stall");
         assert!(!note_writer_progress(7, &mut last_fed, &mut stalled), "no advance => no progress");
+    }
+
+    // The one coupling this file cannot express in types: LIVENESS_TIMEOUT_MS is only correct
+    // relative to two constants in a Go file. Without this assertion, lowering it back to 40s —
+    // or raising pingPeriod on the relay — silently reintroduces reconnecting mid-download.
+    #[test]
+    fn liveness_timeout_outlives_relay_ping_plus_write_deadline() {
+        assert!(
+            LIVENESS_TIMEOUT_MS > RELAY_PING_PERIOD_MS + RELAY_WRITE_WAIT_MS,
+            "a healthy link can go {}ms between inbound frames (relay ping queued behind its own \
+             large write); declaring it dead at {}ms reconnects mid-download",
+            RELAY_PING_PERIOD_MS + RELAY_WRITE_WAIT_MS,
+            LIVENESS_TIMEOUT_MS
+        );
     }
 
     // I-half-open: our own sending must never count as proof the peer is alive. A half-open link

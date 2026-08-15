@@ -8,6 +8,12 @@ description = "clipsync Tauri front-end (Liquid Glass UI) over the clipsync sync
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+# ★ Without a subscriber, every `tracing` call in the engine is a no-op. The desktop app shipped
+# for months with none, so the machine a user actually runs produced ZERO diagnostics — which is
+# why the 2026-08-14 outbound-silence incident could never be pinned down from the client side.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
 tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }

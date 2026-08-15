@@ -1625,6 +1625,33 @@ fn backend() -> Arc<dyn Clipboard> {
     }
 }
 
+/// Send the engine's `tracing` output to a rotating file next to config.json.
+///
+/// ★ This did not exist. `tracing` without a subscriber is a NO-OP, so the desktop app — the
+/// build every user actually runs — emitted nothing, ever. When a Mac silently stopped
+/// broadcasting clipboard events for seven minutes on 2026-08-14 there was no client-side
+/// evidence to read, and there never could have been; the whole diagnosis had to be inferred
+/// from the relay. A guard rail that produces no output is not a guard rail.
+///
+/// File, not stderr: a GUI launched from Finder has nowhere for stderr to go.
+/// `RUST_LOG` still overrides for a deeper session.
+fn init_logging(dir: &std::path::Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let log_dir = dir.join("logs");
+    if std::fs::create_dir_all(&log_dir).is_err() {
+        return None;
+    }
+    let appender = tracing_appender::rolling::daily(&log_dir, "clipsync.log");
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .with_ansi(false)
+        .try_init();
+    Some(guard)
+}
+
 fn main() {
     // portable mode: prefer a config.json next to the executable (Windows zip),
     // otherwise fall back to ~/.config/clipsync/config.json
@@ -1633,6 +1660,11 @@ fn main() {
         .and_then(|p| p.parent().map(|d| d.join("config.json")))
         .filter(|p| p.exists())
         .unwrap_or_else(config::default_path);
+    // Held for the whole process: dropping the guard stops the background writer and the last
+    // lines — the ones written while something is going wrong — are exactly the ones lost.
+    let _log_guard = cfg_path.parent().and_then(init_logging);
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "clipsync starting");
+
     let file = config::load(&cfg_path);
     let history_path = cfg_path.with_file_name("history.json");
     // Harden existing files at startup, not only on write: a config.json created before this
