@@ -961,6 +961,39 @@ fn downloads_dir() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join("Downloads"))
 }
 
+/// Launch a fire-and-forget OS command and make sure the kernel entry actually goes away.
+///
+/// ★ **`Child` has no reaping `Drop`.** std says so outright: dropping a `Child` neither waits
+/// nor kills, so a bare `.spawn()` leaves a zombie in the process table for as long as *this*
+/// process lives. In a CLI that is invisible — the shell exits seconds later and init reaps the
+/// lot. Clipsync is a menu-bar app that runs for weeks, which turns the same line into a slow
+/// leak: measured 2026-09-17, a 10-day-old instance held **10 zombies**, one per "reveal in
+/// Finder". Anything long-lived must reap what it spawns.
+///
+/// The reaper thread lives exactly as long as the child — for `open`/`explorer`, milliseconds.
+/// Waiting inline is not an option: both callers are `async` Tauri commands, so blocking here
+/// blocks a tokio worker on however long Finder feels like taking.
+///
+/// Returns the child's pid. That return value exists for the test — without it there is no way
+/// to ask the OS whether the leak is actually gone, and a mock would pass either way.
+fn spawn_and_reap(cmd: &mut std::process::Command) -> Option<u32> {
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let pid = child.id();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Some(pid)
+        }
+        Err(e) => {
+            // Best-effort by contract, but not silent: a file manager that never opens is exactly
+            // the "success was invisible" symptom this function exists to cure.
+            tracing::warn!(error = %e, "could not open the file manager to reveal the download");
+            None
+        }
+    }
+}
+
 /// Reveal a just-saved file/folder in the OS file manager (Finder / Explorer), selecting it.
 /// This makes a successful download UNMISTAKABLE — the root cause of the "download succeeded
 /// but looked like it failed" reports was that success was invisible (a byte-identical re-
@@ -969,11 +1002,11 @@ fn downloads_dir() -> Option<PathBuf> {
 fn reveal_in_file_manager(path: &str) {
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+        spawn_and_reap(std::process::Command::new("open").arg("-R").arg(path));
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn();
+        spawn_and_reap(std::process::Command::new("explorer").arg(format!("/select,{path}")));
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -2133,6 +2166,35 @@ fn main() {
             }
         }
     });
+}
+
+/// The zombie-leak guard. Separate module because it only means anything on a Unix process table.
+#[cfg(all(test, unix))]
+mod reaper_tests {
+    use super::spawn_and_reap;
+
+    /// Asserts against the **real OS process table**, which is the only place the bug was ever
+    /// visible: a leaked child is `Z` in `ps` while every in-process assertion still passes.
+    /// Revert `spawn_and_reap` to a bare `.spawn()` and this goes red on the timeout.
+    #[test]
+    fn fire_and_forget_children_do_not_linger_as_zombies() {
+        let pid = spawn_and_reap(std::process::Command::new("/bin/sh").arg("-c").arg("exit 0"))
+            .expect("/bin/sh must be spawnable");
+
+        // A reaped child leaves the table entirely; an unreaped one sits at `Z` forever (for this
+        // process's lifetime), so "still listed after 5s" is the failure, not slowness.
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps must run");
+            if String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+                return;
+            }
+        }
+        panic!("pid {pid} never left the process table — the child was not reaped");
+    }
 }
 
 #[cfg(test)]

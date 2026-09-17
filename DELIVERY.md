@@ -9,7 +9,7 @@
 
 | 组件 | 语言 | 说明 |
 |---|---|---|
-| `clipsync-daemon` | Rust (2.9M release, **常驻 16.7MB RSS**) | 剪贴板监听 + E2EE + 同步状态机。`ClipboardAdapter` trait：真 macOS(NSPasteboard/objc) + mock(内存) 两后端 |
+| `clipsync-daemon` | Rust (2.9M release, **常驻 16.7MB RSS**) | 剪贴板监听 + E2EE + 同步状态机。`ClipboardAdapter` trait 四后端：macOS(NSPasteboard/objc) · Windows(CF_DIBV5/Win32) · Android(JNI) · mock(内存)；DIB↔PNG 转换单独放 `platform/dib.rs`（不做 cfg 门控，才能在 mac 上字节级单测 Windows 的图片路径） |
 | `clipsync-relay` | Go (8.3M) | content-confidential WS hub：路由/广播/cursor/last-clip 快照/ACK；**只见密文+ct_len，从不解密/记明文** |
 
 **已落地的 spec v1.1 关键点**：
