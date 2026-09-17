@@ -23,6 +23,13 @@ const SEEN_CAP: usize = 1000;
 /// this window `fp == current` no longer suppresses. Long enough to cover the ~1/s image
 /// bounce loop; a rare delayed bounce past it costs at most one extra broadcast, not a loop.
 const CURRENT_FP_WINDOW_MS: u64 = 5_000;
+/// How recently we must have touched the clipboard ourselves for a loop-guard miss to be
+/// *suspicious* rather than an ordinary user copy. Derived, not chosen: the 102 measured echoes
+/// span 0.015s-2.94s (median 0.39s, 26% of them above 1s), so anything tighter silently drops most
+/// of what this exists to catch. Same 3s the log analysis used, so the rate stays directly
+/// comparable to that 5.2%. ★ The price of a window this wide is that a genuine user copy made
+/// within 3s of an applied clip trips it too -- which is why the message says CANDIDATE.
+const GUARD_MISS_SUSPECT_MS: u64 = 3_000;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 /// A clipboard image syncs as a SINGLE clip frame, so this ceiling is bounded by the relay's
 /// per-connection WS read limit: a PNG inflates ~1.8x on the wire (base64 -> encrypt -> base64),
@@ -1032,6 +1039,75 @@ impl State {
             .as_ref()
             .is_some_and(|(h, ts)| h == fp && now_ms().saturating_sub(*ts) <= CURRENT_FP_WINDOW_MS)
     }
+
+    /// Milliseconds since we last *wrote* the OS clipboard ourselves. `None` = never.
+    ///
+    /// ★ Deliberately keyed on `recent_writes` (set only by `record_write`, i.e. a write we
+    /// actually performed) and NOT on `current_content_fp`. The first version used both and was
+    /// wrong: `set_current` also runs when we merely observe and broadcast a *user* copy, so any
+    /// burst of quick copies lit the alarm. Caught on the probe's first live run — the local e2e
+    /// copies three clips 0.9s apart and produced two instant false positives. An echo always
+    /// follows a write, so the write is the only signal that belongs in the gate.
+    fn ms_since_we_wrote_clipboard(&self) -> Option<u64> {
+        let now = now_ms();
+        self.recent_writes.back().map(|(_, _, ts)| now.saturating_sub(*ts))
+    }
+
+    /// Why did [`Self::is_own_write`] fail to recognise content we had just written?
+    ///
+    /// ★ Diagnostic only — nothing branches on this. It exists because the loop guard has two
+    /// independent paths that can miss, and from the outside every miss looks identical: the clip
+    /// gets re-broadcast. Measured 2026-09-17 on 32 days of this Mac mini's logs, **5.2% of applied
+    /// remote clips were echoed back within 3s** (102 of 1979, median 0.39s; 72 text / 30 image; 7
+    /// of them chained a second time, so it is a real loop, not coincidence). The rate is strongly
+    /// origin-dependent — 16.0% for text from the Windows peer vs 2.8% from the Macbook on
+    /// comparable samples — which says the trigger is content-shaped, not timing-shaped.
+    ///
+    /// Three hypotheses were tested and **all three refuted**, which is why this logs instead of
+    /// guessing: Universal Clipboard re-posting (Handoff is off), a peer echoing (a unique probe
+    /// with both peers online produced exactly one relay event), and macOS re-encoding RTF on the
+    /// round trip (measured byte-identical, 97 in / 97 out).
+    ///
+    /// Note what `is_current` deliberately conflates and this deliberately does not: "the
+    /// fingerprint changed under us" and "the fingerprint still matches but the 5s window expired"
+    /// are one `false` there and two different bugs here.
+    fn diagnose_guard_miss(&self, snap_marker: Option<[u8; 16]>, fp: &str) -> GuardMiss {
+        GuardMiss {
+            marker_present: snap_marker.is_some(),
+            marker_known: snap_marker
+                .is_some_and(|m| self.recent_writes.iter().any(|(t, _, _)| *t == m)),
+            fp_matches_current: self
+                .current_content_fp
+                .as_ref()
+                .is_some_and(|(h, _)| h == fp),
+            current_fp_age_ms: self
+                .current_content_fp
+                .as_ref()
+                .map(|(_, ts)| now_ms().saturating_sub(*ts)),
+            ms_since_write: self.ms_since_we_wrote_clipboard(),
+        }
+    }
+}
+
+/// The five fields that split every remaining explanation for a loop-guard miss in ONE occurrence.
+///
+/// Read it like this:
+/// - `marker_present=false` — the OS or another app stripped our private pasteboard marker.
+/// - `marker_present=true, marker_known=false` — the marker survived but is not ours: a second
+///   instance on this clipboard, or a write old enough to have been evicted from `recent_writes`.
+/// - `fp_matches_current=false` — the content came back with a different fingerprint than the one
+///   we recorded. For text that means the plain-text round trip is not byte-stable.
+/// - `fp_matches_current=true` with `current_fp_age_ms > CURRENT_FP_WINDOW_MS` — nothing is wrong
+///   with the fingerprint; the 5s window is simply too short. (Measured unlikely: the observed
+///   echoes land at 0.015-2.94s, all of them inside the 5s window. If this is what shows up, that
+///   analysis was wrong and the window is the fix after all.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GuardMiss {
+    marker_present: bool,
+    marker_known: bool,
+    fp_matches_current: bool,
+    current_fp_age_ms: Option<u64>,
+    ms_since_write: Option<u64>,
 }
 
 /// I-12 startup gap helper: whatever the user ALREADY had on the clipboard before clipsync
@@ -1587,6 +1663,11 @@ fn poll_clipboard(
     }
 
     let allow_image = flag(flags, |f| f.image_sync.load(Ordering::Relaxed), true);
+    // Captured before the bundle build consumes the snapshot. Only the guard-miss diagnostic
+    // reads it: RTF rides along with text we write ourselves, so "did this snapshot carry RTF"
+    // is one of the few content-shaped differences that could explain an origin-dependent echo
+    // rate. Cheap enough to take unconditionally; a bool is not worth a second read path.
+    let had_rtf = snap.rtf.is_some();
     // image takes precedence (a copied image often also carries a tiny text rep)
     let (bundle, fp, hist) = if let (true, Some(png)) = (allow_image, snap.image) {
         if png.len() > MAX_IMAGE_BYTES {
@@ -1648,6 +1729,30 @@ fn poll_clipboard(
         st.set_current(&fp); // the clipboard shows a clip we already handled
         debug!("loop-guard: own write / bounce-back, not broadcasting");
         return None;
+    }
+
+    // We are about to broadcast. If we touched this clipboard moments ago, this is an echo the
+    // guard should have caught, not a user copy — say so loudly, with the fields that tell the
+    // remaining hypotheses apart. See `diagnose_guard_miss` for the measured evidence and for the
+    // three explanations already ruled out. `warn!` and not `debug!` deliberately: at the measured
+    // 5.2% this is ~3 lines a day, and the whole point is that it must be visible without anyone
+    // having to know to go looking for it.
+    if st.ms_since_we_wrote_clipboard().is_some_and(|ms| ms <= GUARD_MISS_SUSPECT_MS) {
+        let m = st.diagnose_guard_miss(snap.our_marker, &fp);
+        warn!(
+            marker_present = m.marker_present,
+            marker_known = m.marker_known,
+            fp_matches_current = m.fp_matches_current,
+            current_fp_age_ms = m.current_fp_age_ms,
+            ms_since_write = m.ms_since_write,
+            had_rtf,
+            is_image = bundle.is_image(),
+            change = snap.change_count,
+            fp = &fp[..fp.len().min(16)],
+            current_fp = st.current_content_fp.as_ref().map(|(h, _)| &h[..h.len().min(16)]),
+            "loop-guard miss CANDIDATE: broadcasting a change seen shortly after our own write \
+             -- an echo, or a fast user copy. Triage with the fields; do not read it as a verdict."
+        );
     }
 
     let frame = match make_event(st, &bundle) {
@@ -2482,6 +2587,64 @@ mod tests {
     // agent rewrites the clipboard with the SAME pixels but DIFFERENT bytes (re-encoded,
     // alpha flattened) and our private marker stripped. The old byte-hash guard missed it
     // and re-broadcast forever; the pixel fingerprint recognises it and stays silent.
+    /// The guard-miss diagnostic has to do two things, and the second is the one that usually
+    /// gets skipped: fire on the shape that is actually echoing in production, AND stay dark for
+    /// an ordinary user copy. It runs at `warn!`, so an alarm that cannot stay dark would bury
+    /// the signal it exists to surface — a long-lit lamp trains you to ignore lamps.
+    #[test]
+    fn guard_miss_diagnostic_fires_on_an_echo_and_stays_dark_on_a_user_copy() {
+        let mut st = test_state([7u8; 32], [3u8; 16]);
+        let suspicious = |s: &State| {
+            s.ms_since_we_wrote_clipboard().is_some_and(|ms| ms <= GUARD_MISS_SUSPECT_MS)
+        };
+
+        // Nothing has touched the clipboard yet — there is nothing to be suspicious of.
+        assert_eq!(st.ms_since_we_wrote_clipboard(), None);
+        assert!(!suspicious(&st));
+
+        // ★ The false positive that shipped in the first draft of this probe and was caught on its
+        // first live run: broadcasting a USER copy also calls set_current, so a gate that keyed on
+        // `current_content_fp` lit up on every burst of quick copies. Three copies 0.9s apart —
+        // no write of ours anywhere — must leave the alarm dark.
+        for fp in ["user-copy-1", "user-copy-2", "user-copy-3"] {
+            st.set_current(fp);
+            assert!(!suspicious(&st), "a user copy is not a write of ours: {fp}");
+        }
+
+        // We just applied a remote clip: marker recorded, content claimed.
+        let token = [9u8; 16];
+        st.record_write(token, "fp-we-wrote".into());
+        st.set_current("fp-we-wrote");
+
+        // The production shape: the clipboard comes back with a DIFFERENT fingerprint and no
+        // surviving marker, so both paths of is_own_write miss and we re-broadcast.
+        assert!(!st.is_own_write(None, "fp-that-came-back"));
+        assert!(suspicious(&st), "a miss this soon after our own write must be flagged");
+
+        let m = st.diagnose_guard_miss(None, "fp-that-came-back");
+        assert!(!m.marker_present, "the marker did not survive");
+        assert!(!m.marker_known);
+        assert!(!m.fp_matches_current, "this is the fingerprint-instability signature");
+        assert!(m.current_fp_age_ms.is_some_and(|a| a <= GUARD_MISS_SUSPECT_MS));
+        assert!(m.ms_since_write.is_some_and(|a| a <= GUARD_MISS_SUSPECT_MS));
+
+        // A marker that survived but is not ours is a DIFFERENT diagnosis (second instance on
+        // this clipboard), and must not be collapsed into the one above.
+        let other = st.diagnose_guard_miss(Some([4u8; 16]), "fp-that-came-back");
+        assert!(other.marker_present && !other.marker_known);
+
+        // Our own surviving marker is not a miss at all — no warn should ever be reached.
+        assert!(st.is_own_write(Some(token), "whatever-the-os-gave-back"));
+
+        // Control: our own write, but long enough ago that a change now is an ordinary copy.
+        st.recent_writes.clear();
+        st.record_write([1u8; 16], "fp-we-wrote".into());
+        if let Some(back) = st.recent_writes.back_mut() {
+            back.2 = now_ms() - GUARD_MISS_SUSPECT_MS - 1;
+        }
+        assert!(!suspicious(&st), "a write this old no longer explains a change");
+    }
+
     #[test]
     fn applied_image_not_rebroadcast_after_marker_strip_and_reencode() {
         use crate::platform::mock::MockClipboard;
