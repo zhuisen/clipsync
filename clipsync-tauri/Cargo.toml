@@ -1,6 +1,6 @@
 [package]
 name = "clipsync-tauri"
-version = "0.9.2"
+version = "0.9.3"
 edition = "2021"
 description = "clipsync Tauri front-end (Liquid Glass UI) over the clipsync sync engine"
 
