@@ -275,9 +275,6 @@ struct ChunkAccum {
     last_ms: u64, // last chunk arrival — TTL evicts on INACTIVITY so a slow upload survives
     parts: Vec<Option<Vec<u8>>>,
     have: u32,
-    /// Reconnect-to-repair cycles already spent on this set (see CHUNK_REPAIR_STALL_MS).
-    /// Bounded so a set the relay genuinely cannot complete can't reconnect us forever.
-    repairs: u32,
 }
 
 pub type Stash = Arc<Mutex<Vec<StashEntry>>>;
@@ -300,9 +297,13 @@ pub struct EngineFlags {
     pub image_sync: std::sync::atomic::AtomicBool,
     pub history_cap: std::sync::atomic::AtomicUsize,
     pub autoclean_7d: std::sync::atomic::AtomicBool,
-    /// Engine connection state for the UI: 0=offline, 1=connecting, 2=online.
+    /// Engine connection state for the UI: a `Conn` as u32 (0 offline / 1 connecting / 2 synced).
     /// Written by the engine thread, read by the Tauri command thread (SeqCst).
     pub conn_status: std::sync::atomic::AtomicU32,
+    /// True once THIS session has received the relay's roster. False from startup and after
+    /// every disconnect: our link dropping says nothing about the other devices, so the last
+    /// known roster is kept but must be shown as unknown, not rewritten to "offline".
+    pub roster_fresh: std::sync::atomic::AtomicBool,
 }
 
 impl EngineFlags {
@@ -314,6 +315,7 @@ impl EngineFlags {
             history_cap: AtomicUsize::new(cap.max(1)),
             autoclean_7d: AtomicBool::new(autoclean_7d),
             conn_status: AtomicU32::new(0),
+            roster_fresh: AtomicBool::new(false),
         }
     }
 }
@@ -326,10 +328,34 @@ fn flag(flags: &Option<Flags>, f: impl Fn(&EngineFlags) -> bool, default: bool) 
     flags.as_ref().map(|x| f(x)).unwrap_or(default)
 }
 
-/// Surface the engine connection state to the UI: 0=offline, 1=connecting, 2=online.
-fn set_conn(flags: &Option<Flags>, v: u32) {
+/// Engine connection state as the UI sees it. A type rather than bare integers: the regression
+/// this replaced was a literal `set_conn(&flags, 2)` right after hello, which showed "已同步"
+/// for sessions that were nowhere near synced — and which no source-text check could spot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Conn {
+    Offline = 0,
+    /// Socket up, hello sent, not yet live: the relay is still sending the lastClip snapshot
+    /// or the stash/chunk replay, and reads none of our uplink until that replay ends. Measured
+    /// minutes on a slow link (docs/review_sync_health_20260923.md, problems 2 and 5).
+    Connecting = 1,
+    /// Set only by the barrier handlers in `handle_server` — pinned by
+    /// `only_the_sync_barrier_marks_the_connection_synced`.
+    Synced = 2,
+}
+
+/// Surface the engine connection state to the UI.
+///
+/// ★ Any state but Synced also marks the roster stale: going Offline, or starting a new session,
+/// both mean no roster has arrived for the CURRENT session yet, so the one held is last-known,
+/// not live. Folding it in here makes that structural — it used to hang on three hand-placed
+/// calls in the reconnect loop, and dropping any one of them would have gone unnoticed.
+fn set_conn(flags: &Option<Flags>, v: Conn) {
     if let Some(f) = flags {
-        f.conn_status.store(v, std::sync::atomic::Ordering::SeqCst);
+        if v != Conn::Synced {
+            f.roster_fresh.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        f.conn_status.store(v as u32, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -422,6 +448,24 @@ fn put_stash(stash: &Option<Stash>, entry: StashEntry) {
             v.push(entry);
         }
     }
+}
+
+/// Drop every trace of a chunk set that has been deleted — the partial reassembly, the repair
+/// budget AND the completed-id memory. The last one matters: a peer's item deleted here is
+/// removed locally but the relay refuses a non-owner delete and replays it on the next
+/// reconnect, and the documented behaviour is that it comes back. Remembering it as completed
+/// would have hidden it for the rest of this process's life (review finding #3).
+fn forget_chunk_set(st: &mut State, id: &str) {
+    st.incoming_chunks.remove(id);
+    st.chunk_repairs.remove(id);
+    st.completed_chunk_ids.remove(id);
+}
+
+/// True if the local stash already holds this id fully (Synced) — nothing to reassemble.
+fn stash_holds_synced(stash: &Option<Stash>, id: &str) -> bool {
+    stash.as_ref().is_some_and(|s| {
+        s.lock().map(|v| v.iter().any(|e| e.id == id && e.status == StashStatus::Synced)).unwrap_or(false)
+    })
 }
 
 /// Update the upload status of a local stash item by id (no-op if absent).
@@ -939,6 +983,16 @@ struct State {
     current_content_fp: Option<(String, u64)>,
     /// Inbound chunked-stash reassembly buffers, keyed by stash id.
     incoming_chunks: HashMap<String, ChunkAccum>,
+    /// Ids this process has fully reassembled -> when. Every (re)join the relay replays ALL
+    /// chunk sets it holds, finished ones included; without this, the tail of such a replay grew
+    /// a fresh accumulator for an item we already had (see COMPLETED_CHUNK_ID_TTL_MS).
+    completed_chunk_ids: HashMap<String, u64>,
+    /// Repair reconnects per chunk-set id -> (fruitless repairs in a row, last charge, `have` at
+    /// that charge). Keyed by id, NOT stored on the accumulator: the budget used to die with each
+    /// accumulator instance, so a regrown one started over at zero and "at most 3" never bound
+    /// anything. It resets only on REAL progress (more chunks than at the last charge), so a set
+    /// that is genuinely arriving can keep being repaired while a stuck one stays bounded.
+    chunk_repairs: HashMap<String, (u32, u64, u32)>,
     /// Durable per-origin high-water of APPLIED events (fable A2 anti-replay): an event at
     /// or below this mark is history-only FOREVER — including after a restart, when the
     /// in-memory seen_set/last_applied are gone and a malicious relay could otherwise
@@ -1172,6 +1226,8 @@ pub async fn run(
         syncing: false,
         current_content_fp: None,
         incoming_chunks: HashMap::new(),
+        completed_chunk_ids: HashMap::new(),
+        chunk_repairs: HashMap::new(),
         hlc_watermark: wm_loaded,
         // clamped-on-load = the on-disk values were corrected: start DIRTY so the
         // corrected checkpoint is written back (the poisoned values must not slide
@@ -1200,14 +1256,13 @@ pub async fn run(
     // neither replay old events nor rebroadcast the current clipboard on resume.
     let mut backoff_ms: u64 = 800;
     loop {
-        set_conn(&flags, 1);
+        set_conn(&flags, Conn::Connecting);
         info!(relay = %config.relay_url, device = %config.device_label, "connecting to relay");
         let ws = match connect_retry(&config.relay_url, 6).await {
             Ok(ws) => ws,
             Err(e) => {
                 warn!("relay unreachable: {e}; retry in {backoff_ms}ms");
-                set_devices_offline(&devices);
-                set_conn(&flags, 0);
+                set_conn(&flags, Conn::Offline);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 backoff_ms = backoff_ms.saturating_mul(2).min(20_000);
                 continue;
@@ -1229,14 +1284,15 @@ pub async fn run(
         };
         if let Err(e) = write.send(Message::Text(serde_json::to_string(&hello)?)).await {
             warn!("hello send failed: {e}; reconnecting");
-            set_devices_offline(&devices);
-            set_conn(&flags, 0);
+            set_conn(&flags, Conn::Offline);
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             backoff_ms = backoff_ms.saturating_mul(2).min(20_000);
             continue;
         }
         info!(device = %config.device_label, "connected + hello sent");
-        set_conn(&flags, 2);
+        // ★ Deliberately still Conn::Connecting. This used to flip to "已同步" right here, so a
+        // session stuck in its snapshot replay — or cut before it ended — showed as synced
+        // (docs/review_sync_health_20260923.md, problem 5). The barrier handlers own that.
         st.syncing = false; // clear any stuck catch-up flag from a session that dropped mid-barrier
         st.pending_barrier.clear(); // barrier-racing events from the dead session get re-delivered
 
@@ -1482,6 +1538,7 @@ pub async fn run(
                             }
                         }
                         Some(EngineCmd::DelStash { id }) => {
+                            forget_chunk_set(&mut st, &id); // see forget_chunk_set: a refused delete must be able to come back
                             match enqueue_stash_del(&mut st, &out_tx, id.clone()) {
                                 WriterSend::Refused => {
                                     // Backlog full: KEEP the item locally (the relay still
@@ -1513,27 +1570,15 @@ pub async fn run(
             st.wm_dirty = !save_watermark(&wm_path, &st, &config);
         }
 
-        // link dropped — show devices offline, back off, then reconnect. Reset the
+        // link dropped — the roster becomes unknown (not "all offline": that is a claim about
+        // the OTHER devices we cannot make from here), back off, then reconnect. Reset the
         // backoff only if the session was healthy (>5s), so a connection that dies
         // instantly escalates instead of hot-looping.
-        set_devices_offline(&devices);
-        set_conn(&flags, 0);
+        set_conn(&flags, Conn::Offline);
         let lived = now_ms().saturating_sub(session_start);
         backoff_ms = if lived > 5_000 { 800 } else { backoff_ms.saturating_mul(2).min(20_000) };
         warn!("disconnected after {lived}ms; reconnecting in {backoff_ms}ms");
         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-    }
-}
-
-/// Mark every known device offline in the UI list (called on disconnect so the
-/// config panel stops showing a stale "online" dot during an outage).
-fn set_devices_offline(devices: &Option<Devices>) {
-    if let Some(d) = devices {
-        if let Ok(mut v) = d.lock() {
-            for dev in v.iter_mut() {
-                dev.online = false;
-            }
-        }
     }
 }
 
@@ -1789,14 +1834,23 @@ fn handle_server(
                     *v = list;
                 }
             }
+            if let Some(f) = flags {
+                f.roster_fresh.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
         ServerMsg::SyncBegin { base_cursor } => {
             st.syncing = true;
             st.barrier_base_cursor = base_cursor; // snapshot vs live-racing boundary (I-08)
             st.barrier_had_rejections = false;
         }
-        ServerMsg::SyncComplete { cursor } => {
+        ServerMsg::SyncComplete { cursor, replay_follows } => {
             st.syncing = false;
+            // A relay that replays the stash/chunk snapshot AFTER this barrier reads none of our
+            // uplink until that replay ends, and says so; it gets marked synced by ReplayComplete.
+            // An older relay sends no such frame, and this barrier is all the signal there is.
+            if !replay_follows {
+                set_conn(flags, Conn::Synced);
+            }
             // Flush only the genuinely-LIVE events that raced the barrier (cursor > base):
             // newer than the snapshot, they are re-evaluated now (live-clipboard eligible).
             // Snapshot events (cursor <= base) already applied history-only at receipt — they
@@ -1826,6 +1880,7 @@ fn handle_server(
                 st.outbox.remove(pos);
             }
         }
+        ServerMsg::ReplayComplete => set_conn(flags, Conn::Synced),
         ServerMsg::Pong { .. } => {}
         ServerMsg::Error { message } => warn!("relay error: {message}"),
         ServerMsg::Event { cursor, event } => {
@@ -1883,7 +1938,7 @@ fn handle_server(
         }
         ServerMsg::StashRemoved { id } => {
             remove_stash(stash, &id);
-            st.incoming_chunks.remove(&id); // drop any partial reassembly for a deleted item
+            forget_chunk_set(st, &id);
             // The relay's broadcast echoes back to the DELETER too — that is the delivery
             // confirmation for our own pending deletion (retire the retry tombstone).
             st.pending_stash_del.retain(|(d, _)| d != &id);
@@ -1892,6 +1947,12 @@ fn handle_server(
         ServerMsg::StashAck { id } => {
             set_stash_status(stash, &id, StashStatus::Synced);
             st.uploads.retain(|u| u.id_hex != id); // upload confirmed: stop resending
+            // Our own item is now held in full. A partial copy of it that a reconnect's replay
+            // started building here (while it was still Uploading) is moot — left in place it
+            // drove up to MAX_CHUNK_REPAIRS pointless reconnects (review finding #5).
+            st.incoming_chunks.remove(&id);
+            st.chunk_repairs.remove(&id);
+            st.completed_chunk_ids.insert(id, now_ms());
         }
     }
     Ok(())
@@ -1925,6 +1986,19 @@ fn build_stash_chunk(
 /// dropped and never resent) so their plaintext doesn't sit in memory forever.
 const INCOMING_CHUNK_TTL_MS: u64 = 5 * 60 * 1000;
 
+/// Mirror of clipsync-relay/main.go `chunkSetCompleteTTLMs`: how long the relay keeps a COMPLETE
+/// chunk set — and replays it to every device on every (re)join. Duplicated because it lives in
+/// another language; `completed_chunk_memory_outlives_the_relay_replay_window` reads main.go and
+/// fails if the two drift.
+const RELAY_CHUNK_SET_COMPLETE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// How long this process remembers a chunk-set id it has fully reassembled, and ignores every
+/// further replay of it. ★ Must outlive the relay's retention: forget an id while the relay still
+/// replays it and the phantom-accumulator loop is back (docs/review_sync_health_20260923.md,
+/// problem 1 — 281 reconnects in 4.25h, one 233-chunk item reassembled 84 times, ~11.8GB). The
+/// extra hour absorbs clock skew between this machine and the relay host.
+const COMPLETED_CHUNK_ID_TTL_MS: u64 = RELAY_CHUNK_SET_COMPLETE_TTL_MS + 60 * 60 * 1000;
+
 /// A partial inbound chunk set that has been quiet this long is presumed to be missing chunks
 /// the relay already dropped, and we reconnect to have them replayed.
 ///
@@ -1937,26 +2011,38 @@ const INCOMING_CHUNK_TTL_MS: u64 = 5 * 60 * 1000;
 /// a set has to exceed the queue to lose anything (100 MiB = 400 frames vs a 64-frame queue).
 const CHUNK_REPAIR_STALL_MS: u64 = 20 * 1000;
 
-/// Reconnect-to-repair cycles allowed per chunk set before we stop trying (the set then ages
-/// out via INCOMING_CHUNK_TTL_MS). Prevents a reconnect loop against a set the relay can't
-/// complete — e.g. the uploader died mid-item, so the missing chunks do not exist anywhere.
+/// Consecutive FRUITLESS reconnect-to-repair cycles allowed per chunk-set id (after that the set
+/// arrives on a later natural reconnect, or ages out via INCOMING_CHUNK_TTL_MS). Prevents a
+/// reconnect loop against a set the relay can't complete — e.g. the uploader died mid-item, so
+/// the missing chunks do not exist anywhere. Counted per id in `State::chunk_repairs`; a repair
+/// that brought new chunks resets the count.
 const MAX_CHUNK_REPAIRS: u32 = 3;
 
 /// True iff some partial reassembly has stalled long enough to be worth a repair reconnect.
 /// Charges the attempt to every set it applies to, so one reconnect repairs them all together
 /// and the bound is per set, not per reconnect.
 fn take_chunk_repair(st: &mut State, now: u64) -> Option<(String, u32, u32)> {
+    // A set already held in full is never worth a reconnect, whatever partial copy lingers.
+    let done = &st.completed_chunk_ids;
+    st.incoming_chunks.retain(|id, _| !done.contains_key(id));
     let mut victim = None;
     for (id, a) in st.incoming_chunks.iter_mut() {
-        if a.have < a.total
-            && a.repairs < MAX_CHUNK_REPAIRS
-            && now.saturating_sub(a.last_ms) > CHUNK_REPAIR_STALL_MS
-        {
-            a.repairs += 1;
-            a.last_ms = now; // the replay restarts the clock; don't re-fire on the next tick
-            if victim.is_none() {
-                victim = Some((id.clone(), a.have, a.total));
-            }
+        if a.have >= a.total || now.saturating_sub(a.last_ms) <= CHUNK_REPAIR_STALL_MS {
+            continue;
+        }
+        let spent = st.chunk_repairs.entry(id.clone()).or_insert((0, now, 0));
+        if a.have > spent.2 {
+            spent.0 = 0; // the last repair brought chunks: it is working, not looping
+        }
+        if spent.0 >= MAX_CHUNK_REPAIRS {
+            continue;
+        }
+        spent.0 += 1;
+        spent.1 = now;
+        spent.2 = a.have;
+        a.last_ms = now; // the replay restarts the clock; don't re-fire on the next tick
+        if victim.is_none() {
+            victim = Some((id.clone(), a.have, a.total));
         }
     }
     victim
@@ -1972,6 +2058,25 @@ fn buffer_chunk(st: &mut State, stash: &Option<Stash>, id_hex: String, origin_he
     // last activity, not age, so a slow-but-progressing large upload isn't dropped mid-flight.
     let now = now_ms();
     st.incoming_chunks.retain(|_, a| now.saturating_sub(a.last_ms) <= INCOMING_CHUNK_TTL_MS);
+    st.completed_chunk_ids.retain(|_, t| now.saturating_sub(*t) <= COMPLETED_CHUNK_ID_TTL_MS);
+    st.chunk_repairs.retain(|_, (_, t, _)| now.saturating_sub(*t) <= COMPLETED_CHUNK_ID_TTL_MS);
+    // ★ A chunk of a set we already hold is a replay, never news: the relay re-sends every set
+    // it has on every (re)join. Buffering it is what grew the phantom accumulators — see
+    // COMPLETED_CHUNK_ID_TTL_MS. An item already Synced in the stash (e.g. our own upload,
+    // echoed back by the relay's replay) counts as held too.
+    if let Some(t) = st.completed_chunk_ids.get_mut(&id_hex) {
+        // Refreshed on every hit: remember the id for the full window after the relay's LAST
+        // replay of it, not after our first reassembly — the relay's own retention clock is
+        // reset by re-sent chunks, so a fixed deadline could expire while it still replays.
+        *t = now;
+        return;
+    }
+    if stash_holds_synced(stash, &id_hex) {
+        st.incoming_chunks.remove(&id_hex);
+        st.chunk_repairs.remove(&id_hex);
+        st.completed_chunk_ids.insert(id_hex, now);
+        return;
+    }
     let complete = {
         let acc = st.incoming_chunks.entry(id_hex.clone()).or_insert_with(|| ChunkAccum {
             total,
@@ -1981,7 +2086,6 @@ fn buffer_chunk(st: &mut State, stash: &Option<Stash>, id_hex: String, origin_he
             last_ms: now,
             parts: (0..total).map(|_| None).collect(),
             have: 0,
-            repairs: 0,
         });
         if acc.total != total || (seq as usize) >= acc.parts.len() {
             return; // inconsistent total / out-of-range seq for this id
@@ -2002,6 +2106,9 @@ fn buffer_chunk(st: &mut State, stash: &Option<Stash>, id_hex: String, origin_he
                     None => return,
                 }
             }
+            // Recorded for BOTH outcomes: an oversized item is a decision already made, and
+            // re-downloading it on every replay just to reject it again is the same loop.
+            st.completed_chunk_ids.insert(id_hex.clone(), now);
             if data.len() <= MAX_STASH_BYTES {
                 info!("stash reassembled id={} chunks={} bytes={}", id_hex, total, data.len());
                 put_stash(stash, StashEntry { id: id_hex, name: acc.name, mime: acc.mime, bytes: data, origin: origin_hex, ts_ms: acc.ts_ms, status: StashStatus::Synced });
@@ -2468,6 +2575,8 @@ mod tests {
             unsynced_from_unknown_since: 0,
             current_content_fp: None,
             incoming_chunks: HashMap::new(),
+            completed_chunk_ids: HashMap::new(),
+            chunk_repairs: HashMap::new(),
             hlc_watermark: HashMap::new(),
             wm_dirty: false,
             wm_ticks: 0,
@@ -3599,10 +3708,10 @@ mod tests {
         assert_eq!(stash_status(&stash, 0), StashStatus::Failed);
     }
 
-    fn accum(have: u32, total: u32, last_ms: u64, repairs: u32) -> ChunkAccum {
+    fn accum(have: u32, total: u32, last_ms: u64) -> ChunkAccum {
         ChunkAccum {
             total, name: "f.bin".into(), mime: "application/octet-stream".into(), ts_ms: 0,
-            last_ms, parts: (0..total).map(|_| None).collect(), have, repairs,
+            last_ms, parts: (0..total).map(|_| None).collect(), have,
         }
     }
 
@@ -3613,11 +3722,11 @@ mod tests {
     fn stalled_partial_chunk_set_requests_a_repair_reconnect() {
         let mut st = test_state([9u8; 32], [1u8; 16]);
         let now = 1_000_000u64;
-        st.incoming_chunks.insert("aa".into(), accum(64, 400, now - CHUNK_REPAIR_STALL_MS - 1, 0));
+        st.incoming_chunks.insert("aa".into(), accum(64, 400, now - CHUNK_REPAIR_STALL_MS - 1));
 
         let got = take_chunk_repair(&mut st, now).expect("stalled partial set must ask for repair");
         assert_eq!((got.1, got.2), (64, 400));
-        assert_eq!(st.incoming_chunks["aa"].repairs, 1, "the attempt must be charged");
+        assert_eq!(st.chunk_repairs["aa"].0, 1, "the attempt must be charged");
         assert!(take_chunk_repair(&mut st, now).is_none(), "clock restarts — no re-fire next tick");
     }
 
@@ -3627,8 +3736,8 @@ mod tests {
     fn active_or_complete_chunk_sets_never_trigger_repair() {
         let mut st = test_state([9u8; 32], [1u8; 16]);
         let now = 1_000_000u64;
-        st.incoming_chunks.insert("fresh".into(), accum(10, 400, now - 1_000, 0));
-        st.incoming_chunks.insert("done".into(), accum(400, 400, now - 60_000, 0));
+        st.incoming_chunks.insert("fresh".into(), accum(10, 400, now - 1_000));
+        st.incoming_chunks.insert("done".into(), accum(400, 400, now - 60_000));
         assert!(take_chunk_repair(&mut st, now).is_none());
     }
 
@@ -3638,12 +3747,260 @@ mod tests {
     fn chunk_repair_reconnects_are_bounded() {
         let mut st = test_state([9u8; 32], [1u8; 16]);
         let mut now = 1_000_000u64;
-        st.incoming_chunks.insert("aa".into(), accum(64, 400, now - CHUNK_REPAIR_STALL_MS - 1, 0));
+        st.incoming_chunks.insert("aa".into(), accum(64, 400, now - CHUNK_REPAIR_STALL_MS - 1));
         for _ in 0..MAX_CHUNK_REPAIRS {
             assert!(take_chunk_repair(&mut st, now).is_some());
             now += CHUNK_REPAIR_STALL_MS + 1;
         }
         assert!(take_chunk_repair(&mut st, now).is_none(), "must stop after MAX_CHUNK_REPAIRS");
+    }
+
+    /// ★ The phantom-accumulator loop (docs/review_sync_health_20260923.md, problem 1). Every
+    /// reconnect the relay replays ALL chunk sets, including ones this device already holds. An
+    /// interrupted replay leaves a tail {k+1..N-1} buffered; the next replay completes the set at
+    /// seq k (accumulator removed), and the rest of that SAME replay used to grow a brand-new
+    /// accumulator for the finished id — stalled, repair budget 0, reconnect, repeat. Measured
+    /// 2026-09-22: 281 reconnects in 4.25h, one 233-chunk item reassembled 84 times, ~11.8GB.
+    fn phantom_replay_scenario(stash: Option<Stash>) -> State {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let id = "cec8f41d".to_string();
+        let total = 5u32;
+        let feed = |st: &mut State, seq: u32| {
+            buffer_chunk(st, &stash, id.clone(), "0a".into(), seq, total, "f.bin".into(),
+                "application/octet-stream".into(), 0, vec![seq as u8]);
+        };
+        // an interrupted replay left the tail buffered
+        feed(&mut st, 3);
+        feed(&mut st, 4);
+        // the next replay sends 0..N-1: the set completes at seq 2 ...
+        for seq in 0..total {
+            feed(&mut st, seq);
+        }
+        // ... and seqs 3, 4 of that same replay must not start over
+        assert!(!st.incoming_chunks.contains_key(&id), "phantom accumulator grown from a completed set");
+        // every later reconnect replays the whole set again — it must be ignored outright
+        for seq in 0..total {
+            feed(&mut st, seq);
+        }
+        assert!(st.incoming_chunks.is_empty(), "a full replay of a finished set must not buffer anything");
+        assert!(take_chunk_repair(&mut st, now_ms() + CHUNK_REPAIR_STALL_MS + 1).is_none(),
+            "nothing left that could trigger a repair reconnect");
+        st
+    }
+
+    #[test]
+    fn replayed_chunks_of_a_completed_set_never_grow_a_phantom_accumulator() {
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        phantom_replay_scenario(stash.clone());
+        assert_eq!(stash.unwrap().lock().unwrap().len(), 1, "item reassembled exactly once");
+    }
+
+    /// Same loop with NO local copy to lean on — an item reassembled but not kept (oversized, or
+    /// a host without a stash). Only the completed-id memory can stop it. Kept separate because
+    /// with a stash present the Synced-entry check also blocks the loop, and one guard would
+    /// silently cover for the other breaking (mutation-checked: that is exactly what happened).
+    #[test]
+    fn completed_id_memory_alone_stops_the_phantom_loop() {
+        phantom_replay_scenario(None);
+    }
+
+    /// Our own upload comes back in the relay's replay on every reconnect. Already Synced here,
+    /// so there is nothing to reassemble — not even once. Pins the stash check independently of
+    /// the completed-id memory (this device never reassembled the item, it SENT it).
+    #[test]
+    fn replay_of_our_own_synced_upload_is_not_reassembled() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(vec![StashEntry {
+            id: "ownup".into(), name: "f.bin".into(), mime: "application/octet-stream".into(),
+            bytes: vec![1, 2, 3], origin: to_hex(&[1u8; 16]), ts_ms: 0, status: StashStatus::Synced,
+        }])));
+        buffer_chunk(&mut st, &stash, "ownup".into(), to_hex(&[1u8; 16]), 0, 3, "f.bin".into(),
+            "application/octet-stream".into(), 0, vec![1]);
+        assert!(st.incoming_chunks.is_empty(), "a chunk of an item we already hold must not be buffered");
+    }
+
+    /// The bound on repair reconnects is per chunk set for this process's life — not per
+    /// accumulator instance. The loop above survived its "at most 3" because each new instance
+    /// started at repairs=0; this pins the budget to the id, so even a regrown accumulator (the
+    /// failure mode if the completed-id guard ever misses) cannot reopen it.
+    #[test]
+    fn chunk_repair_budget_survives_accumulator_recreation() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let mut now = 1_000_000u64;
+        for _ in 0..MAX_CHUNK_REPAIRS {
+            st.incoming_chunks.insert("aa".into(), accum(3, 233, now - CHUNK_REPAIR_STALL_MS - 1));
+            assert!(take_chunk_repair(&mut st, now).is_some());
+            st.incoming_chunks.remove("aa"); // evicted / completed — and later regrown
+            now += CHUNK_REPAIR_STALL_MS + 1;
+        }
+        st.incoming_chunks.insert("aa".into(), accum(3, 233, now - CHUNK_REPAIR_STALL_MS - 1));
+        assert!(take_chunk_repair(&mut st, now).is_none(),
+            "a recreated accumulator must not get a fresh repair budget");
+    }
+
+    /// The completed-id memory is only a fix while it outlives the relay's replay window; the
+    /// relay constant lives in Go, so read it from main.go instead of trusting the mirror.
+    #[test]
+    fn completed_chunk_memory_outlives_the_relay_replay_window() {
+        let go = include_str!("../../clipsync-relay/main.go");
+        let line = go.lines().find(|l| l.trim_start().starts_with("chunkSetCompleteTTLMs"))
+            .expect("chunkSetCompleteTTLMs not found in main.go — renamed? update this guard");
+        let rhs = line.split('=').nth(1).expect("no '=' on the constant line");
+        let relay_ms: u64 = rhs.split('*').map(|f| f.trim().parse::<u64>().expect("non-numeric factor")).product();
+        assert_eq!(relay_ms, RELAY_CHUNK_SET_COMPLETE_TTL_MS, "mirror drifted from main.go");
+        assert!(COMPLETED_CHUNK_ID_TTL_MS > relay_ms, "must outlive the relay's replay of complete sets");
+    }
+
+    fn conn_of(f: &Option<Flags>) -> u32 {
+        f.as_ref().unwrap().conn_status.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn fresh_of(f: &Option<Flags>) -> bool {
+        f.as_ref().unwrap().roster_fresh.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// "已同步" means the session is LIVE — the relay is reading our uplink — not that a hello was
+    /// written. On a relay that announces `replay_follows`, that is after replay_complete: the
+    /// stash/chunk replay comes after the barrier, measured minutes, with our uplink unread
+    /// throughout (docs/review_sync_health_20260923.md, problem 5; review finding #1 showed the
+    /// first version of this fix, which trusted sync_complete, missed exactly that window).
+    #[test]
+    fn connection_reads_synced_only_once_the_replay_is_done() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, false)));
+        let clip = crate::platform::mock::MockClipboard::new();
+
+        set_conn(&flags, Conn::Connecting); // what the reconnect loop sets for a new session
+        handle_server(r#"{"type":"sync_begin","base_cursor":0}"#, &mut st, &clip, &None, &None, &flags, &None).unwrap();
+        handle_server(r#"{"type":"sync_complete","cursor":0,"replay_follows":true}"#, &mut st, &clip, &None, &None, &flags, &None).unwrap();
+        assert_eq!(conn_of(&flags), Conn::Connecting as u32, "barrier done but replay still running: not live");
+        handle_server(r#"{"type":"replay_complete"}"#, &mut st, &clip, &None, &None, &flags, &None).unwrap();
+        assert_eq!(conn_of(&flags), Conn::Synced as u32);
+    }
+
+    /// An older relay sends neither the flag nor replay_complete; the barrier must still be
+    /// enough, or a mixed rollout would leave every client stuck on "连接中".
+    #[test]
+    fn an_older_relay_is_synced_at_the_barrier() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, false)));
+        let clip = crate::platform::mock::MockClipboard::new();
+        set_conn(&flags, Conn::Connecting);
+        handle_server(r#"{"type":"sync_complete","cursor":0}"#, &mut st, &clip, &None, &None, &flags, &None).unwrap();
+        assert_eq!(conn_of(&flags), Conn::Synced as u32);
+    }
+
+    /// Pins the other half at the only place it can regress: the reconnect loop must never mark
+    /// the session synced itself. It is async and network-bound, so instead of driving it, assert
+    /// the barrier handlers are the only writers of Conn::Synced. (A bare literal 2 — the original
+    /// regression — no longer compiles: set_conn takes a Conn.)
+    #[test]
+    fn only_the_sync_barrier_marks_the_connection_synced() {
+        let src = include_str!("sync.rs");
+        // split at the test MODULE, not the first #[cfg(test)] — there is an earlier one
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(prod.contains("ServerMsg::ReplayComplete"), "split point moved; this guard would be hollow");
+        assert_eq!(prod.matches("set_conn(flags, Conn::Synced)").count(), 2,
+            "Conn::Synced is set only by SyncComplete (older relays) and ReplayComplete");
+        assert_eq!(prod.matches("Conn::Synced)").count(), 2, "no other writer of Conn::Synced");
+    }
+
+    /// A drop of OUR link says nothing about the other devices. The old code rewrote the whole
+    /// roster to offline on every disconnect, and the relay then re-sent it only after the full
+    /// replay — so the panel showed "已同步" with every device, including this one, offline.
+    /// Now leaving Synced marks the roster unknown (structurally, inside set_conn) and keeps the
+    /// last-known state for the UI to grey out.
+    #[test]
+    fn a_disconnect_makes_the_roster_unknown_not_offline() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, false)));
+        let devices: Option<Devices> = Some(Arc::new(Mutex::new(Vec::new())));
+        let clip = crate::platform::mock::MockClipboard::new();
+
+        assert!(!fresh_of(&flags), "no roster has been received yet");
+        handle_server(r#"{"type":"devices","devices":[{"device_id":"pc","label":"PC","online":true,"last_seen":1}]}"#,
+            &mut st, &clip, &None, &None, &flags, &devices).unwrap();
+        assert!(fresh_of(&flags));
+        set_conn(&flags, Conn::Synced);
+        assert!(fresh_of(&flags), "becoming synced must not discard the roster that just arrived");
+
+        set_conn(&flags, Conn::Offline);
+        assert!(!fresh_of(&flags), "after our disconnect the roster is unknown");
+        assert!(devices.as_ref().unwrap().lock().unwrap()[0].online,
+            "the last-known state is kept, not overwritten with a guess");
+
+        handle_server(r#"{"type":"devices","devices":[{"device_id":"pc","label":"PC","online":true,"last_seen":1}]}"#,
+            &mut st, &clip, &None, &None, &flags, &devices).unwrap();
+        set_conn(&flags, Conn::Connecting);
+        assert!(!fresh_of(&flags), "a new session starts with no roster of its own");
+    }
+
+    /// The per-id budget bounds FRUITLESS repairs, not repairs: a set that gains chunks from a
+    /// repair keeps being repairable (review finding #2 — a lifetime cap could leave a genuinely
+    /// arriving set unrepaired for a day), while a stuck one still stops at MAX_CHUNK_REPAIRS.
+    #[test]
+    fn a_repair_that_brings_chunks_restores_the_budget() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let mut now = 1_000_000u64;
+        st.incoming_chunks.insert("aa".into(), accum(64, 400, now - CHUNK_REPAIR_STALL_MS - 1));
+        for _ in 0..MAX_CHUNK_REPAIRS {
+            assert!(take_chunk_repair(&mut st, now).is_some());
+            now += CHUNK_REPAIR_STALL_MS + 1;
+        }
+        assert!(take_chunk_repair(&mut st, now).is_none(), "three fruitless repairs: stop");
+
+        st.incoming_chunks.get_mut("aa").unwrap().have = 200; // later chunks did arrive
+        assert!(take_chunk_repair(&mut st, now).is_some(), "progress must restore the budget");
+    }
+
+    /// A set already held in full is never worth a reconnect, whatever partial copy of it lingers.
+    #[test]
+    fn take_chunk_repair_ignores_sets_already_completed() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let now = 1_000_000u64;
+        st.incoming_chunks.insert("aa".into(), accum(3, 233, now - CHUNK_REPAIR_STALL_MS - 1));
+        st.completed_chunk_ids.insert("aa".into(), now);
+        assert!(take_chunk_repair(&mut st, now).is_none());
+        assert!(st.incoming_chunks.is_empty(), "the moot partial copy is dropped, not kept around");
+    }
+
+    /// Deleting an item forgets it completely: the relay refuses a non-owner delete and replays
+    /// the item on the next reconnect, and it must come back (review finding #3).
+    #[test]
+    fn a_deleted_item_can_be_received_again() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(Vec::new())));
+        let clip = crate::platform::mock::MockClipboard::new();
+        let feed_all = |st: &mut State| for seq in 0..3u32 {
+            buffer_chunk(st, &stash, "peerit".into(), "0b".into(), seq, 3, "f.bin".into(),
+                "application/octet-stream".into(), 0, vec![seq as u8]);
+        };
+        feed_all(&mut st);
+        assert_eq!(stash.as_ref().unwrap().lock().unwrap().len(), 1);
+
+        handle_server(r#"{"type":"stash_removed","id":"peerit"}"#, &mut st, &clip, &None, &stash, &None, &None).unwrap();
+        assert!(stash.as_ref().unwrap().lock().unwrap().is_empty());
+        feed_all(&mut st);
+        assert_eq!(stash.as_ref().unwrap().lock().unwrap().len(), 1, "a later replay must bring it back");
+    }
+
+    /// A reconnect mid-upload replays our own partial set back to us and grows an accumulator.
+    /// Once the relay acks the upload that copy is moot and must not drive repair reconnects
+    /// (review finding #5: up to MAX_CHUNK_REPAIRS of them).
+    #[test]
+    fn our_own_acked_upload_never_drives_a_repair() {
+        let mut st = test_state([9u8; 32], [1u8; 16]);
+        let stash: Option<Stash> = Some(Arc::new(Mutex::new(vec![StashEntry {
+            id: "ownup".into(), name: "f.bin".into(), mime: "application/octet-stream".into(),
+            bytes: vec![1, 2, 3], origin: to_hex(&[1u8; 16]), ts_ms: 0, status: StashStatus::Uploading,
+        }])));
+        let clip = crate::platform::mock::MockClipboard::new();
+        buffer_chunk(&mut st, &stash, "ownup".into(), to_hex(&[1u8; 16]), 0, 3, "f.bin".into(),
+            "application/octet-stream".into(), 0, vec![1]);
+        assert!(st.incoming_chunks.contains_key("ownup"), "precondition: the replay grew a partial copy");
+
+        handle_server(r#"{"type":"stash_ack","id":"ownup"}"#, &mut st, &clip, &None, &stash, &None, &None).unwrap();
+        assert!(take_chunk_repair(&mut st, now_ms() + CHUNK_REPAIR_STALL_MS + 1).is_none());
+        assert!(st.incoming_chunks.is_empty());
     }
 
     fn stash_status(stash: &Option<Stash>, idx: usize) -> StashStatus {

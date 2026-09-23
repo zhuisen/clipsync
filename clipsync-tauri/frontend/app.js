@@ -92,7 +92,7 @@ function renderConn(status) {
   // when online, carry the online-peer count in the chip (Snapslate-style informative sub-chip);
   // falls back to the bare state word when the device roster isn't loaded yet.
   let text = s[1];
-  if (status === 2) {
+  if (status === 2 && cfg.roster_fresh) {   // never count peers from a stale roster
     const n = (cfg.devices || []).filter((d) => d.online && !d.is_self).length;
     if (n > 0) text += ` · ${n} 台设备`;
   }
@@ -372,7 +372,8 @@ function applyConfigUI() {
   // settings-window sidebar footer status: online count + E2EE
   { const ss = document.getElementById("cfgSideStatus");
     if (ss) { const on = (cfg.devices || []).filter((d) => d.online).length;
-      ss.className = "sync-pill online"; ss.textContent = `${on} 台在线 · ${cfg.has_group_key ? "端到端加密" : "未加密"}`; } }
+      const who = cfg.roster_fresh ? `${on} 台在线` : "设备状态未知";
+      ss.className = "sync-pill online"; ss.textContent = `${who} · ${cfg.has_group_key ? "端到端加密" : "未加密"}`; } }
   applyTheme(cfg.theme || "dark");
   renderHotkey();
 }
@@ -401,20 +402,27 @@ function renderDevices() {
     el.innerHTML = `<div class="dev-empty"><div class="row-sub">同账号 + 同 group_key 的设备会自动出现在这里。</div></div>`;
     return;
   }
+  // ★ roster_fresh=false: this session has no roster from the relay yet (startup, or OUR link
+  // dropped). Every row is UNKNOWN — not offline — and nothing may be removed or folded on the
+  // strength of it. Uses the last-known state only to grey the dot.
+  const known = !!cfg.roster_fresh;
   // fold same-name offline duplicates of an online device into one collapsed 「N 条旧记录」 row
   // (design 02: 同名设备的历史配对默认折叠, humanized time — not flattened into the main list).
   const onlineNames = new Set(visible.filter((d) => d.online).map((d) => d.label || "设备"));
-  const stale = visible.filter((d) => !d.online && !d.is_self && onlineNames.has(d.label || "设备"));
+  const stale = known ? visible.filter((d) => !d.online && !d.is_self && onlineNames.has(d.label || "设备")) : [];
   const staleIds = new Set(stale.map((d) => d.device_id));
   const primary = visible.filter((d) => !staleIds.has(d.device_id));
   const rowHtml = (d) => {
     const name = esc(d.label || "设备");
     const self = d.is_self ? `<span class="dev-self">这台</span>` : "";
-    const stat = d.online
+    const stat = !known
+      ? `<div class="dev-stat off"><span class="d"></span>状态未知</div>`
+      : d.online
       ? `<div class="dev-stat on"><span class="d"></span>在线</div>`
       : `<div class="dev-stat off"><span class="d"></span>${d.last_seen ? esc(rel(d.last_seen)) : "离线"}</div>`;
-    // remove (forget) only offline, non-self devices — a live device can't be removed
-    const del = (!d.online && !d.is_self && d.device_id)
+    // remove (forget) only offline, non-self devices — a live device can't be removed, and a
+    // device whose state is unknown must not be offered for removal as if it were offline
+    const del = (known && !d.online && !d.is_self && d.device_id)
       ? `<div class="dev-del" data-del-dev="${esc(d.device_id)}" title="从列表移除（该设备再次上线会重新出现）">✕</div>` : "";
     return `<div class="dev-row${d.online ? "" : " offline"}"><div class="dev-box"><span class="dev-ic"></span></div><div class="dev-name"><span class="nm">${name}</span>${self}</div>${stat}${del}</div>`;
   };
@@ -1057,6 +1065,10 @@ setInterval(async () => {
     if (!c) return;
     cfg.devices = c.devices;
     cfg.hidden_devices = c.hidden_devices;
+    // ★ Must travel with devices: `online` is masked by it, and every "unknown" rendering keys on
+    // it. The first version of this fix forgot it here, so it froze at whatever value the window
+    // opened with — the whole unknown-roster state was dead in practice (review finding #4).
+    cfg.roster_fresh = c.roster_fresh;
     if (lastState) renderConn(lastState.engine_error ? 0 : lastState.sync_status); // update the pill count now
     if (sheet.classList.contains("show")) renderDevices();
   } catch (e) {}
@@ -1075,7 +1087,7 @@ function applyQuickUI() {
   const pm = cfg.panel_mode || "window";
   document.querySelectorAll("#qsModeSeg .seg-opt").forEach((o) => o.classList.toggle("active", o.dataset.mode === pm));
   const on = (cfg.devices || []).filter((d) => d.online).length;
-  const qh = document.querySelector("#qsDevices .qs-hint"); if (qh) qh.textContent = `${on} 台在线`;
+  const qh = document.querySelector("#qsDevices .qs-hint"); if (qh) qh.textContent = cfg.roster_fresh ? `${on} 台在线` : "设备状态未知";
   if (appVer) { const qv = document.getElementById("qsVer"); if (qv) qv.textContent = "v" + appVer; }
 }
 {

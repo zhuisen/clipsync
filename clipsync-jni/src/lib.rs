@@ -321,6 +321,10 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStatus(
 ) -> jstring {
     let json = with_engine(|e| {
         let conn = e.flags.conn_status.load(std::sync::atomic::Ordering::SeqCst);
+        // Stale roster (no relay roster yet this session) never reports a device online — the
+        // engine now keeps the last-known list across a disconnect instead of rewriting it to
+        // offline, so the Android UI keeps its old semantics by masking here.
+        let fresh = e.flags.roster_fresh.load(std::sync::atomic::Ordering::SeqCst);
         let devices: Vec<serde_json::Value> = e
             .devices
             .lock()
@@ -330,7 +334,7 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStatus(
                     // and without it every row shares the same empty key — hiding one would hide
                     // them all.
                     .map(|x| serde_json::json!({
-                        "id": x.device_id, "label": x.label, "online": x.online,
+                        "id": x.device_id, "label": x.label, "online": x.online && fresh,
                     }))
                     .collect()
             })
@@ -342,7 +346,8 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStatus(
             .and_then(|h| h.first().map(|i| i.text.clone()));
         serde_json::json!({
             "running": true,
-            "conn": conn,          // 0 offline / 1 connecting / 2 online
+            "conn": conn,          // 0 offline / 1 connecting (until the join replay is done) / 2 synced
+            "roster_fresh": fresh,
             "devices": devices,
             "latest": latest,
         })

@@ -107,6 +107,13 @@ async fn main() -> anyhow::Result<()> {
     let devices: sync::Devices = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
 
+    // Built before the backend so the mock control plane can read roster freshness (DEVS).
+    let flags: sync::Flags = std::sync::Arc::new(sync::EngineFlags::new(
+        args.paused,
+        !args.no_image_sync,
+        args.retention,
+        false,
+    ));
     let clipboard: Arc<dyn Clipboard> = match clipboard.as_str() {
         "mock" => {
             let mock = Arc::new(MockClipboard::new());
@@ -115,8 +122,9 @@ async fn main() -> anyhow::Result<()> {
                 let tx = cmd_tx.clone();
                 let st = stash.clone();
                 let dv = devices.clone();
+                let fl = flags.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = control::run(addr, c, Some(tx), Some(st), Some(dv)).await {
+                    if let Err(e) = control::run(addr, c, Some(tx), Some(st), Some(dv), Some(fl)).await {
                         eprintln!("control server error: {e}");
                     }
                 });
@@ -146,11 +154,5 @@ async fn main() -> anyhow::Result<()> {
         other => anyhow::bail!("unknown clipboard backend: {other}"),
     };
 
-    let flags: sync::Flags = std::sync::Arc::new(sync::EngineFlags::new(
-        args.paused,
-        !args.no_image_sync,
-        args.retention,
-        false,
-    ));
     sync::run(cfg, clipboard, None, Some(stash), Some(cmd_rx), Some(flags), Some(devices)).await
 }

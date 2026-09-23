@@ -991,6 +991,18 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// ★ Presence goes out FIRST — before sync_begin, the lastClip snapshot and the stash/chunk
+	// replay. It used to be sent only after the replay (and lossily): a device with ~130MB of
+	// chunk sets to replay spent minutes, often its whole session, with an empty roster, and every
+	// other device saw it offline the entire time while the relay itself had it online. Measured
+	// 2026-09-22: 248 sessions ended before the roster was ever sent
+	// (docs/review_sync_health_20260923.md, problem 5). The joiner's queue has only just been
+	// registered, so its copy is not realistically dropped (a 42k-join loopback stress test lost
+	// none). The post-replay broadcast below stays as a best-effort refresh for a roster that
+	// changed mid-replay — it is lossy, and right after a big replay the queue may still be full.
+	// Pinned by presence_test.go.
+	broadcastDevices(acc)
+
 	// Tell the room what the join-time sweep expired — AFTER the writer is running: with a
 	// big sweep (>64 removals) and no consumer yet, notifications would otherwise park on a
 	// full channel and time out one by one.
@@ -1007,7 +1019,11 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 			log.Printf("lastClip replay FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
 		}
 	}
-	if !deliver(c, mustJSON(map[string]any{"type": "sync_complete", "cursor": base})) {
+	// replay_follows: the stash/chunk replay below comes AFTER the barrier, and until it finishes
+	// this goroutine reads none of the client's uplink (the read loop starts after it). A client
+	// that sees this flag must not show "synced" until replay_complete — see the end of the replay.
+	// Older clients ignore the unknown field and keep their old behaviour.
+	if !deliver(c, mustJSON(map[string]any{"type": "sync_complete", "cursor": base, "replay_follows": true})) {
 		log.Printf("sync_complete FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
 	}
 	// The legacy whole-item stash replays as INDIVIDUAL stash_item frames, never one giant
@@ -1045,6 +1061,11 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		log.Printf("chunk replay INCOMPLETE account=%s device=%s dropped=%d frames", hl.Account, hl.DeviceID, chunkReplayFailed)
 		deliver(c, mustJSON(map[string]any{"type": "error", "message": "chunk replay incomplete; reconnect to refetch"}))
 	}
+	// ★ The session is only really live from here: the read loop below is what makes our clips
+	// reach the room. Reliable deliver — it is the client's only signal that "已同步" is now
+	// true (docs/review_sync_health_20260923.md, problem 5: sync_complete used to be that signal,
+	// but it precedes a replay that measured minutes, with the uplink unread throughout).
+	deliver(c, mustJSON(map[string]any{"type": "replay_complete"}))
 	log.Printf("connect account=%s device=%s base_cursor=%d stash=%d chunk_sets=%d", hl.Account, hl.DeviceID, base, len(stashItems), len(chunkSnaps))
 	broadcastDevices(acc)
 

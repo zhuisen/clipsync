@@ -630,7 +630,16 @@ pub enum ServerMsg {
     #[serde(rename = "event")]
     Event { cursor: u64, event: ClipEvent },
     #[serde(rename = "sync_complete")]
-    SyncComplete { cursor: u64 },
+    SyncComplete {
+        cursor: u64,
+        /// Set by relays that replay the stash/chunk snapshot AFTER the barrier and signal its
+        /// end with `replay_complete`. Absent (false) on older relays.
+        #[serde(default)]
+        replay_follows: bool,
+    },
+    /// The join-time stash/chunk replay is done and the relay is now reading our uplink.
+    #[serde(rename = "replay_complete")]
+    ReplayComplete,
     #[serde(rename = "ack")]
     Ack { event_id: String, cursor: u64 },
     #[serde(rename = "pong")]

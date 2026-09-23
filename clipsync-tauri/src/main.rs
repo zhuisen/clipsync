@@ -1109,6 +1109,13 @@ fn get_config(state: State<AppState>) -> Value {
     let f = config::load(&state.cfg_path);
     let has_token = f.token.as_deref().map(|t| !t.is_empty() && !t.starts_with('<')).unwrap_or(false);
     let has_gk = f.group_key.as_deref().map(|t| !t.is_empty() && !t.starts_with('<')).unwrap_or(false);
+    // ★ Whether this session has received the relay's roster. When it has not (startup, or any
+    // time our own link dropped), `online` is reported false for everyone — never claim a device
+    // is online on stale data — and the UI renders the rows as UNKNOWN, not offline: our outage
+    // says nothing about the other devices. `last_online` keeps the last-known state so the list
+    // does not reshuffle or empty out on every reconnect (docs/review_sync_health_20260923.md,
+    // problem 5: the panel read "已同步" with every device, this one included, offline).
+    let roster_fresh = state.flags.roster_fresh.load(Ordering::SeqCst);
     let devices: Vec<Value> = state
         .devices
         .lock()
@@ -1118,7 +1125,8 @@ fn get_config(state: State<AppState>) -> Value {
                 .map(|d| {
                     json!({
                         "label": if d.label.is_empty() { "设备".to_string() } else { d.label.clone() },
-                        "online": d.online,
+                        "online": d.online && roster_fresh,
+                        "last_online": d.online,
                         "last_seen": d.last_seen,
                         "is_self": d.device_id == state.own_device,
                         "device_id": d.device_id.clone(),
@@ -1130,7 +1138,7 @@ fn get_config(state: State<AppState>) -> Value {
                 let key = |x: &Value| {
                     (
                         !x["is_self"].as_bool().unwrap_or(false),
-                        !x["online"].as_bool().unwrap_or(false),
+                        !x["last_online"].as_bool().unwrap_or(false),
                         -x["last_seen"].as_i64().unwrap_or(0),
                     )
                 };
@@ -1141,6 +1149,7 @@ fn get_config(state: State<AppState>) -> Value {
         .unwrap_or_default();
     json!({
         "devices": devices,
+        "roster_fresh": roster_fresh,
         "relay": f.relay,
         "account": f.account,
         "device": f.device.unwrap_or_else(|| state.device.clone()),
