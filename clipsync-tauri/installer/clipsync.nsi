@@ -5,7 +5,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !define APPNAME "Clipsync"
-!define APPVER "0.9.3"
+!define APPVER "0.9.4"
 !define EXE "clipsync.exe"
 
 Name "${APPNAME}"

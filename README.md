@@ -2,7 +2,7 @@
 
 跨设备端到端加密剪贴板同步 App（macOS + Windows + Android）。菜单栏/托盘常驻、纯 VPS relay、强制 E2EE、文本 + 图片 + 共享文件。
 
-状态：**可用**（最新 **v0.9.3**）。Tauri 2 GUI + Rust 同步引擎，Android 端复用同一个引擎；macOS `.dmg` / Windows NSIS 安装器 + 免安装 zip / Android `.apk` 见 [Releases](https://github.com/zhuisen/clipsync/releases)。
+状态：**可用**（最新 **v0.9.4**）。Tauri 2 GUI + Rust 同步引擎，Android 端复用同一个引擎；macOS `.dmg` / Windows NSIS 安装器 + 免安装 zip / Android `.apk` 见 [Releases](https://github.com/zhuisen/clipsync/releases)。
 
 ## 功能
 - **剪贴板历史**：文本 + 图片；置顶（豁免保留上限 + 自动清理）、搜索、移到顶去重、重启持久化、RTF 富文本保留、键盘导航（↑↓ 选择 / Enter 复制 / Shift+Enter 纯文本 / ⌘·Ctrl+1–9 / Esc 收起）。

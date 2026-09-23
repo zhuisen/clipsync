@@ -1,6 +1,6 @@
 # Clipsync 架构
 
-> 当前状态文档（v0.9.3）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
+> 当前状态文档（v0.9.4）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
 > 设计/研究的历史记录见 `docs/` 下其它时点性文件（`architecture_decision_3way_*` 等）。
 
 ## 总体形态
@@ -45,7 +45,7 @@ workspace 成员：`["clipsync-daemon", "clipsync-tauri", "clipsync-jni"]`（`cl
 
 | 模块 | 作用 |
 |---|---|
-| `sync.rs` | 状态机：连 relay、`hello`、收发 event、HLC LWW 全序、防回环（**像素级 `image_fp` + `current_content_fp` 5s 窗 + `WriteOutcome` 三态**，v0.2.9）、断线重连、`Devices` 名册（relay 广播驱动）、`EngineFlags.conn_status`（0 离线 / 1 连接中 / 2 在线）|
+| `sync.rs` | 状态机：连 relay、`hello`、收发 event、HLC LWW 全序、防回环（**像素级 `image_fp` + `current_content_fp` 5s 窗 + `WriteOutcome` 三态**，v0.2.9）、断线重连、`Devices` 名册（relay 广播驱动，`EngineFlags.roster_fresh` 标记本会话是否已收到）、`EngineFlags.conn_status`（类型化 `Conn`：0 离线 / 1 连接中 / 2 已同步，**只由屏障处理器置 2**）|
 | `crypto.rs` | GroupKey→HKDF 子密钥（`K_clip` / `K_event_id`）；XChaCha20-Poly1305 内容加密；`event_id = HMAC(K_event_id, …)`（不含明文哈希）；定长二进制 AAD 绑进 AEAD；**SPAKE2 平衡 PAKE 配对握手**（`spake2` crate，v0.3.0 起接 relay `/pair` 线，取代早期裸 ephemeral X25519） |
 | `model.rs` | `Bundle`（多格式：text/plain · image/png · text/rtf）、`DeviceInfo`、WS 消息类型、HLC |
 | `platform/` | `Clipboard` trait + 4 后端：`macos`(NSPasteboard/objc；读**优先 `public.png`、回落 `public.tiff` 经 `NSBitmapImageRep` 重编码**——`writeObjects([NSImage])` 只产 TIFF，v0.9.2 前这类复制被静默丢弃)、`windows`(Win32；读优先 PNG 格式，回落 `CF_DIBV5`→`CF_DIB`；写 **`CF_DIBV5`（定义 alpha 通道）+ 不透明 `CF_DIB` 兜底 + PNG**，v0.3.1 修透明图粘贴成空白)、**`android`**(**邮箱式**：引擎不直接碰剪贴板，只往 mailbox 投递「待写入」、从 mailbox 取「已观察到」，由 Kotlin 侧在有焦点时搬运，v0.8.0)、`mock`(内存，测试) |
@@ -70,6 +70,9 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
   - **`WriteOutcome` 三态**（`Written(seq)` / `Abandoned` / `Failed`）：写剪贴板返回真实成败 + 写后序列号（持锁期读，收紧 TOCTOU）；写成或被抢先（`Abandoned`）都登记 `current_content_fp`（覆盖同机第二实例），`Failed` 不登记、绝不谎报 current。
   - app-private write-token marker 保留为快路提示；远端事件落地仍有 **3s 本地复制 grace**，避免覆盖用户刚复制的内容。
 - **设备名册**：relay **权威**。relay 在 `Devices` 消息里广播某 account 的设备在线状态，客户端**整体替换**本地名册；离线设备保留（带 `last_seen`）直到 relay 进程重启。
+  - ★ **join 时名册最先发**（v0.9.4）：`devices → sync_begin → lastClip → sync_complete → 收纳箱/分片重放 → replay_complete`。之前名册排在重放之后且走 lossy 投递，大件重放期间本机名册为空、其它设备看本机一直离线。
+  - ★ **我们断线 ≠ 别的设备离线**（v0.9.4）：离开 `Conn::Synced` 即 `roster_fresh=false`（结构性地在 `set_conn` 里完成），保留上次状态；`get_config` / JNI / mock `DEVS` 在过期期间一律屏蔽 `online`，桌面端显示「状态未知」且不给「移除」。
+- **连接状态「已同步」= 会话真正可用**（v0.9.4）：`sync_complete` 在收纳箱/分片重放**之前**到达，而重放期间 relay 不读上行（实测可达数分钟）。新 relay 在 `sync_complete` 上带 `replay_follows:true`，重放结束发 `replay_complete`，客户端收到它才置已同步；老 relay 不带该字段，客户端退回在 `sync_complete` 置位。老客户端连新 relay 会对 `replay_complete` 打一条无害的 warn。
 
 ## 加密（E2EE）
 
@@ -176,7 +179,7 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 - 内存态 `account` 房间：`conns` + `stash` + `devices`（device_id → presence）。
 - 收 `hello` 加入房间、广播 `Devices`；收 `event` 广播给同房间所有连接（**含发送者**）+ 回 `Ack`；维护 cursor + last-clip 快照（新设备进来补发）。
 - **stash（收纳箱）**：大文件走 v2 二进制分块帧（`[ver][id][seq][total][origin][nonce][ct]`，relay 只读路由头不解密），按 `seq` 去重、集齐所有 seq 才回 `stash_ack`、进房补发已存分片。每账号有 **字节 + 条数配额**（`maxChunkBytesPerAccount` / `maxChunkSetsPerAccount`，最旧的完成件先淘汰）+ **chunk-set TTL**（未完成上传闲置淘汰、完成件 **24h** 保留）+ origin 所有权绑定（防 slot-squatting）。
-- **★ 转发是 lossy、补发是可靠 —— 二者必须配对使用**：实时转发用 `deliverLossyBin`（**非阻塞**，一个慢设备不该拖慢所有人的上传），发送队列只有 64 帧，所以**大件必然丢帧**（100 MiB = 400 帧；实测一次 100 MiB 传输丢了 148/400）。补救是「对端 (re)connect 时按存量重放」，而重放走 `deliverBin`（**阻塞 15s 预算，可靠**）。v0.7.0 前没有任何东西触发这个重连，于是大件对**已连接**的设备永远装不满、静默卡住——接收端现在会在分片停滞 20s 后主动重连补齐（`CHUNK_REPAIR_STALL_MS`，每套上限 3 次）。改动其中任何一侧前先想清楚另一侧。
+- **★ 转发是 lossy、补发是可靠 —— 二者必须配对使用**：实时转发用 `deliverLossyBin`（**非阻塞**，一个慢设备不该拖慢所有人的上传），发送队列只有 64 帧，所以**大件必然丢帧**（100 MiB = 400 帧；实测一次 100 MiB 传输丢了 148/400）。补救是「对端 (re)connect 时按存量重放」，而重放走 `deliverBin`（**阻塞 15s 预算，可靠**）。v0.7.0 前没有任何东西触发这个重连，于是大件对**已连接**的设备永远装不满、静默卡住——接收端现在会在分片停滞 20s 后主动重连补齐（`CHUNK_REPAIR_STALL_MS`）。★ 额度**按 id** 记在 `State::chunk_repairs`，封顶的是「连续无进展」次数（`MAX_CHUNK_REPAIRS=3`），不挂在累加器实例上——挂在实例上时每轮被清零，v0.9.3 及以前据此形成「幽灵累加器」自激循环（relay 每次 join 连**已完成**的集合也重放，尾巴在补齐后立刻重新长出累加器；9-22 实测 4.25h 断线 281 次、约 11.8GB）。现由 `completed_chunk_ids`（保留 relay 完成件 TTL 24h + 1h，命中即刷新）与「本地已 Synced 即丢弃」两道守卫切断。改动其中任何一侧前先想清楚另一侧。
 - **配额是按宿主内存定的，不是按客户端愿望**：stash 全在内存，relay 与其它服务共用一台 2 GB VPS，所有上限由 `clientMaxItemBytes` 派生（`stashChunkMaxTotal` 曾被手写成 50 MiB 时代的值，导致客户端提到 100 MiB 后每个分片都被静默丢弃）。`TestAccountQuotasStayHostSized` 钉住这些关系。
 - 设备名册随进程生命周期累积（在线/离线都留），**relay 重启即清空**。
 - 只解析路由所需字段，**从不解密内容**。
