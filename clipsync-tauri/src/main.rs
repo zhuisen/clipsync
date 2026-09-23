@@ -1964,9 +1964,21 @@ fn main() {
             // tray icon: monochrome TEMPLATE on macOS (auto-adapts to light/dark menu
             // bar + selected state), colored app icon on Windows (a black template would
             // be invisible on the taskbar). Left-click toggles the panel; right-click menu.
+            // ★ macOS: the menu is NOT attached to the status item. tray-icon attaches it via
+            // `NSStatusItem.menu` and relies on an overlay view intercepting mouseDown to decide
+            // left (panel) vs right (menu). macOS 27 pops an attached menu itself, before that
+            // overlay sees the click — so every left click opened this menu and the panel never
+            // appeared (reproduced 2026-09-23 on Darwin 27.0; `show_menu_on_left_click(false)`
+            // had no effect, and tray-icon 0.24.2 is unchanged here). Right-click below attaches
+            // the menu for the duration of one pop-up and detaches it again.
+            #[cfg(target_os = "macos")]
+            let tray_builder = TrayIconBuilder::with_id("tray").show_menu_on_left_click(false);
+            #[cfg(not(target_os = "macos"))]
             let tray_builder = TrayIconBuilder::with_id("tray")
                 .menu(&menu)
                 .show_menu_on_left_click(false);
+            #[cfg(target_os = "macos")]
+            let tray_menu = menu.clone();
             #[cfg(target_os = "macos")]
             let tray_builder = tray_builder
                 .icon(tauri::include_image!("icons/tray-template.png"))
@@ -1986,6 +1998,20 @@ fn main() {
                 .on_tray_icon_event(move |tray, ev| {
                     // cache the tray icon location for the Positioner plugin
                     tauri_plugin_positioner::on_tray_event(tray.app_handle(), &ev);
+                    #[cfg(target_os = "macos")]
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Right,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = ev
+                    {
+                        // performClick with a menu attached runs the menu's tracking loop and
+                        // returns once it closes, so detaching right after is safe.
+                        let _ = tray.set_menu(Some(tray_menu.clone()));
+                        let _ = tray.with_inner_tray_icon(|t| t.show_menu());
+                        let _ = tray.set_menu(None::<Menu<tauri::Wry>>);
+                        return;
+                    }
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
