@@ -292,6 +292,9 @@ type eventMeta struct {
 type outMsg struct {
 	binary bool
 	data   []byte
+	// rosterVer > 0 marks a roster snapshot (devices frame) at that account roster version, so
+	// the writer can skip a queued snapshot older than one it already wrote directly.
+	rosterVer uint64
 }
 
 type conn struct {
@@ -302,6 +305,7 @@ type conn struct {
 	writerDone chan struct{} // closed when the writer goroutine exits (nil in unit tests)
 	deviceID   string
 	prevIDs    []string // legacy identities of this device (hello prev_ids): also count as owner
+	acc        *account // for the writer's roster resync (nil in unit tests)
 	ip         string
 	// Outbound byte accounting (reserve on enqueue, release after the writer writes the
 	// frame): a frame COUNT cap alone lets a slow consumer pin 64 x ~64 MiB frames.
@@ -517,6 +521,7 @@ type account struct {
 	chunkBytes  int                        // aggregate payload bytes across chunkItems (quota accounting)
 	chunkOwner  map[string]string          // chunk-set id -> owner device_id (anti slot-squat + del ownership)
 	devices     map[string]*deviceInfo     // device_id -> presence
+	rosterVer   uint64                     // bumped on every presence change (under mu); see rosterResyncPeriod
 	eventIds    map[string]uint64          // event_id -> original cursor (idempotent-resend log, FIFO-capped)
 	eventOrder  []string                   // FIFO order of eventIds (for cap eviction)
 	dead        bool                       // set by hub.maybeGC before unlinking; joiners must re-fetch
@@ -760,6 +765,7 @@ func (acc *account) joinDevice(deviceID, label string, now int64) *deviceInfo {
 	di.Online = true
 	di.conns++
 	di.LastSeen = now
+	acc.rosterVer++
 	return di
 }
 
@@ -775,6 +781,7 @@ func (acc *account) leaveDevice(di *deviceInfo, now int64) {
 		di.Online = false
 		di.LastSeen = now
 	}
+	acc.rosterVer++
 }
 
 // sweepAll is the periodic (traffic-independent) expiry pass: evict TTL-expired chunk sets
@@ -834,7 +841,14 @@ func mustJSON(v any) []byte {
 }
 
 func devicesPayload(acc *account) []byte {
+	frame, _ := devicesPayloadVer(acc)
+	return frame
+}
+
+// devicesPayloadVer builds the roster frame and the roster version it reflects, atomically.
+func devicesPayloadVer(acc *account) ([]byte, uint64) {
 	acc.mu.Lock()
+	ver := acc.rosterVer
 	list := make([]map[string]any, 0, len(acc.devices))
 	for id, d := range acc.devices {
 		list = append(list, map[string]any{
@@ -842,11 +856,22 @@ func devicesPayload(acc *account) []byte {
 		})
 	}
 	acc.mu.Unlock()
-	return mustJSON(map[string]any{"type": "devices", "devices": list})
+	return mustJSON(map[string]any{"type": "devices", "devices": list}), ver
 }
 
+// rosterResyncPeriod: how often each conn's writer checks that the roster it last WROTE is the
+// account's current one, and writes a fresh snapshot directly if not.
+//
+// ★ Presence broadcasts are lossy (a full queue drops them) and nothing used to re-send one, so
+// a device whose queue was full at the moment a peer joined never learned of that peer: A saw B,
+// B never saw A — reported 2026-09-26 as "paired but not two-way". The resync makes every
+// connected device converge on the live roster within this period no matter what was dropped.
+// It writes directly from the writer (which owns the socket), so a full queue cannot block it.
+// Pinned by TestPeerConvergesOnRosterItMissedWhileItsQueueWasFull.
+var rosterResyncPeriod = 5 * time.Second
+
 func broadcastDevices(acc *account) {
-	frame := devicesPayload(acc)
+	frame, ver := devicesPayloadVer(acc)
 	acc.mu.Lock()
 	conns := make([]*conn, 0, len(acc.conns))
 	for cc := range acc.conns {
@@ -854,7 +879,7 @@ func broadcastDevices(acc *account) {
 	}
 	acc.mu.Unlock()
 	for _, cc := range conns {
-		deliverLossy(cc, frame)
+		cc.enqueue(outMsg{data: frame, rosterVer: ver}, 0) // lossy; the writer's resync covers a drop
 	}
 }
 
@@ -923,7 +948,7 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		acc.mu.Unlock()
 	}
 
-	c := &conn{ws: ws, send: make(chan outMsg, 64), done: make(chan struct{}), writerDone: make(chan struct{}), deviceID: hl.DeviceID, prevIDs: hl.PrevIDs, ip: ip}
+	c := &conn{ws: ws, send: make(chan outMsg, 64), done: make(chan struct{}), writerDone: make(chan struct{}), deviceID: hl.DeviceID, prevIDs: hl.PrevIDs, ip: ip, acc: acc}
 
 	// (acc.mu held from the join loop above)
 	// Join-time sweep: expired chunk sets must never be replayed to a fresh joiner (the lazy
@@ -962,10 +987,17 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		ticker := time.NewTicker(pingPeriod)
 		defer ticker.Stop()
+		resync := time.NewTicker(rosterResyncPeriod)
+		defer resync.Stop()
 		defer close(c.writerDone)
+		var sentRoster uint64 // roster version last written to this conn (writer-owned)
 		for {
 			select {
 			case msg := <-c.send:
+				if msg.rosterVer > 0 && msg.rosterVer <= sentRoster {
+					c.queueRelease(len(msg.data)) // stale snapshot: a newer one was already written
+					continue
+				}
 				mt := websocket.TextMessage
 				if msg.binary {
 					mt = websocket.BinaryMessage
@@ -977,6 +1009,21 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				c.queueRelease(len(msg.data))
+				if msg.rosterVer > sentRoster {
+					sentRoster = msg.rosterVer
+				}
+			case <-resync.C:
+				frame, ver := devicesPayloadVer(c.acc)
+				if ver == sentRoster {
+					continue
+				}
+				_ = ws.SetWriteDeadline(time.Now().Add(writeWait))
+				if err := ws.WriteMessage(websocket.TextMessage, frame); err != nil {
+					_ = ws.Close()
+					c.teardown()
+					return
+				}
+				sentRoster = ver
 			case <-ticker.C:
 				_ = ws.SetWriteDeadline(time.Now().Add(writeWait))
 				if err := ws.WriteMessage(websocket.PingMessage, nil); err != nil {

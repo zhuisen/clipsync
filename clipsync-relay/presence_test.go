@@ -25,6 +25,27 @@ const presenceTestToken = "presence-test-token"
 func startPresenceRelay(t *testing.T) (*hub, string) {
 	t.Helper()
 	h := newHub(presenceTestToken)
+	// Registered FIRST so it runs LAST (after the clients and the server are closed): wait until
+	// every serve() has left its room. srv.Close does not wait for hijacked WebSocket handlers,
+	// and a straggler touching package globals races the next test's overrides (-race caught it).
+	t.Cleanup(func() {
+		for i := 0; i < 200; i++ {
+			h.mu.Lock()
+			live := 0
+			for _, a := range h.accounts {
+				a.mu.Lock()
+				live += len(a.conns)
+				a.mu.Unlock()
+			}
+			h.mu.Unlock()
+			if live == 0 {
+				time.Sleep(50 * time.Millisecond) // let the deferred leave/broadcast finish
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Error("serve goroutines still in their rooms 4s after cleanup")
+	})
 	srv := httptest.NewServer(http.HandlerFunc(h.serve))
 	t.Cleanup(srv.Close)
 	return h, "ws" + strings.TrimPrefix(srv.URL, "http")
@@ -192,4 +213,50 @@ func TestReplayCompleteFollowsTheWholeReplay(t *testing.T) {
 			return
 		}
 	}
+}
+
+// ★ The one-way visibility bug: A pairs/joins and sees B, B never sees A. The "A is online"
+// roster frame to B was LOSSY; if B's queue was full at that instant (a chunk burst, a slow
+// link) it was dropped and nothing ever re-sent it until some other device came or went.
+// Here B's byte budget is exhausted exactly while A joins, then freed: B must still converge.
+func TestPeerConvergesOnRosterItMissedWhileItsQueueWasFull(t *testing.T) {
+	old := rosterResyncPeriod
+	rosterResyncPeriod = 150 * time.Millisecond
+	t.Cleanup(func() { rosterResyncPeriod = old })
+
+	h, url := startPresenceRelay(t)
+	b := joinPresence(t, url, presenceDevB, "B")
+	for {
+		f, ok := nextText(b, 3*time.Second)
+		if !ok {
+			t.Fatal("B never completed its join")
+		}
+		if f.Type == "replay_complete" {
+			break
+		}
+	}
+	acc := h.account("presence")
+	acc.mu.Lock()
+	var bc *conn
+	for c := range acc.conns {
+		bc = c
+	}
+	acc.mu.Unlock()
+	bc.queueBytes.Store(1 << 62) // B's outbound budget is full: every lossy frame to B drops
+
+	_ = joinPresence(t, url, presenceDevA, "A")
+	time.Sleep(300 * time.Millisecond) // A's join broadcast has come and gone
+	bc.queueBytes.Store(0)             // B's queue drains
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		f, ok := nextText(b, time.Until(deadline))
+		if !ok {
+			break
+		}
+		if f.Type == "devices" && f.online(presenceDevA) {
+			return
+		}
+	}
+	t.Fatal("B never learned that A is online: a dropped roster frame is never re-sent")
 }
