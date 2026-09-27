@@ -78,6 +78,25 @@ unsafe fn pasteboard() -> Option<Id> {
 }
 
 /// Copy one pasteboard type out as bytes. None when the type is absent or empty.
+/// `NSPasteboardContentsCurrentHostOnly` (NSPasteboardContentsOptions, macOS 10.12+).
+const CONTENTS_CURRENT_HOST_ONLY: usize = 1 << 0;
+
+/// Start a write we make on the user's behalf: clear the pasteboard AND mark the new contents as
+/// belonging to this Mac only. Returns the new changeCount — our ownership generation (the
+/// `addTypes` that follows does not bump it; measured).
+///
+/// ★ Without the host-only flag, Apple's Universal Clipboard treats every clip Clipsync applies as
+/// a fresh copy made on THIS Mac and advertises it to the user's other Apple devices. The Mac the
+/// user actually copied on then has its own local clipboard replaced by a remote promise pointing
+/// back here, so pasting there turns into a network fetch — "接力一直在连接中", then a timeout.
+/// Observed 2026-09-28: Clipsync applied a clip from the Macbook at 00:02:12.8 and a Universal
+/// Clipboard fetch carrying com.clipsync.write-token timed out 00:02:17 -> 00:02:38. The content
+/// has already reached the other devices through the relay, so it never needs Apple's channel.
+/// Every write path must go through here — pinned by `every_write_is_host_only`.
+unsafe fn begin_local_write(pb: Id) -> isize {
+    msg_send![pb, prepareForNewContentsWithOptions: CONTENTS_CURRENT_HOST_ONLY]
+}
+
 unsafe fn data_for(pb: Id, ty: &str) -> Option<Vec<u8>> {
     let data: Id = msg_send![pb, dataForType: nsstring(ty)];
     if data.is_null() {
@@ -223,17 +242,17 @@ impl Clipboard for MacosClipboard {
                 let _: () = msg_send![_pool, drain];
                 return WriteOutcome::Abandoned; // CAS: user copied since our decision — don't clobber
             }
-            let _: isize = msg_send![pb, clearContents];
+            let gen = begin_local_write(pb);
 
             let png_type = nsstring(PNG_TYPE);
             let marker_type = nsstring(MARKER_TYPE);
             let arr: Id = msg_send![class!(NSMutableArray), array];
             let _: () = msg_send![arr, addObject: png_type];
             let _: () = msg_send![arr, addObject: marker_type];
-            // declareTypes returns the new changeCount — our ownership generation, captured
-            // atomically at declaration (setString/setData below don't bump it further). Use
-            // it instead of a late changeCount read that could absorb a racing user copy.
-            let gen: isize = msg_send![pb, declareTypes: arr owner: std::ptr::null_mut::<Object>()];
+            // `gen` (from begin_local_write) is our ownership generation, captured atomically at
+            // the clear; addTypes/setString/setData below don't bump it. Using it instead of a late
+            // changeCount read keeps a racing user copy from being absorbed.
+            let _: isize = msg_send![pb, addTypes: arr owner: std::ptr::null_mut::<Object>()];
 
             let img_data: Id = msg_send![class!(NSData),
                 dataWithBytes: png.as_ptr() as *const c_void
@@ -265,7 +284,7 @@ impl Clipboard for MacosClipboard {
                 let _: () = msg_send![_pool, drain];
                 return WriteOutcome::Abandoned;
             }
-            let _: isize = msg_send![pb, clearContents];
+            let gen = begin_local_write(pb);
 
             let utf8 = nsstring(UTF8_TYPE);
             let rtf_type = nsstring(RTF_TYPE);
@@ -274,10 +293,10 @@ impl Clipboard for MacosClipboard {
             let _: () = msg_send![arr, addObject: utf8];
             let _: () = msg_send![arr, addObject: rtf_type];
             let _: () = msg_send![arr, addObject: marker_type];
-            // declareTypes returns the new changeCount — our ownership generation, captured
-            // atomically at declaration (setString/setData below don't bump it further). Use
-            // it instead of a late changeCount read that could absorb a racing user copy.
-            let gen: isize = msg_send![pb, declareTypes: arr owner: std::ptr::null_mut::<Object>()];
+            // `gen` (from begin_local_write) is our ownership generation, captured atomically at
+            // the clear; addTypes/setString/setData below don't bump it. Using it instead of a late
+            // changeCount read keeps a racing user copy from being absorbed.
+            let _: isize = msg_send![pb, addTypes: arr owner: std::ptr::null_mut::<Object>()];
 
             let s = nsstring(text);
             let ok: bool = msg_send![pb, setString: s forType: utf8];
@@ -310,19 +329,18 @@ impl Clipboard for MacosClipboard {
                 let _: () = msg_send![_pool, drain];
                 return WriteOutcome::Abandoned;
             }
-            let _: isize = msg_send![pb, clearContents];
+            let gen = begin_local_write(pb);
 
             let utf8 = nsstring(UTF8_TYPE);
             let marker_type = nsstring(MARKER_TYPE);
 
-            // declareTypes:owner:
             let arr: Id = msg_send![class!(NSMutableArray), array];
             let _: () = msg_send![arr, addObject: utf8];
             let _: () = msg_send![arr, addObject: marker_type];
-            // declareTypes returns the new changeCount — our ownership generation, captured
-            // atomically at declaration (setString/setData below don't bump it further). Use
-            // it instead of a late changeCount read that could absorb a racing user copy.
-            let gen: isize = msg_send![pb, declareTypes: arr owner: std::ptr::null_mut::<Object>()];
+            // `gen` (from begin_local_write) is our ownership generation, captured atomically at
+            // the clear; addTypes/setString/setData below don't bump it. Using it instead of a late
+            // changeCount read keeps a racing user copy from being absorbed.
+            let _: isize = msg_send![pb, addTypes: arr owner: std::ptr::null_mut::<Object>()];
 
             let s = nsstring(text);
             let ok: bool = msg_send![pb, setString: s forType: utf8];
@@ -348,7 +366,7 @@ impl Clipboard for MacosClipboard {
             // No pasteboard => the write did NOT happen. Reporting anything but Failed would
             // make the engine record the content as delivered and never retry it.
             let Some(pb) = pasteboard() else { return WriteOutcome::Failed };
-            let _: isize = msg_send![pb, clearContents];
+            let gen = begin_local_write(pb);
 
             let utf8 = nsstring(UTF8_TYPE);
             let concealed = nsstring(CONCEALED_TYPE);
@@ -358,8 +376,8 @@ impl Clipboard for MacosClipboard {
             let _: () = msg_send![arr, addObject: utf8];
             let _: () = msg_send![arr, addObject: concealed];
             let _: () = msg_send![arr, addObject: transient];
-            // declareTypes returns the new changeCount (see write_text).
-            let gen: isize = msg_send![pb, declareTypes: arr owner: std::ptr::null_mut::<Object>()];
+            // `gen` is the ownership generation (see write_text).
+            let _: isize = msg_send![pb, addTypes: arr owner: std::ptr::null_mut::<Object>()];
 
             let s = nsstring(text);
             let ok: bool = msg_send![pb, setString: s forType: utf8];
@@ -377,6 +395,44 @@ impl Clipboard for MacosClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every write Clipsync makes must go through `begin_local_write` (host-only). A single path
+    /// that clears with `clearContents`/`declareTypes` again re-opens the Universal Clipboard hijack.
+    #[test]
+    fn every_write_is_host_only() {
+        let src = include_str!("macos.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        assert!(prod.contains("fn write_concealed_text"), "split point moved; guard would be hollow");
+        let writes = prod.matches("fn write_").count();
+        assert_eq!(prod.matches("let gen = begin_local_write(pb);").count(), writes,
+            "each of the {writes} write paths must start with begin_local_write");
+        for banned in ["clearContents]", "declareTypes:"] {
+            assert!(!prod.contains(banned), "{banned} bypasses the host-only flag");
+        }
+    }
+
+    /// Round trip through the REAL pasteboard: host-only writes must still be readable locally,
+    /// carry our marker, and report the generation the pasteboard actually has.
+    #[test]
+    #[ignore = "touches the real system pasteboard; run with --ignored on a Mac"]
+    fn host_only_write_round_trips_on_the_real_pasteboard() {
+        let cb = MacosClipboard::new();
+        let before = cb.snapshot();
+        let token = [9u8; 16];
+        match cb.write_text("clipsync-host-only-probe", token, before.change_count) {
+            WriteOutcome::Written(gen) => {
+                let snap = cb.snapshot();
+                assert_eq!(snap.change_count, gen);
+                assert_eq!(snap.text.as_deref(), Some("clipsync-host-only-probe"));
+                assert_eq!(snap.our_marker, Some(token));
+            }
+            other => panic!("write failed: {other:?}"),
+        }
+        if let Some(t) = before.text {
+            let now = cb.snapshot().change_count;
+            let _ = cb.write_text(&t, [0u8; 16], now);
+        }
+    }
 
     /// Guards the fallback that the Windows backend has always had and this one lacked.
     ///
