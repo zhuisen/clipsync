@@ -1,6 +1,6 @@
 # Clipsync 架构
 
-> 当前状态文档（v0.9.4）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
+> 当前状态文档（v0.9.5）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
 > 设计/研究的历史记录见 `docs/` 下其它时点性文件（`architecture_decision_3way_*` 等）。
 
 ## 总体形态
@@ -71,6 +71,7 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
   - app-private write-token marker 保留为快路提示；远端事件落地仍有 **3s 本地复制 grace**，避免覆盖用户刚复制的内容。
 - **设备名册**：relay **权威**。relay 在 `Devices` 消息里广播某 account 的设备在线状态，客户端**整体替换**本地名册；离线设备保留（带 `last_seen`）直到 relay 进程重启。
   - ★ **join 时名册最先发**（v0.9.4）：`devices → sync_begin → lastClip → sync_complete → 收纳箱/分片重放 → replay_complete`。之前名册排在重放之后且走 lossy 投递，大件重放期间本机名册为空、其它设备看本机一直离线。
+  - ★ **名册定期补发**（v0.9.5，relay 侧）：名册广播走可丢队列，丢了以前永不补发，于是出现「A 看得到 B、B 看不到 A」。现在账号名册带版本号，每个连接的 writer 每 5s 核对自己写出的版本，落后就绕过队列直接补发最新名册。
   - ★ **我们断线 ≠ 别的设备离线**（v0.9.4）：离开 `Conn::Synced` 即 `roster_fresh=false`（结构性地在 `set_conn` 里完成），保留上次状态；`get_config` / JNI / mock `DEVS` 在过期期间一律屏蔽 `online`，桌面端显示「状态未知」且不给「移除」。
 - **连接状态「已同步」= 会话真正可用**（v0.9.4）：`sync_complete` 在收纳箱/分片重放**之前**到达，而重放期间 relay 不读上行（实测可达数分钟）。新 relay 在 `sync_complete` 上带 `replay_follows:true`，重放结束发 `replay_complete`，客户端收到它才置已同步；老 relay 不带该字段，客户端退回在 `sync_complete` 置位。老客户端连新 relay 会对 `replay_complete` 打一条无害的 warn。
 
