@@ -929,6 +929,9 @@ pub struct EngineConfig {
     /// Replaces the old blake3(label) derivation: two same-hostname devices no longer
     /// collide into ignoring each other, and a rename doesn't create a new identity.
     pub device_uuid: [u8; 16],
+    /// Identities this config held before a hardware fork (config.prev_device_uuids). Sent as
+    /// hello prev_ids so items uploaded under the old identity stay deletable from here.
+    pub prev_device_ids: Vec<String>,
     /// Durable anti-replay watermark file (fable A2): per-origin applied-order_key high
     /// water + LWW high-water + HLC ceiling. Next to config.json, written atomically (0600).
     pub watermark_path: std::path::PathBuf,
@@ -1280,7 +1283,9 @@ pub async fn run(
             // The legacy blake3(label) identity from before device_uuid existed: the relay
             // accepts it as an equivalent owner, so items uploaded pre-upgrade stay
             // deletable after the switch to the random UUID.
-            prev_ids: vec![device_id_hex(&config.device_label)],
+            prev_ids: std::iter::once(device_id_hex(&config.device_label))
+                .chain(config.prev_device_ids.iter().take(crate::config::MAX_PREV_DEVICE_UUIDS).cloned())
+                .collect(),
         };
         if let Err(e) = write.send(Message::Text(serde_json::to_string(&hello)?)).await {
             warn!("hello send failed: {e}; reconnecting");
@@ -3252,6 +3257,7 @@ mod tests {
             group_key: gk,
             epoch,
             device_uuid: [5u8; 16],
+            prev_device_ids: Vec::new(),
             watermark_path: std::path::PathBuf::from("/tmp/clipsync-test-watermark.json"),
         }
     }

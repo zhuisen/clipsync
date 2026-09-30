@@ -155,6 +155,7 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStart(
         group_key: gk,
         epoch: v.get("epoch").and_then(|x| x.as_u64()).unwrap_or(1) as u32,
         device_uuid: dev_uuid,
+        prev_device_ids: Vec::new(), // allowBackup=false: an Android config is never carried across devices
         watermark_path: std::path::PathBuf::from(&dir).join("watermark.json"),
     };
 

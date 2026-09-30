@@ -1773,6 +1773,7 @@ fn main() {
             group_key,
             epoch: file.epoch.unwrap_or(1),
             device_uuid: device_uuid?, // 持久化失败时引擎不启动（已在上方记录原因）
+            prev_device_ids: config::load(&cfg_path).prev_device_uuids.unwrap_or_default(),
             watermark_path: cfg_path
                 .parent()
                 .map(|p| p.join("watermark.json"))

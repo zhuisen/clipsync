@@ -97,6 +97,8 @@ async fn main() -> anyhow::Result<()> {
         epoch,
         device_uuid: config::ensure_device_uuid(&cfg_path)
             .map_err(|e| anyhow::anyhow!("无法持久化设备身份（{e}）——以临时身份启动会导致下次启动身份再次变化，已中止"))?,
+        // AFTER ensure_device_uuid: a hardware fork writes the old id on this very launch.
+        prev_device_ids: config::load(&cfg_path).prev_device_uuids.unwrap_or_default(),
         watermark_path: cfg_path
             .parent()
             .map(|p| p.join("watermark.json"))

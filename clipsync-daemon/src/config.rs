@@ -36,6 +36,12 @@ pub struct FileConfig {
     // so two same-hostname devices no longer collide (blake3(label) made them ignore each
     // other) and renaming the device doesn't create a new identity.
     pub device_uuid: Option<String>,
+    // Hashed fingerprint of the machine that minted device_uuid (never the raw hardware id).
+    // A mismatch means this config was carried to another machine: fork a fresh identity.
+    pub device_hw: Option<String>,
+    // Identities this config held before a hardware fork (newest first, bounded). Sent as
+    // hello prev_ids so items uploaded under the old identity stay deletable here.
+    pub prev_device_uuids: Option<Vec<String>>,
 }
 
 /// Load the raw config as a JSON object (for shallow-merge updates).
@@ -147,23 +153,105 @@ pub fn load(path: &Path) -> FileConfig {
         .unwrap_or_default()
 }
 
+/// Cap on remembered pre-fork identities. The relay accepts at most 4 hello prev_ids and one is
+/// the legacy blake3(label) id, so this must stay <= 3.
+pub const MAX_PREV_DEVICE_UUIDS: usize = 2;
+
+/// Hashed, domain-separated fingerprint of THIS machine (32 hex), or None if the platform has
+/// no readable hardware id. Only the hash is ever stored: config.json travels (that is the whole
+/// point), and a raw serial/UUID is not ours to copy around.
+/// - macOS: IOPlatformUUID (stable across OS reinstalls on the same Mac; different on a new one)
+/// - Windows: HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid
+/// - Linux: /etc/machine-id
+/// Android is not covered: the app sets allowBackup=false, so its config cannot be cloned.
+pub fn hardware_fingerprint() -> Option<String> {
+    let raw = raw_hardware_id()?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let h = blake3::hash(format!("clipsync-hw-v1:{raw}").as_bytes());
+    Some(h.to_hex()[..32].to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn raw_hardware_id() -> Option<String> {
+    // .output() waits for the child — no zombie (see spawn_and_reap in clipsync-tauri).
+    let out = std::process::Command::new("/usr/sbin/ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|l| l.contains("\"IOPlatformUUID\""))?;
+    line.split('"').nth(3).map(|v| v.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn raw_hardware_id() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000; // a GUI app must not flash a console
+    let out = std::process::Command::new("reg")
+        .args(["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|l| l.contains("MachineGuid"))?;
+    line.split_whitespace().last().map(|v| v.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn raw_hardware_id() -> Option<String> {
+    std::fs::read_to_string("/etc/machine-id").ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn raw_hardware_id() -> Option<String> {
+    None
+}
+
+/// The stable device identity as 16 bytes, bound to this machine. See
+/// [`ensure_device_uuid_with`]; this reads the real hardware fingerprint.
+pub fn ensure_device_uuid(path: &Path) -> std::io::Result<[u8; 16]> {
+    ensure_device_uuid_with(path, hardware_fingerprint().as_deref())
+}
+
+/// The identity as stored, if valid and consistent with `hw` — i.e. usable without writing.
+fn settled_identity(cfg: &FileConfig, hw: Option<&str>) -> Option<[u8; 16]> {
+    let id = cfg.device_uuid.as_deref().and_then(|u| crate::model::from_hex16(u).ok())?;
+    match (hw, cfg.device_hw.as_deref()) {
+        (None, _) => Some(id),                        // unknown machine: never fork on "unknown"
+        (Some(now), Some(bound)) if now == bound => Some(id),
+        _ => None,                                    // unbound legacy config, or another machine
+    }
+}
+
 /// The stable device identity as 16 bytes: loaded from config.device_uuid, or generated
 /// once and persisted (first run / pre-UUID config). Paired devices must NOT inherit the
 /// source's UUID — pairing writes only relay/account/token/group_key/epoch, so the new
 /// device lands here with None and gets its own.
+///
+/// ★ Hardware binding (2026-09-30): the identity records the fingerprint `hw` of the machine
+/// that minted it. If the config shows up on a DIFFERENT machine — Migration Assistant, a copied
+/// ~/.config, a cloned disk — a fresh identity is forked here and the old one kept in
+/// `prev_device_uuids`. Before this, a migrated Mac Studio and the old Mac mini shared one
+/// device_id: the relay saw two connections for it, each side dropped the other's clips as its
+/// own, and the roster label flipped between the two names. A legacy config with no
+/// fingerprint is bound in place (not forked), and `hw == None` never forks.
+///
 /// Safety properties:
 /// - Returns Err when a NEW identity had to be generated but could NOT be persisted
 ///   (read-only config dir / disk full): an ephemeral UUID would change identity again on
 ///   the next launch — that must surface, not be swallowed.
-/// - Cross-process safe: first-ever generation is serialized through a KERNEL-HELD
-///   advisory lock (flock(2) on Unix, LockFileEx on Windows) — contenders block in the
-///   kernel, and the lock is released automatically if the holder dies for any reason,
-///   so there is no stale-lock class at all.
+/// - Cross-process safe: every write is serialized through a KERNEL-HELD advisory lock
+///   (flock(2) on Unix, LockFileEx on Windows) — contenders block in the kernel, and the lock
+///   is released automatically if the holder dies for any reason, so there is no stale-lock
+///   class at all. Two processes racing on a fork converge on ONE new identity.
 /// - Never clobbers an UNPARSABLE or non-object config: it's moved aside first (contents
 ///   stay recoverable) instead of being silently overwritten or left unfixable.
-pub fn ensure_device_uuid(path: &Path) -> std::io::Result<[u8; 16]> {
-    if let Some(u) = load(path).device_uuid.as_deref().and_then(|u| crate::model::from_hex16(u).ok()) {
-        return Ok(u);
+pub fn ensure_device_uuid_with(path: &Path, hw: Option<&str>) -> std::io::Result<[u8; 16]> {
+    if let Some(id) = settled_identity(&load(path), hw) {
+        return Ok(id);
     }
     // Guard: the config exists but doesn't parse — or parses to a NON-OBJECT ([1,2,3],
     // null, a bare string): neither is a usable config, and merge_save can't (or would)
@@ -182,11 +270,6 @@ pub fn ensure_device_uuid(path: &Path) -> std::io::Result<[u8; 16]> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    // Serialize first-ever generation through a KERNEL-HELD advisory lock on a sentinel
-    // file: contenders block inside the kernel, and the lock is released automatically
-    // when the holder exits FOR ANY REASON (crash included). There is no stale-lock
-    // class at all — no birth timestamps, no staleness guessing, no stealing, no TOCTOU
-    // between check and delete.
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?; // real errors (read-only fs etc.) propagate
     }
@@ -196,34 +279,40 @@ pub fn ensure_device_uuid(path: &Path) -> std::io::Result<[u8; 16]> {
         .create(true)
         .open(path.with_extension("uuid.lock"))?;
     flock_exclusive(&lock_file)?;
-    // Under the lock: adopt-or-generate, then the authoritative read-back.
     let result = (|| -> std::io::Result<[u8; 16]> {
-        // Adopt the winner, never mint a divergent identity. This is the single
-        // convergence point for every caller.
-        if let Some(u) = load(path).device_uuid.as_deref().and_then(|u| crate::model::from_hex16(u).ok()) {
-            return Ok(u);
+        // Under the lock, re-decide from the CURRENT file: a racing process may already have
+        // generated, bound or forked — adopt that, never mint a divergent identity.
+        let cfg = load(path);
+        if let Some(id) = settled_identity(&cfg, hw) {
+            return Ok(id);
         }
-        let id = crate::crypto::random_bytes::<16>();
-        // Conditional insert: only write device_uuid if it's STILL absent at write time —
-        // a racing winner is adopted (re-read), never overwritten with ours.
+        let existing = cfg.device_uuid.as_deref().and_then(|u| crate::model::from_hex16(u).ok());
         let mut base = load_value(path);
-        if let Some(obj) = base.as_object_mut() {
-            let absent = obj
-                .get("device_uuid")
-                .and_then(|v| v.as_str())
-                .and_then(|s| crate::model::from_hex16(s).ok())
-                .is_none();
-            if absent {
-                obj.insert("device_uuid".into(), serde_json::json!(crate::model::to_hex(&id)));
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                write_secure(path, serde_json::to_string_pretty(&base).unwrap_or_default().as_bytes())?;
+        let Some(obj) = base.as_object_mut() else {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "配置不是 JSON 对象"));
+        };
+        match (existing, cfg.device_hw.as_deref()) {
+            // legacy config (no fingerprint yet): bind in place
+            (Some(_), None) => {}
+            // carried to another machine: fork, remembering the old identity (bounded)
+            (Some(old), Some(_)) => {
+                let mut prev = cfg.prev_device_uuids.clone().unwrap_or_default();
+                prev.retain(|p| *p != crate::model::to_hex(&old));
+                prev.insert(0, crate::model::to_hex(&old));
+                prev.truncate(MAX_PREV_DEVICE_UUIDS);
+                obj.insert("prev_device_uuids".into(), serde_json::json!(prev));
+                obj.insert("device_uuid".into(), serde_json::json!(crate::model::to_hex(&crate::crypto::random_bytes::<16>())));
+            }
+            // absent or corrupt: generate
+            (None, _) => {
+                obj.insert("device_uuid".into(), serde_json::json!(crate::model::to_hex(&crate::crypto::random_bytes::<16>())));
             }
         }
-        // Settle briefly, then the AUTHORITATIVE read-back: any racing write that lands in
-        // this window is what every caller converges on (one persisted identity for all).
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Some(h) = hw {
+            obj.insert("device_hw".into(), serde_json::json!(h));
+        }
+        write_secure(path, serde_json::to_string_pretty(&base).unwrap_or_default().as_bytes())?;
+        // AUTHORITATIVE read-back: what every caller converges on.
         load(path)
             .device_uuid
             .as_deref()
@@ -313,6 +402,8 @@ pub fn write_template(path: &Path) -> std::io::Result<()> {
         auto_update_check: Some(false),
         hidden_devices: None,
         device_uuid: Some(crate::model::to_hex(&crate::crypto::random_bytes::<16>())),
+        device_hw: hardware_fingerprint(), // bound to the machine that wrote the template
+        prev_device_uuids: None,
     };
     write_secure(path, serde_json::to_string_pretty(&tmpl).unwrap().as_bytes())
 }
@@ -401,6 +492,108 @@ mod perm_tests {
             assert_eq!(v[format!("k{i}")], serde_json::json!(i), "patch k{i} must survive the concurrent merge");
         }
         let _ = std::fs::remove_file(&p);
+    }
+
+    fn hw_tmp(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("clipsync_hw_{tag}_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    /// The identity is bound to the machine that minted it. A config carried to another
+    /// machine — Migration Assistant, a copied ~/.config, a cloned disk — must fork a fresh
+    /// identity there instead of impersonating the original (measured 2026-09-30: a migrated
+    /// Mac Studio and the old Mac mini shared one device_id; the relay saw two connections for
+    /// it and each side dropped the other's clips as its own).
+    #[test]
+    fn a_config_carried_to_other_hardware_forks_a_new_identity() {
+        let p = hw_tmp("fork");
+        let original = ensure_device_uuid_with(&p, Some("hw-mac-mini")).unwrap();
+        assert_eq!(ensure_device_uuid_with(&p, Some("hw-mac-mini")).unwrap(), original, "same machine: stable");
+
+        let forked = ensure_device_uuid_with(&p, Some("hw-mac-studio")).unwrap();
+        assert_ne!(forked, original, "different machine: must not inherit the identity");
+        assert_eq!(ensure_device_uuid_with(&p, Some("hw-mac-studio")).unwrap(), forked, "the fork persists");
+        let cfg = load(&p);
+        assert_eq!(cfg.prev_device_uuids.unwrap_or_default(), vec![crate::model::to_hex(&original)],
+            "the old identity is kept as a previous id (ownership of items it uploaded)");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Configs written before hardware binding existed carry no fingerprint. They are adopted
+    /// and bound on first run — NOT forked — or every existing install would get a new
+    /// identity on upgrade (a new roster row on every other device).
+    #[test]
+    fn a_legacy_config_is_bound_in_place_not_forked() {
+        let p = hw_tmp("legacy");
+        std::fs::write(&p, br#"{"device_uuid":"00112233445566778899aabbccddeeff"}"#).unwrap();
+        let id = ensure_device_uuid_with(&p, Some("hw-a")).unwrap();
+        assert_eq!(crate::model::to_hex(&id), "00112233445566778899aabbccddeeff");
+        assert!(load(&p).device_hw.is_some(), "bound on first run");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// No readable hardware id (sandbox, exotic platform): behave exactly as before — never
+    /// fork on "unknown", which would churn the identity on every launch.
+    #[test]
+    fn an_unreadable_hardware_id_never_forks() {
+        let p = hw_tmp("nohw");
+        let a = ensure_device_uuid_with(&p, Some("hw-a")).unwrap();
+        assert_eq!(ensure_device_uuid_with(&p, None).unwrap(), a);
+        let b = ensure_device_uuid_with(&p, None).unwrap();
+        assert_eq!(a, b);
+        assert!(load(&p).device_hw.is_some(), "an unknown reading must not erase the binding");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// The previous-id list is sent in hello, and the relay rejects more than 4 prev_ids (one
+    /// slot is the legacy label hash). Repeated forks must stay bounded.
+    #[test]
+    fn previous_identities_stay_bounded_across_repeated_forks() {
+        let p = hw_tmp("chain");
+        for i in 0..6 {
+            ensure_device_uuid_with(&p, Some(&format!("hw-{i}"))).unwrap();
+        }
+        assert!(load(&p).prev_device_uuids.unwrap_or_default().len() <= MAX_PREV_DEVICE_UUIDS);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// hello prev_ids = legacy label hash + these; the relay rejects more than 4 (validPrevIDs).
+    #[test]
+    fn prev_ids_fit_the_relays_hello_limit() {
+        let go = include_str!("../../clipsync-relay/main.go");
+        assert!(go.contains("if len(ids) > 4 {"), "relay prev_ids limit changed — re-derive the cap");
+        assert!(1 + MAX_PREV_DEVICE_UUIDS <= 4);
+    }
+
+    /// Several processes starting on a freshly migrated machine (app + CLI, or a double launch
+    /// at login) must converge on ONE forked identity, not each mint their own.
+    #[test]
+    fn concurrent_starts_on_new_hardware_converge_on_one_fork() {
+        let p = hw_tmp("race");
+        let original = ensure_device_uuid_with(&p, Some("hw-old")).unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let p = p.clone();
+                std::thread::spawn(move || ensure_device_uuid_with(&p, Some("hw-new")).unwrap())
+            })
+            .collect();
+        let ids: std::collections::HashSet<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(ids.len(), 1, "one fork for all racers");
+        assert!(!ids.contains(&original));
+        assert_eq!(load(&p).prev_device_uuids.unwrap_or_default().len(), 1, "forked exactly once");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// The real fingerprint on this machine: readable, stable across calls, and hashed — the
+    /// raw hardware UUID must never be written into config.json.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn this_machine_has_a_stable_hashed_fingerprint() {
+        let a = hardware_fingerprint().expect("hardware id readable on this platform");
+        assert_eq!(Some(a.clone()), hardware_fingerprint());
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]
