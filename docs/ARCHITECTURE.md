@@ -1,6 +1,6 @@
 # Clipsync 架构
 
-> 当前状态文档（v0.9.5）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
+> 当前状态文档（v0.9.6）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
 > 设计/研究的历史记录见 `docs/` 下其它时点性文件（`architecture_decision_3way_*` 等）。
 
 ## 总体形态
@@ -171,7 +171,7 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 
 ## 持久化 / 配置
 
-- `config.json`（`~/.config/clipsync/`）：`relay` · `account` · `device`（花名册显示名）· `device_uuid`（持久化随机设备身份，首启生成）· `token` · `group_key` · `clipboard`(后端) · UI 偏好（`sync_enabled` / `image_sync` / `retention` / `autoclean_7d` / `launch_at_login` / `theme` / `hotkey` / `panel_mode`）· 窗口尺寸（`win_w` / `win_h`）· `auto_update_check` · `hidden_devices`。
+- `config.json`（`~/.config/clipsync/`）：`relay` · `account` · `device`（花名册显示名）· `device_uuid`（持久化随机设备身份，首启生成）· `device_hw`（生成该身份那台机器的硬件指纹**哈希**，v0.9.6；与本机不符 ⇒ 配置被迁移或克隆过来了，自动分叉出新身份）· `prev_device_uuids`（分叉前的旧身份，最多 2 个，经 hello 的 `prev_ids` 保住对旧收纳箱条目的删除权）· `token` · `group_key` · `clipboard`(后端) · UI 偏好（`sync_enabled` / `image_sync` / `retention` / `autoclean_7d` / `launch_at_login` / `theme` / `hotkey` / `panel_mode`）· 窗口尺寸（`win_w` / `win_h`）· `auto_update_check` · `hidden_devices`。
 - `history.json`（同目录）：剪贴板历史（含置顶），启动加载 + 退出/节流落盘。
 - `watermark.json`（同目录）：durable anti-replay 水位（per-origin HLC 应用水位 + LWW 高水位 + HLC 上限，绑定 account/epoch/group_key 指纹），引擎 ~4s 节流 + 断线落盘。
 
