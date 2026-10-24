@@ -295,12 +295,12 @@ mod tests {
     #[test]
     fn cjk_substring_found() {
         let p = tmp_db();
-        save(&p, &[text("第三季度报告已经发出", 1), text("Quarterly Report", 2), text("无关内容", 3)]).unwrap();
+        save(&p, &[text("第三季度报告已经发出", 1), text("Quarterly Report", 2), text("无关内容", 3), text("10 apples", 4)]).unwrap();
         let k = |t: &str| bundle_hash(t);
         assert_eq!(search(&p, "度报告已").unwrap(), vec![k("第三季度报告已经发出")]);
         assert_eq!(search(&p, "报告").unwrap(), vec![k("第三季度报告已经发出")], "2-char query via LIKE");
         assert_eq!(search(&p, "report").unwrap(), vec![k("Quarterly Report")], "case-insensitive");
-        assert!(search(&p, "100%").unwrap().is_empty(), "LIKE wildcards are literal");
+        assert!(search(&p, "1%").unwrap().is_empty(), "LIKE wildcards are literal: '1%' must not match '10 apples'");
         set_ocr(&p, &k("无关内容"), Some("截图里的发票号码"), OCR_DONE).unwrap();
         assert_eq!(search(&p, "发票号").unwrap(), vec![k("无关内容")], "OCR text is searchable");
     }
