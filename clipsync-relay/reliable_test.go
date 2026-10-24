@@ -5,6 +5,7 @@ package main
 // frame order; direct calls where it lives in one helper.
 
 import (
+	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -357,22 +358,41 @@ func TestClipSetsBounded(t *testing.T) {
 // Control messages (membership) are stored per (kind, sender), forwarded live to protocol-2
 // peers, and handed to every protocol-2 joiner — a device offline during a key rotation still
 // finds its wrapped key. Senders can only post under their own id.
+// signedCtl builds a control message signed the way devices sign them (membership.rs).
+func signedCtl(priv ed25519.PrivateKey, kind, from, body string) map[string]any {
+	sig := ed25519.Sign(priv, ctlSigInput(kind, from, body))
+	return map[string]any{"kind": kind, "from": from, "body": body, "sig": hex.EncodeToString(sig)}
+}
+
+func announceBody(id string, pub ed25519.PublicKey, v int) string {
+	return fmt.Sprintf(`{"device_id":"%s","epoch":0,"ed_pub":"%s","x_pub":"00","ts":%d}`, id, hex.EncodeToString(pub), v)
+}
+
 func TestCtlStoredForwardedAndReplayed(t *testing.T) {
 	h, url := startPresenceRelay(t)
+	pubA, privA, _ := ed25519.GenerateKey(nil)
+	_, privX, _ := ed25519.GenerateKey(nil)
 	a := joinProto(t, url, presenceDevA, protoReliable, 0, nil)
 	readUntil(t, a, "replay_complete", 5*time.Second)
 	b := joinProto(t, url, presenceDevB, protoReliable, 0, nil)
 	readUntil(t, b, "replay_complete", 5*time.Second)
-	ann := map[string]any{"kind": "announce", "from": presenceDevA, "body": "{}", "sig": "00"}
-	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": ann})
+	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privA, "announce", presenceDevA, announceBody(presenceDevA, pubA, 1))})
 	readUntil(t, b, "ctl", 3*time.Second)
 	// a newer message of the same kind replaces the stored one
-	ann["body"] = `{"v":2}`
-	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": ann})
+	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privA, "announce", presenceDevA, announceBody(presenceDevA, pubA, 2))})
 	readUntil(t, b, "ctl", 3*time.Second)
 	// spoofing another device's id is refused
-	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": map[string]any{"kind": "rekey", "from": presenceDevB, "body": "{}", "sig": "00"}})
+	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privA, "rekey", presenceDevB, "{}")})
 	readUntil(t, a, "error", 3*time.Second)
+	// ★ a token holder claiming A's id cannot overwrite A's stored messages: A's id is bound to
+	// the key of its first announce
+	imp := joinProto(t, url, presenceDevA, protoReliable, 0, nil)
+	readUntil(t, imp, "replay_complete", 5*time.Second)
+	_ = imp.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privX, "rekey", presenceDevA, `{"forged":1}`)})
+	readUntil(t, imp, "error", 3*time.Second)
+	// a rekey from an id that never announced is refused too
+	_ = b.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privX, "rekey", presenceDevB, "{}")})
+	readUntil(t, b, "error", 3*time.Second)
 
 	late := joinProto(t, url, strings.Repeat("c", 32), protoReliable, 0, nil)
 	var ctls []string
@@ -381,7 +401,7 @@ func TestCtlStoredForwardedAndReplayed(t *testing.T) {
 			ctls = append(ctls, string(f.raw))
 		}
 	}
-	if len(ctls) != 1 || !strings.Contains(ctls[0], `{\"v\":2}`) {
+	if len(ctls) != 1 || !strings.Contains(ctls[0], `\"ts\":2`) {
 		t.Fatalf("a joiner must get exactly the latest announce of A, got %v", ctls)
 	}
 	legacy := joinProto(t, url, strings.Repeat("d", 32), 0, 0, nil)
@@ -391,4 +411,99 @@ func TestCtlStoredForwardedAndReplayed(t *testing.T) {
 		}
 	}
 	_ = h
+}
+
+// ★ Requests are never dropped: a fetch that arrives while another is being served is merged
+// (lower `after` wins) and answered, each run ending with fetch_done{head}. In-process, so the
+// second request deterministically lands while the first is in flight. A dropped fetch used to be
+// a gap the client never asked about again (review 2026-10-24, all four panels).
+func TestFetchArrivingMidServeIsAnswered(t *testing.T) {
+	h := newHub("")
+	acc := h.account("presence")
+	cur := seedEvents(h, 4)
+	c := newTestConn(1)
+	c.send <- outMsg{data: []byte(`{"type":"filler"}`)} // full: the first fetch blocks mid-serve
+	h.handleFetch(acc, c, cur[2])
+	time.Sleep(50 * time.Millisecond)
+	h.handleFetch(acc, c, cur[0]) // the first is provably still running: this one must not vanish
+	seen := map[uint64]bool{}
+	var lastHead uint64
+	deadline := time.After(3 * time.Second)
+	for !(seen[cur[1]] && lastHead == cur[3]) {
+		select {
+		case m := <-c.send:
+			var f wireFrame
+			_ = json.Unmarshal(m.data, &f)
+			if f.Type == "event" {
+				seen[f.Cursor] = true
+			}
+			if f.Type == "fetch_done" {
+				lastHead = f.Head
+			}
+		case <-deadline:
+			t.Fatalf("the merged fetch was not served: seen=%v head=%d", seen, lastHead)
+		}
+	}
+}
+
+// ★ Two clip_fetch requests in a row are both served (the second used to be dropped silently).
+func TestBackToBackClipFetchesAreAllServed(t *testing.T) {
+	_, url := startPresenceRelay(t)
+	up := joinProto(t, url, presenceDevA, protoReliable, 0, nil)
+	readUntil(t, up, "replay_complete", 5*time.Second)
+	ids := [][16]byte{{0xA1}, {0xA2}}
+	for _, id := range ids {
+		for seq := uint32(0); seq < 2; seq++ {
+			if err := up.WriteMessage(websocket.BinaryMessage, clipFrame(id, seq, 2, presenceDevA)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	late := joinProto(t, url, presenceDevB, protoReliable, 0, nil)
+	readUntil(t, late, "replay_complete", 5*time.Second)
+	for _, id := range ids {
+		_ = late.WriteJSON(map[string]any{"type": "clip_fetch", "id": hex.EncodeToString(id[:])})
+	}
+	got := map[byte]int{}
+	_ = late.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for got[0xA1] < 2 || got[0xA2] < 2 {
+		mt, raw, err := late.ReadMessage()
+		if err != nil {
+			t.Fatalf("clip_fetch answers incomplete: %v: %v", got, err)
+		}
+		if mt == websocket.BinaryMessage && raw[0] == clipChunkBinVer {
+			got[raw[1]]++
+		}
+	}
+}
+
+// Announces replay before rotations: a rekey is only accepted from a signer the device trusts.
+func TestCtlReplayAnnouncesFirst(t *testing.T) {
+	_, url := startPresenceRelay(t)
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	// an id that sorts AFTER "rekey/..." would put its announce last in plain key order
+	a := joinProto(t, url, presenceDevA, protoReliable, 0, nil)
+	readUntil(t, a, "replay_complete", 5*time.Second)
+	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(priv, "rekey", presenceDevA, "{}")})
+	readUntil(t, a, "error", 3*time.Second) // no announce yet: refused
+	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(priv, "announce", presenceDevA, announceBody(presenceDevA, pub, 1))})
+	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(priv, "rekey", presenceDevA, `{"r":1}`)})
+	time.Sleep(200 * time.Millisecond)
+	late := joinProto(t, url, presenceDevB, protoReliable, 0, nil)
+	var kinds []string
+	for _, f := range readUntil(t, late, "sync_complete", 5*time.Second) {
+		if f.Type == "ctl" {
+			var m struct {
+				Ctl struct {
+					Kind string `json:"kind"`
+				} `json:"ctl"`
+			}
+			_ = json.Unmarshal(f.raw, &m)
+			kinds = append(kinds, m.Ctl.Kind)
+		}
+	}
+	if len(kinds) != 2 || kinds[0] != "announce" || kinds[1] != "rekey" {
+		t.Fatalf("ctl replay order %v, want [announce rekey]", kinds)
+	}
 }

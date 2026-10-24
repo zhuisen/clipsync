@@ -7,6 +7,7 @@
 package main
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
@@ -19,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -136,6 +138,46 @@ var maxClipBytesPerAccount = 64 << 20
 // a relay restart — the devices re-announce and re-wrap on their own (see membership.rs).
 const maxCtlEntriesPerAccount = 128
 const maxCtlFrameBytes = 32 << 10
+
+// ctlTTLMs: a stored control message expires after this long. A device offline for longer than
+// that misses the rotation from the store, and gets the key from a member's re-wrap when it
+// announces at its old epoch.
+const ctlTTLMs = 7 * 24 * 60 * 60 * 1000
+
+type ctlEntry struct {
+	frame []byte
+	ms    int64
+}
+
+// sweepCtlLocked drops expired control messages. Caller holds acc.mu.
+func (acc *account) sweepCtlLocked(now int64) {
+	for k, e := range acc.ctl {
+		if now-e.ms > ctlTTLMs {
+			delete(acc.ctl, k)
+		}
+	}
+}
+
+// ctlSigInput is the byte string devices sign (membership.rs sig_input): a domain tag, then
+// kind, from and body, each NUL-terminated.
+func ctlSigInput(kind, from, body string) []byte {
+	m := []byte("clipsync/ctl/v1\x00")
+	for _, part := range []string{kind, from, body} {
+		m = append(m, part...)
+		m = append(m, 0)
+	}
+	return m
+}
+
+// verifyCtl checks a control message's Ed25519 signature under pubHex.
+func verifyCtl(pubHex, kind, from, body, sigHex string) bool {
+	pub, err1 := hex.DecodeString(pubHex)
+	sig, err2 := hex.DecodeString(sigHex)
+	if err1 != nil || err2 != nil || len(pub) != ed25519.PublicKeySize || len(sig) != ed25519.SignatureSize {
+		return false
+	}
+	return ed25519.Verify(ed25519.PublicKey(pub), ctlSigInput(kind, from, body), sig)
+}
 
 // cursorBase is where a NEW room's cursor starts: wall-clock ms << 10 instead of 0. Cursors live
 // only in memory, so a relay restart (or the GC of an idle room) used to restart them at 0 while
@@ -378,9 +420,14 @@ type conn struct {
 	acc        *account // for the writer's roster resync (nil in unit tests)
 	ip         string
 	proto      int // hello proto (see protoReliable)
-	// One fetch / clip_fetch replay in flight per conn: a client can't stack them up.
-	fetching     atomic.Bool
-	clipFetching atomic.Bool
+	// fetch / clip_fetch requests are QUEUED, never dropped: a dropped request is a gap the
+	// client would never ask about again. One goroutine per kind serves them in order.
+	reqMu        sync.Mutex
+	fetchAfter   uint64
+	fetchPending bool
+	fetchRunning bool
+	clipQ        []string
+	clipRunning  bool
 	// Outbound byte accounting (reserve on enqueue, release after the writer writes the
 	// frame): a frame COUNT cap alone lets a slow consumer pin 64 x ~64 MiB frames.
 	queueBytes atomic.Int64
@@ -590,7 +637,8 @@ type account struct {
 	clipSets    map[string]*chunkSet // clip_chunk sets (transient, see clipChunkBinVer)
 	clipBytes   int
 	clipOwner   map[string]string
-	ctl         map[string][]byte // kind + "/" + sender -> the full server "ctl" frame
+	ctl         map[string]ctlEntry // kind + "/" + sender -> the latest control message
+	ctlKeys     map[string]string   // device_id -> ed25519 public key (hex) from its first stored announce
 	conns       map[*conn]bool
 	stash       map[string]json.RawMessage // id -> encrypted StashEnvelope (whole-item, legacy)
 	stashBytes  int                        // aggregate bytes of stash (quota accounting)
@@ -891,7 +939,7 @@ func (h *hub) account(name string) *account {
 		if len(h.accounts) >= maxAccounts {
 			return nil
 		}
-		a = &account{cursor: cursorBase(), conns: map[*conn]bool{}, stash: map[string]json.RawMessage{}, stashOrigin: map[string]string{}, chunkItems: map[string]*chunkSet{}, chunkOwner: map[string]string{}, devices: map[string]*deviceInfo{}, eventIds: map[string]uint64{}, clipSets: map[string]*chunkSet{}, clipOwner: map[string]string{}, ctl: map[string][]byte{}}
+		a = &account{cursor: cursorBase(), conns: map[*conn]bool{}, stash: map[string]json.RawMessage{}, stashOrigin: map[string]string{}, chunkItems: map[string]*chunkSet{}, chunkOwner: map[string]string{}, devices: map[string]*deviceInfo{}, eventIds: map[string]uint64{}, clipSets: map[string]*chunkSet{}, clipOwner: map[string]string{}, ctl: map[string]ctlEntry{}, ctlKeys: map[string]string{}}
 		h.accounts[name] = a
 	}
 	return a
@@ -903,7 +951,7 @@ func (h *hub) account(name string) *account {
 // double-check under both locks closes the race with a concurrent join (see hub.serve).
 func (h *hub) maybeGC(name string, acc *account) {
 	acc.mu.Lock()
-	empty := len(acc.conns) == 0 && len(acc.stash) == 0 && len(acc.chunkItems) == 0 && len(acc.ring) == 0 && len(acc.clipSets) == 0
+	empty := len(acc.conns) == 0 && len(acc.stash) == 0 && len(acc.chunkItems) == 0 && len(acc.ring) == 0 && len(acc.clipSets) == 0 && len(acc.ctl) == 0
 	if empty {
 		acc.dead = true // joiners holding acc.mu next will re-fetch and get a fresh account
 	}
@@ -989,6 +1037,7 @@ func (h *hub) sweepAll() {
 		evicted := r.acc.sweepChunkSetsLocked(now)
 		r.acc.sweepRingLocked(now)
 		r.acc.sweepClipSetsLocked(now)
+		r.acc.sweepCtlLocked(now)
 		r.acc.mu.Unlock()
 		h.notifyStashRemoved(r.acc, evicted)
 		h.maybeGC(r.name, r.acc)
@@ -1121,6 +1170,9 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		_ = ws.WriteMessage(websocket.TextMessage, mustJSON(map[string]any{"type": "error", "message": "invalid have_sets"}))
 		return
 	}
+	if hl.Proto < 0 || hl.Proto > 255 {
+		hl.Proto = 0 // clients read it as u8: one bad roster row must not break the whole roster
+	}
 	reliable := hl.Proto >= protoReliable
 
 	// Join the room. The loop defends against a concurrent maybeGC: if the account we were
@@ -1163,8 +1215,22 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	var ctlReplay [][]byte
 	if reliable {
-		for _, f := range acc.ctl {
-			ctlReplay = append(ctlReplay, f)
+		// Announces first (a rekey is only accepted from a signer the device already trusts),
+		// then by key, so every joiner sees the same order.
+		acc.sweepCtlLocked(nowMs())
+		keys := make([]string, 0, len(acc.ctl))
+		for k := range acc.ctl {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			ai, aj := strings.HasPrefix(keys[i], "announce/"), strings.HasPrefix(keys[j], "announce/")
+			if ai != aj {
+				return ai
+			}
+			return keys[i] < keys[j]
+		})
+		for _, k := range keys {
+			ctlReplay = append(ctlReplay, acc.ctl[k].frame)
 		}
 	}
 	have := map[string]bool{}
@@ -1172,7 +1238,10 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		have[id] = true
 	}
 	stashItems := make([]json.RawMessage, 0, len(acc.stash))
-	for _, v := range acc.stash {
+	for id, v := range acc.stash {
+		if have[id] {
+			continue // the joiner already holds it
+		}
 		stashItems = append(stashItems, v)
 	}
 	// Snapshot the chunk sets (shallow-copy the parts slice; the frames themselves are immutable).
@@ -1280,27 +1349,35 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	if reliable {
 		begin["features"] = []string{"fetch", "clip_chunk"}
 	}
-	if !deliver(c, mustJSON(begin)) {
-		log.Printf("sync_begin FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
-	}
-	for _, f := range ctlReplay {
-		if !deliver(c, f) {
-			log.Printf("ctl replay FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
-			break
+	// barrier: sync_begin -> ctl -> ring -> sync_complete. ★ For protocol 2, sync_complete(base)
+	// tells the client "you have everything up to base", and it persists that as its resume
+	// cursor. So a barrier frame that fails to queue must NOT be followed by sync_complete:
+	// the conn is torn down instead and the client resumes from its old cursor on reconnect.
+	barrier := func() bool {
+		if !deliver(c, mustJSON(begin)) {
+			log.Printf("sync_begin FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
+			return false
 		}
-	}
-	for _, f := range ringReplay {
-		if !deliver(c, f) {
-			log.Printf("ring replay FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
-			break
+		for _, f := range ctlReplay {
+			if !deliver(c, f) {
+				log.Printf("ctl replay FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
+				return false
+			}
 		}
-	}
-	// replay_follows: the stash/chunk replay below comes AFTER the barrier, and until it finishes
-	// this goroutine reads none of the client's uplink (the read loop starts after it). A client
-	// that sees this flag must not show "synced" until replay_complete — see the end of the replay.
-	// Older clients ignore the unknown field and keep their old behaviour.
-	if !deliver(c, mustJSON(map[string]any{"type": "sync_complete", "cursor": base, "replay_follows": true})) {
-		log.Printf("sync_complete FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
+		for _, f := range ringReplay {
+			if !deliver(c, f) {
+				log.Printf("ring replay FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
+				return false
+			}
+		}
+		// replay_follows: the stash/chunk replay below comes AFTER the barrier, and (legacy) this
+		// goroutine reads none of the client's uplink until it ends. A client that sees this flag
+		// must not show "synced" until replay_complete. Older clients ignore the field.
+		if !deliver(c, mustJSON(map[string]any{"type": "sync_complete", "cursor": base, "replay_follows": true})) {
+			log.Printf("sync_complete FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
+			return false
+		}
+		return true
 	}
 	replay := func() {
 		// The legacy whole-item stash replays as INDIVIDUAL stash_item frames, never one giant
@@ -1347,6 +1424,7 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		broadcastDevices(acc)
 	}
 
+	replayDone := make(chan struct{})
 	defer func() {
 		acc.mu.Lock()
 		delete(acc.conns, c)
@@ -1356,6 +1434,7 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		swept := acc.sweepChunkSetsLocked(nowMs())
 		acc.mu.Unlock()
 		c.teardown() // never close(c.send): a concurrent sender would panic
+		<-replayDone // the replay goroutine (protocol 2) still uses acc and c
 		c.waitWriter()
 		h.notifyStashRemoved(acc, swept)
 		h.maybeGC(hl.Account, acc)
@@ -1372,15 +1451,25 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if reliable {
-		// ★ Protocol 2: the replay runs NEXT TO the read loop. Before, the uplink went unread for
-		// the whole replay (measured minutes on a big account), so nothing this device copied
-		// reached anyone and its pongs were not read either (review_sync_health P2).
+		// ★ Protocol 2: the barrier and the replay run NEXT TO the read loop. Before, the uplink
+		// went unread for the whole replay (measured minutes on a big account), so nothing this
+		// device copied reached anyone and its pongs were not read either (review_sync_health P2).
 		keepalive()
-		go replay()
+		go func() {
+			defer close(replayDone)
+			if !barrier() {
+				c.teardown() // the read loop below ends with the socket
+				_ = ws.Close()
+				return
+			}
+			replay()
+		}()
 	} else {
-		// Legacy order, unchanged: replay first, then read. The keepalive is armed AFTER the
-		// (potentially long) replay so the replay time can't burn the read deadline.
+		// Legacy order, unchanged: barrier and replay first, then read. The keepalive is armed
+		// AFTER the (potentially long) replay so the replay time can't burn the read deadline.
+		barrier()
 		replay()
+		close(replayDone)
 		keepalive()
 	}
 
@@ -1503,23 +1592,59 @@ func (h *hub) handleEvent(acc *account, sender *conn, accName string, evRaw json
 	}
 }
 
-// handleFetch re-sends the ring events after `after`, reliably, off the read loop (deliver can
-// wait). Events already gone from the ring are simply not there: the client takes what exists.
+// handleFetch queues a fetch; one goroutine per conn serves them in order. Requests that arrive
+// while one is being served are merged (lowest `after` wins) — never dropped: a dropped fetch is
+// a gap the client would not ask about again.
 func (h *hub) handleFetch(acc *account, c *conn, after uint64) {
-	if !c.fetching.CompareAndSwap(false, true) {
-		return // one replay at a time; the client re-asks if it still sees a gap
+	c.reqMu.Lock()
+	if !c.fetchPending || after < c.fetchAfter {
+		c.fetchAfter = after
 	}
-	acc.mu.Lock()
-	frames := acc.ringAfterLocked(after)
-	acc.mu.Unlock()
-	go func() {
-		defer c.fetching.Store(false)
+	c.fetchPending = true
+	start := !c.fetchRunning
+	c.fetchRunning = true
+	c.reqMu.Unlock()
+	if start {
+		go h.serveFetches(acc, c)
+	}
+}
+
+// serveFetches re-sends the ring events after each requested cursor, reliably, then
+// fetch_done{after, head, first}: everything in (after, head] that the ring still had has been
+// sent, and `first` is the oldest cursor it still holds (anything in (after, first) is gone).
+// A frame that cannot be queued tears the conn down: the client then resumes from its cursor.
+func (h *hub) serveFetches(acc *account, c *conn) {
+	for {
+		c.reqMu.Lock()
+		if !c.fetchPending {
+			c.fetchRunning = false
+			c.reqMu.Unlock()
+			return
+		}
+		after := c.fetchAfter
+		c.fetchPending = false
+		c.reqMu.Unlock()
+
+		acc.mu.Lock()
+		acc.sweepRingLocked(nowMs())
+		frames := acc.ringAfterLocked(after)
+		head := acc.cursor
+		first := head + 1
+		if len(acc.ring) > 0 {
+			first = acc.ring[0].cursor
+		}
+		acc.mu.Unlock()
 		for _, f := range frames {
 			if !deliver(c, f) {
+				c.teardown()
 				return
 			}
 		}
-	}()
+		if !deliver(c, mustJSON(map[string]any{"type": "fetch_done", "after": after, "head": head, "first": first})) {
+			c.teardown()
+			return
+		}
+	}
 }
 
 // handleCtl stores the latest control message per (kind, sender) and forwards it to every
@@ -1529,23 +1654,52 @@ func (h *hub) handleCtl(acc *account, c *conn, accName string, raw json.RawMessa
 	var meta struct {
 		Kind string `json:"kind"`
 		From string `json:"from"`
+		Body string `json:"body"`
+		Sig  string `json:"sig"`
 	}
 	if len(raw) == 0 || len(raw) > maxCtlFrameBytes || json.Unmarshal(raw, &meta) != nil {
 		return
 	}
+	denied := mustJSON(map[string]any{"type": "error", "message": "ctl denied"})
 	if (meta.Kind != "announce" && meta.Kind != "rekey") || !c.owns(meta.From) {
-		deliver(c, mustJSON(map[string]any{"type": "error", "message": "ctl denied"}))
+		deliver(c, denied)
+		return
+	}
+	// The relay cannot read the group key, but it can check signatures: a device id is bound to
+	// the key in its first stored announce, and every later control message from that id must
+	// verify under it. Without this, anyone holding the relay token (a removed device, too)
+	// could claim an id in hello and overwrite that device's stored announce or rotation.
+	var ann struct {
+		DeviceID string `json:"device_id"`
+		EdPub    string `json:"ed_pub"`
+	}
+	if meta.Kind == "announce" && (json.Unmarshal([]byte(meta.Body), &ann) != nil || ann.DeviceID != meta.From) {
+		deliver(c, denied)
 		return
 	}
 	frame := mustJSON(map[string]any{"type": "ctl", "ctl": raw})
 	key := meta.Kind + "/" + meta.From
 	acc.mu.Lock()
+	bound, known := acc.ctlKeys[meta.From]
+	switch {
+	case known && !verifyCtl(bound, meta.Kind, meta.From, meta.Body, meta.Sig):
+		acc.mu.Unlock()
+		deliver(c, denied)
+		return
+	case !known && (meta.Kind != "announce" || !verifyCtl(ann.EdPub, meta.Kind, meta.From, meta.Body, meta.Sig)):
+		acc.mu.Unlock()
+		deliver(c, denied)
+		return
+	}
 	if _, exists := acc.ctl[key]; !exists && len(acc.ctl) >= maxCtlEntriesPerAccount {
 		acc.mu.Unlock()
 		deliver(c, mustJSON(map[string]any{"type": "error", "message": "ctl quota exceeded"}))
 		return
 	}
-	acc.ctl[key] = frame
+	if !known {
+		acc.ctlKeys[meta.From] = ann.EdPub
+	}
+	acc.ctl[key] = ctlEntry{frame: frame, ms: nowMs()}
 	conns := make([]*conn, 0, len(acc.conns))
 	for cc := range acc.conns {
 		if cc != c && cc.proto >= protoReliable {
@@ -1554,11 +1708,16 @@ func (h *hub) handleCtl(acc *account, c *conn, accName string, raw json.RawMessa
 	}
 	acc.mu.Unlock()
 	log.Printf("ctl account=%s kind=%s from=%s len=%d", accName, meta.Kind, meta.From, len(raw))
-	for _, cc := range conns {
-		if !deliver(cc, frame) {
-			log.Printf("ctl DROPPED kind=%s device=%s", meta.Kind, cc.deviceID)
+	// Off the sender's read loop: deliver may wait up to deliverWait per peer. A peer that cannot
+	// take it is torn down; the stored message reaches it on reconnect.
+	go func() {
+		for _, cc := range conns {
+			if !deliver(cc, frame) {
+				log.Printf("ctl DROPPED kind=%s device=%s (conn torn down)", meta.Kind, cc.deviceID)
+				cc.teardown()
+			}
 		}
-	}
+	}()
 }
 
 // handleClipChunk stores and forwards one clip_chunk frame. Forwarded lossily (a receiver that
@@ -1601,31 +1760,69 @@ func (h *hub) handleClipChunk(acc *account, sender *conn, accName string, frame 
 	}
 }
 
-// handleClipFetch re-sends every chunk the relay holds for one clip set, reliably and off the
-// read loop. A set the relay no longer has is answered with clip_gone so the client stops
-// waiting at once instead of at its timeout.
+// handleClipFetch queues a clip_fetch; one goroutine per conn serves them in order. Never
+// dropped silently: a full queue answers clip_busy so the client retries without spending an
+// attempt.
 func (h *hub) handleClipFetch(acc *account, c *conn, id string) {
-	if len(id) != 32 || !validHelloField(id) || !c.clipFetching.CompareAndSwap(false, true) {
+	if len(id) != 32 || !validHelloField(id) {
 		return
 	}
-	acc.mu.Lock()
-	var parts [][]byte
-	if cs := acc.clipSets[id]; cs != nil {
-		parts = append(parts, cs.parts...)
-	}
-	acc.mu.Unlock()
-	go func() {
-		defer c.clipFetching.Store(false)
-		if parts == nil {
-			deliver(c, mustJSON(map[string]any{"type": "clip_gone", "id": id}))
+	c.reqMu.Lock()
+	for _, q := range c.clipQ {
+		if q == id {
+			c.reqMu.Unlock()
 			return
+		}
+	}
+	if len(c.clipQ) >= maxClipSetsPerAccount {
+		c.reqMu.Unlock()
+		deliver(c, mustJSON(map[string]any{"type": "clip_busy", "id": id}))
+		return
+	}
+	c.clipQ = append(c.clipQ, id)
+	start := !c.clipRunning
+	c.clipRunning = true
+	c.reqMu.Unlock()
+	if start {
+		go h.serveClipFetches(acc, c)
+	}
+}
+
+// serveClipFetches re-sends every chunk the relay holds for each queued clip set, reliably. A set
+// the relay no longer has is answered with clip_gone so the client stops waiting at once. A
+// frame that cannot be queued tears the conn down.
+func (h *hub) serveClipFetches(acc *account, c *conn) {
+	for {
+		c.reqMu.Lock()
+		if len(c.clipQ) == 0 {
+			c.clipRunning = false
+			c.reqMu.Unlock()
+			return
+		}
+		id := c.clipQ[0]
+		c.clipQ = c.clipQ[1:]
+		c.reqMu.Unlock()
+
+		acc.mu.Lock()
+		var parts [][]byte
+		if cs := acc.clipSets[id]; cs != nil {
+			parts = append(parts, cs.parts...)
+		}
+		acc.mu.Unlock()
+		if parts == nil {
+			if !deliver(c, mustJSON(map[string]any{"type": "clip_gone", "id": id})) {
+				c.teardown()
+				return
+			}
+			continue
 		}
 		for _, p := range parts {
 			if p != nil && !deliverBin(c, p) {
+				c.teardown()
 				return
 			}
 		}
-	}()
+	}
 }
 
 // errStashQuotaFrame is the shared reject frame for every stash quota breach: the client
