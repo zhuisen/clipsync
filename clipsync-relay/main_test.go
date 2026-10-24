@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -656,9 +657,9 @@ func TestJoinDevice_AllOnlineCap(t *testing.T) {
 	acc := newPairlessAccount()
 	now := nowMs()
 	for i := 0; i < maxDevicesPerAccount; i++ {
-		acc.joinDevice("dev-"+strconv.Itoa(i), "", now)
+		acc.joinDevice("dev-"+strconv.Itoa(i), "", 0, now)
 	}
-	if di := acc.joinDevice("one-too-many", "", now); di != nil {
+	if di := acc.joinDevice("one-too-many", "", 0, now); di != nil {
 		t.Fatalf("an all-online full roster must not hand the new identity a row")
 	}
 	if len(acc.devices) != maxDevicesPerAccount {
@@ -671,7 +672,7 @@ func TestJoinDevice_AllOnlineCap(t *testing.T) {
 		t.Fatalf("leaveDevice must flip the last-conn device offline")
 	}
 	// now an offline slot exists: the new join evicts it and gets a row
-	if di := acc.joinDevice("newbie", "", now); di == nil {
+	if di := acc.joinDevice("newbie", "", 0, now); di == nil {
 		t.Fatalf("with an offline slot free the new identity must get a row")
 	}
 	if acc.devices["dev-1"] != nil {
@@ -1007,25 +1008,26 @@ func TestHandleEvent_IdempotentResend(t *testing.T) {
 	acc.conns[sender] = true
 	acc.conns[peer] = true
 
+	base := acc.cursor
 	ev1 := json.RawMessage(`{"origin":"o1","event_id":"evt-1","ct":"first"}`)
 	h.handleEvent(acc, sender, "acct", ev1)
-	if acc.cursor != 1 {
-		t.Fatalf("first event must take cursor 1, got %d", acc.cursor)
+	if acc.cursor != base+1 {
+		t.Fatalf("first event must take cursor base+1, got %d", acc.cursor-base)
 	}
-	firstClip := string(acc.lastClip)
+	firstClip := string(acc.ring[len(acc.ring)-1].frame)
 	drain(sender)
 	drain(peer)
 
 	// resend the SAME event_id: ack carries the ORIGINAL cursor, no bump, no fanout
 	h.handleEvent(acc, sender, "acct", ev1)
-	if acc.cursor != 1 {
-		t.Fatalf("a duplicate event_id must NOT bump the cursor, got %d", acc.cursor)
+	if acc.cursor != base+1 {
+		t.Fatalf("a duplicate event_id must NOT bump the cursor, got %d", acc.cursor-base)
 	}
-	if string(acc.lastClip) != firstClip {
-		t.Fatalf("a stale retry must NOT overwrite lastClip")
+	if len(acc.ring) != 1 || string(acc.ring[0].frame) != firstClip {
+		t.Fatalf("a stale retry must NOT add to (or rewrite) the ring")
 	}
 	m := readOne(t, sender)
-	if !strings.Contains(string(m.data), `"ack"`) || !strings.Contains(string(m.data), `"cursor":1`) {
+	if !strings.Contains(string(m.data), `"ack"`) || !strings.Contains(string(m.data), fmt.Sprintf(`"cursor":%d`, base+1)) {
 		t.Fatalf("the duplicate must be re-acked with the ORIGINAL cursor, got %q", m.data)
 	}
 	select {
@@ -1036,8 +1038,8 @@ func TestHandleEvent_IdempotentResend(t *testing.T) {
 
 	// a NEW event_id bumps normally
 	h.handleEvent(acc, sender, "acct", json.RawMessage(`{"origin":"o1","event_id":"evt-2","ct":"second"}`))
-	if acc.cursor != 2 {
-		t.Fatalf("a fresh event_id must take the next cursor, got %d", acc.cursor)
+	if acc.cursor != base+2 {
+		t.Fatalf("a fresh event_id must take the next cursor, got %d", acc.cursor-base)
 	}
 }
 
@@ -1163,10 +1165,19 @@ func TestAccountQuotasStayHostSized(t *testing.T) {
 		t.Fatalf("chunk budget %d MiB cannot hold two max-size (%d MiB) items; a single upload "+
 			"plus churn would evict itself", maxChunkBytesPerAccount>>20, clientMaxItemBytes>>20)
 	}
-	if worst := maxChunkBytesPerAccount + maxStashBytesPerAccount; worst > hostBudgetBytes {
-		t.Fatalf("one account can pin %d MiB (chunks %d + legacy stash %d), over the %d MiB host "+
-			"budget — the relay is in-memory and shares the box",
-			worst>>20, maxChunkBytesPerAccount>>20, maxStashBytesPerAccount>>20, hostBudgetBytes>>20)
+	if worst := maxChunkBytesPerAccount + maxStashBytesPerAccount + ringMaxBytes + maxClipBytesPerAccount; worst > hostBudgetBytes {
+		t.Fatalf("one account can pin %d MiB (chunks %d + legacy stash %d + event ring %d + clip sets %d), "+
+			"over the %d MiB host budget — the relay is in-memory and shares the box",
+			worst>>20, maxChunkBytesPerAccount>>20, maxStashBytesPerAccount>>20, ringMaxBytes>>20,
+			maxClipBytesPerAccount>>20, hostBudgetBytes>>20)
+	}
+	// clip_chunk must be able to carry the client's largest image, or large images silently
+	// fall back to (or fail as) the single frame that starves pings.
+	if need := (clientMaxImageBytes + stashChunkPlainBytes - 1) / stashChunkPlainBytes; clipChunkMaxTotal < need {
+		t.Fatalf("clipChunkMaxTotal=%d rejects a %d MiB image (needs %d chunks)", clipChunkMaxTotal, clientMaxImageBytes>>20, need)
+	}
+	if maxClipBytesPerAccount < clientMaxImageBytes+clientMaxImageBytes/8 {
+		t.Fatalf("clip budget %d MiB cannot hold one max-size image plus chunk overhead", maxClipBytesPerAccount>>20)
 	}
 	// A completed set is pinned RAM whose only job is to reach devices that were offline when
 	// it was sent; a week of that on a memory-tight host is what we walked back from.
