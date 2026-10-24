@@ -406,6 +406,7 @@ pub(crate) fn main() {
             app_version,
             open_url,
             check_update,
+            download_update,
         ])
         .setup(move |app| {
             // Start the sync engine now — after the single-instance plugin has run, so a second

@@ -171,3 +171,175 @@ pub(crate) async fn check_update() -> Result<UpdateInfo, String> {
     let newer = version_gt(&latest, &current);
     Ok(UpdateInfo { current, latest, newer, url })
 }
+
+/// Which installer this copy of the app updates with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    MacDmg,
+    WinSetup,
+    WinPortable,
+}
+
+/// The release asset for `ver` + the plausible size range in bytes. The range catches a wrong
+/// upload (v0.8.0 shipped the 13MB bare exe as the "installer"), not a tampered one — the
+/// digest does that.
+pub(crate) fn asset_for(ver: &str, kind: Kind) -> (String, std::ops::RangeInclusive<u64>) {
+    const MB: u64 = 1024 * 1024;
+    match kind {
+        Kind::MacDmg => (format!("Clipsync-{ver}-macos.dmg"), 2 * MB..=20 * MB),
+        Kind::WinSetup => (format!("Clipsync-{ver}-windows-setup.exe"), 2 * MB..=10 * MB),
+        Kind::WinPortable => (format!("Clipsync-{ver}-windows-portable.zip"), 2 * MB..=12 * MB),
+    }
+}
+
+/// A release version as the UI sends it: digits and dots only (it ends up in a file name).
+pub(crate) fn valid_version(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 20 && v.chars().all(|c| c.is_ascii_digit() || c == '.') && !v.contains("..")
+}
+
+/// The downloaded bytes must match the release asset: same size, same sha256.
+pub(crate) fn check_download(bytes: &[u8], size: u64, digest: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    if bytes.len() as u64 != size {
+        return Err(format!("下载不完整：{} / {} 字节", bytes.len(), size));
+    }
+    let want = digest.strip_prefix("sha256:").ok_or("发布页没有提供 sha256 校验值")?;
+    let got: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if !got.eq_ignore_ascii_case(want) {
+        return Err("校验失败：下载的文件与发布页不一致，已丢弃".into());
+    }
+    Ok(())
+}
+
+fn this_kind() -> Result<Kind, String> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Kind::MacDmg)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // The installer puts uninstall.exe next to the app; a portable copy has none.
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let installed = exe.parent().is_some_and(|d| d.join("uninstall.exe").exists());
+        Ok(if installed { Kind::WinSetup } else { Kind::WinPortable })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err("此平台没有安装包".into())
+    }
+}
+
+/// Run `gh` with the first install location that exists.
+fn gh_run(args: &[&str]) -> Result<std::process::Output, String> {
+    for gh in gh_paths() {
+        if let Ok(out) = std::process::Command::new(gh).args(args).output() {
+            if out.status.success() {
+                return Ok(out);
+            }
+            return Err(String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("gh 执行失败").to_string());
+        }
+    }
+    Err("未找到 gh CLI".into())
+}
+
+/// Download the release asset for `ver`, verify it and save it into `dest`. Returns the path.
+fn fetch_verified(ver: &str, kind: Kind, dest: &std::path::Path) -> Result<String, String> {
+    let (name, range) = asset_for(ver, kind);
+    let tag = format!("v{ver}");
+    let out = gh_run(&["release", "view", &tag, "--repo", REPO, "--json", "assets"])?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("解析失败：{e}"))?;
+    let asset = v["assets"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(name.as_str())))
+        .ok_or_else(|| format!("发布 {tag} 里没有 {name}"))?;
+    let size = asset["size"].as_u64().unwrap_or(0);
+    if !range.contains(&size) {
+        return Err(format!("{name} 的大小 {size} 字节不在正常范围，已停止（可能挂错了文件）"));
+    }
+    let digest = asset["digest"].as_str().unwrap_or("").to_string();
+    let tmp = std::env::temp_dir().join(format!("clipsync-update-{}", clipsync_daemon::model::to_hex(&clipsync_daemon::crypto::random_bytes::<6>())));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let result = (|| {
+        gh_run(&["release", "download", &tag, "--repo", REPO, "--pattern", &name, "--dir", &tmp.to_string_lossy(), "--clobber"])?;
+        let bytes = std::fs::read(tmp.join(&name)).map_err(|e| format!("读取下载文件失败：{e}"))?;
+        check_download(&bytes, size, &digest)?;
+        let (path, _) = crate::save_to_dir(dest, &name, &bytes)?;
+        Ok::<_, String>(path)
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+fn download_blocking(ver: &str) -> Result<String, String> {
+    let kind = this_kind()?;
+    let dest = crate::downloads_dir().ok_or("找不到「下载」文件夹")?;
+    let path = fetch_verified(ver, kind, &dest)?;
+    match kind {
+        Kind::MacDmg => {
+            crate::spawn_and_reap(std::process::Command::new("open").arg(&path));
+        }
+        Kind::WinSetup => {
+            crate::spawn_and_reap(&mut std::process::Command::new(&path));
+        }
+        Kind::WinPortable => crate::reveal_in_file_manager(&path),
+    }
+    Ok(path)
+}
+
+/// One-click update: download this platform's installer for `version` with the user's `gh`
+/// login, check its size and sha256 against the release, save it to Downloads and open it
+/// (the portable build only reveals the zip). Returns the saved path.
+#[tauri::command]
+pub(crate) async fn download_update(version: String) -> Result<String, String> {
+    if !valid_version(&version) {
+        return Err("版本号格式不对".into());
+    }
+    tokio::task::spawn_blocking(move || download_blocking(&version)).await.map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn version_must_be_plain() {
+        assert!(valid_version("1.0.0"));
+        for bad in ["", "1.0.0/../x", "1..0", "1.0.0 -x", "v1.0.0", "1.0.0*"] {
+            assert!(!valid_version(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn size_range_rejects_the_bare_exe_as_setup() {
+        let (name, r) = asset_for("1.0.0", Kind::WinSetup);
+        assert_eq!(name, "Clipsync-1.0.0-windows-setup.exe");
+        assert!(r.contains(&5_471_542)); // the real v0.9.6 setup
+        assert!(!r.contains(&(13 * 1024 * 1024))); // the bare exe v0.8.0 shipped by mistake
+        assert!(asset_for("1.0.0", Kind::MacDmg).1.contains(&7_371_747));
+        assert!(asset_for("1.0.0", Kind::WinPortable).1.contains(&5_309_709));
+    }
+
+    /// Real download of a published release through the local `gh` login (network, slow).
+    #[test]
+    #[ignore]
+    fn fetches_and_verifies_a_real_release() {
+        let dir = std::env::temp_dir().join("clipsync-update-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = fetch_verified("0.9.6", Kind::MacDmg, &dir).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 7_371_747);
+        assert!(fetch_verified("0.9.6", Kind::WinSetup, &dir).is_ok());
+        assert!(fetch_verified("0.0.1", Kind::MacDmg, &dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn download_must_match_size_and_digest() {
+        let data = b"abc";
+        let good = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(check_download(data, 3, good).is_ok());
+        assert!(check_download(data, 4, good).is_err());
+        assert!(check_download(b"abd", 3, good).is_err());
+        assert!(check_download(data, 3, "").is_err()); // no digest = no install
+    }
+}

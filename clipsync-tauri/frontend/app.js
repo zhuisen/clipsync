@@ -676,7 +676,7 @@ function renderUpdateResult(info, errMsg) {
   row.style.display = "flex";
   if (info.newer) {
     msg.textContent = "发现新版本 v" + info.latest + "（当前 v" + info.current + "）"; msg.style.color = "#9cd67e";
-    link.style.display = "inline"; link.dataset.url = info.url; link.textContent = "下载 →";
+    link.style.display = "inline"; link.dataset.url = info.url; link.dataset.ver = info.latest; delete link.dataset.page; link.textContent = "下载并安装 →";
   } else {
     msg.textContent = "已是最新 v" + info.current; msg.style.color = ""; link.style.display = "none";
   }
@@ -699,7 +699,20 @@ async function doCheckUpdate(silent) {
 {
   const cb = document.getElementById("checkUpdate"); if (cb) cb.onclick = () => doCheckUpdate(false);
   const hl = document.getElementById("homeLink"); if (hl) hl.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: HOMEPAGE }).catch(() => {}); };
-  const ul = document.getElementById("updateLink"); if (ul) ul.onclick = (e) => { e.preventDefault(); if (ul.dataset.url) invoke("open_url", { url: ul.dataset.url }).catch(() => {}); };
+  const ul = document.getElementById("updateLink"); if (ul) ul.onclick = async (e) => {
+    e.preventDefault();
+    if (ul.dataset.page) { if (ul.dataset.url) invoke("open_url", { url: ul.dataset.url }).catch(() => {}); return; }
+    if (!ul.dataset.ver || ul.dataset.busy) return;
+    const msg = document.getElementById("updateMsg");
+    ul.dataset.busy = "1"; ul.textContent = "下载中…";
+    try {
+      const path = await invoke("download_update", { version: ul.dataset.ver });
+      msg.textContent = "已下载并打开安装包：" + path; msg.style.color = "#9cd67e"; ul.style.display = "none";
+    } catch (err) {
+      // the release page stays one click away when the one-click path fails
+      msg.textContent = "一键更新失败：" + err; msg.style.color = "#ffcf99"; ul.textContent = "打开发布页 →"; ul.dataset.page = "1";
+    } finally { delete ul.dataset.busy; }
+  };
 }
 bindToggle("t-autoupdate", "auto_update_check");
 // auto-check: once a few seconds after boot, then every 12h — silent, toast on newer
