@@ -843,6 +843,8 @@ fn test_cfg(account: &str, epoch: u32, gk: [u8; 32]) -> EngineConfig {
         device_uuid: [5u8; 16],
         prev_device_ids: Vec::new(),
         watermark_path: std::path::PathBuf::from("/tmp/clipsync-test-watermark.json"),
+        device_seed: None,
+        key_sink: None,
     }
 }
 

@@ -27,6 +27,11 @@ pub struct EngineConfig {
     /// Durable anti-replay watermark file (fable A2): per-origin applied-order_key high
     /// water + LWW high-water + HLC ceiling. Next to config.json, written atomically (0600).
     pub watermark_path: std::path::PathBuf,
+    /// Root of this device's signing / envelope keys (secrets::device_seed). None = no device
+    /// key: the device still syncs, but takes no part in membership or key rotation.
+    pub device_seed: Option<[u8; 32]>,
+    /// Persists a rotated (group_key, epoch) before the engine switches to it.
+    pub key_sink: Option<KeySink>,
 }
 
 pub(super) struct State {
@@ -343,6 +348,11 @@ pub async fn run(
     };
 
     st.rel.saved_cursor = st.last_cursor;
+    if let Some(seed) = &config.device_seed {
+        let path = config.watermark_path.with_file_name("members.json");
+        st.rel.member = Some(MemberState::new(seed, path, config.group_key, config.key_sink.clone()));
+    }
+    let mut config = config;
     let mut cmd_rx = cmd_rx;
     let wm_path = config.watermark_path.clone();
     // Outer reconnect loop. A clipboard daemon MUST survive transient WS drops
@@ -504,6 +514,13 @@ pub async fn run(
                     if pump_reliable(&mut st, &out_tx) {
                         warn!("writer gone; reconnecting");
                         break;
+                    }
+                    if let Some((gk, epoch)) = st.rel.key_switched.take() {
+                        // The watermark file is bound to (account, epoch, group-key fingerprint):
+                        // save it under the new domain from now on.
+                        config.group_key = gk;
+                        config.epoch = epoch;
+                        st.wm_dirty = true;
                     }
                     // Persist the anti-replay watermark and the cursor (~4s cadence, only when
                     // either advanced).
@@ -668,6 +685,12 @@ pub async fn run(
                                 WriterSend::Closed => { remove_stash(&stash, &id); warn!("writer gone; reconnecting"); break; }
                             }
                         }
+                        Some(EngineCmd::RemoveDevice { device_id, reply }) => {
+                            let roster: Vec<String> = devices.as_ref()
+                                .and_then(|d| d.lock().ok().map(|v| v.iter().map(|x| x.device_id.clone()).collect()))
+                                .unwrap_or_default();
+                            let _ = reply.send(remove_device(&mut st, &device_id, &roster));
+                        }
                         None => { cmd_rx = None; } // channel closed; stop polling it
                     }
                 }
@@ -795,6 +818,7 @@ pub(super) fn handle_server(
                 st.last_cursor = st.last_cursor.max(cursor);
             }
             on_sync_complete(st, cursor);
+            queue_announce(st);
         }
         ServerMsg::Ack { event_id, cursor } => {
             note_rx(st, cursor);
@@ -807,6 +831,7 @@ pub(super) fn handle_server(
         ServerMsg::ReplayComplete => set_conn(flags, Conn::Synced),
         ServerMsg::Pong { head, .. } => note_head(st, head),
         ServerMsg::ClipGone { id } => on_clip_gone(st, &id),
+        ServerMsg::Ctl { ctl } => on_ctl(st, flags, &ctl),
         ServerMsg::Error { message } => warn!("relay error: {message}"),
         ServerMsg::Event { cursor, event } => {
             note_rx(st, cursor);

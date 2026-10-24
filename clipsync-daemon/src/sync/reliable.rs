@@ -72,6 +72,12 @@ pub(super) struct Reliable {
     pub(super) clip_ready: HashMap<String, (Vec<u8>, u64)>,
     pub(super) parked: HashMap<String, Parked>,
     pub(super) clip_fetch_req: VecDeque<String>,
+    /// Device keys + membership (None when the device seed is unavailable).
+    pub(super) member: Option<MemberState>,
+    /// Control messages (announce / rekey) waiting for the writer.
+    pub(super) pending_ctl: VecDeque<crate::membership::Ctl>,
+    /// Set when the group key changed; the session loop updates its EngineConfig copy.
+    pub(super) key_switched: Option<([u8; 32], u32)>,
 }
 
 /// A new session's barrier is starting: learn what this relay supports, forget the old head.
@@ -299,6 +305,18 @@ pub(super) fn pump_reliable(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<M
             }
             WriterSend::Closed => return true,
             WriterSend::Full | WriterSend::Refused => break,
+        }
+    }
+    if st.rel.relay_fetch {
+        while let Some(c) = st.rel.pending_ctl.front().cloned() {
+            let Ok(f) = serde_json::to_string(&ClientMsg::Ctl { ctl: c }) else { break };
+            match writer_try_send(out_tx, Message::Text(f), &mut st.writer_stalled_since) {
+                WriterSend::Ok => {
+                    st.rel.pending_ctl.pop_front();
+                }
+                WriterSend::Closed => return true,
+                WriterSend::Full | WriterSend::Refused => break,
+            }
         }
     }
     let mut budget = CLIP_CHUNKS_PER_TICK;

@@ -5,6 +5,7 @@
 //!   READ             -> current clipboard text or <none>
 //!   IMG              -> "image <bytes> <hash12>" or <no-image>
 //!   STASHADD <path>  add a file to the shared stash
+//!   RMDEV <device_id> remove a device (rotate the group key); result in the log
 //!   SLIST            -> list stash entries "name|bytes|hash12"
 //!   PING             -> PONG
 //!   DEVS             -> "label|online|offline|unknown ; ..." (unknown = no roster this session)
@@ -129,6 +130,23 @@ fn handle(
                     "OK".to_string()
                 }
                 Err(e) => format!("ERR read: {e}"),
+            }
+        }
+        "RMDEV" => {
+            // Remove a device by rotating the group key; the outcome goes to the log.
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            match cmd_tx {
+                Some(tx) if tx.send(EngineCmd::RemoveDevice { device_id: rest.trim().to_string(), reply }).is_ok() => {
+                    tokio::spawn(async move {
+                        match rx.await {
+                            Ok(Ok(cut)) => tracing::info!(unreachable = ?cut, "RMDEV done"),
+                            Ok(Err(e)) => tracing::warn!("RMDEV failed: {e}"),
+                            Err(_) => tracing::warn!("RMDEV: engine dropped the request"),
+                        }
+                    });
+                    "SENT".to_string()
+                }
+                _ => "ERR no engine".to_string(),
             }
         }
         "STASHADD" => {

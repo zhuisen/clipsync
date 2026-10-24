@@ -10,6 +10,7 @@ mod watermark;
 mod session;
 mod clipboard_io;
 mod reliable;
+mod members;
 #[cfg(test)]
 mod tests;
 
@@ -29,6 +30,8 @@ pub use session::*;
 pub use clipboard_io::*;
 #[allow(unused_imports)]
 pub use reliable::*;
+#[allow(unused_imports)]
+pub use members::*;
 
 use std::sync::{Arc, Mutex};
 
@@ -119,6 +122,9 @@ pub type Devices = Arc<Mutex<Vec<crate::model::DeviceInfo>>>;
 pub enum EngineCmd {
     AddStash { name: String, mime: String, bytes: Vec<u8> },
     DelStash { id: String },
+    /// Remove a device from the group by rotating the group key. Replies with the devices that
+    /// could not be given the new key (they must pair again), or why it failed.
+    RemoveDevice { device_id: String, reply: tokio::sync::oneshot::Sender<Result<Vec<String>, String>> },
 }
 
 pub type CmdRx = tokio::sync::mpsc::UnboundedReceiver<EngineCmd>;
@@ -137,6 +143,8 @@ pub struct EngineFlags {
     /// every disconnect: our link dropping says nothing about the other devices, so the last
     /// known roster is kept but must be shown as unknown, not rewritten to "offline".
     pub roster_fresh: std::sync::atomic::AtomicBool,
+    /// Another device rotated the group key without us: this device has been removed.
+    pub removed: std::sync::atomic::AtomicBool,
 }
 
 impl EngineFlags {
@@ -149,6 +157,7 @@ impl EngineFlags {
             autoclean_7d: AtomicBool::new(autoclean_7d),
             conn_status: AtomicU32::new(0),
             roster_fresh: AtomicBool::new(false),
+            removed: AtomicBool::new(false),
         }
     }
 }

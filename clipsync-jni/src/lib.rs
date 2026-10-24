@@ -157,7 +157,22 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStart(
         device_uuid: dev_uuid,
         prev_device_ids: Vec::new(), // allowBackup=false: an Android config is never carried across devices
         watermark_path: std::path::PathBuf::from(&dir).join("watermark.json"),
+        device_seed: None,
+        key_sink: None,
     };
+    // Device key + key rotation. The seed and the config live in the app-private files dir
+    // (OS sandbox + file-based encryption, allowBackup=false): the same file Kotlin's ConfigStore
+    // reads, so a rotated key written here is what the next start uses.
+    let mut eng = eng;
+    let seed_store = clipsync_daemon::secrets::ConfigFileStore { path: std::path::PathBuf::from(&dir).join("device.json") };
+    eng.device_seed = clipsync_daemon::secrets::device_seed(&seed_store, &uuid)
+        .map_err(|e| tracing::warn!("no device key ({e}); membership disabled"))
+        .ok();
+    let cfg_file = std::path::PathBuf::from(&dir).join("config.json");
+    eng.key_sink = Some(Arc::new(move |gk: &[u8; 32], epoch: u32| {
+        clipsync_daemon::config::merge_save(&cfg_file, &serde_json::json!({ "group_key": model::to_hex(gk), "epoch": epoch }))
+            .map_err(|e| e.to_string())
+    }));
 
     let clipboard = Arc::new(AndroidClipboard::new());
     let devices: sync::Devices = Arc::new(std::sync::Mutex::new(Vec::new()));

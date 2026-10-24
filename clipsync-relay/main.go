@@ -130,6 +130,13 @@ const clipSetTTLMs = 24 * 60 * 60 * 1000
 
 var maxClipBytesPerAccount = 64 << 20
 
+// Control plane (membership: announce / rekey). Signed by the devices, opaque to the relay, and
+// small. The relay keeps the LATEST message per (kind, sender) and hands them to every protocol-2
+// joiner, so a device that was offline during a key rotation still finds its wrapped key. Lost on
+// a relay restart — the devices re-announce and re-wrap on their own (see membership.rs).
+const maxCtlEntriesPerAccount = 128
+const maxCtlFrameBytes = 32 << 10
+
 // cursorBase is where a NEW room's cursor starts: wall-clock ms << 10 instead of 0. Cursors live
 // only in memory, so a relay restart (or the GC of an idle room) used to restart them at 0 while
 // every client still held a higher one — and the join check "newest > last_cursor" then hid the
@@ -339,6 +346,7 @@ type clientMsg struct {
 	Item  json.RawMessage `json:"item,omitempty"`
 	Id    string          `json:"id,omitempty"`
 	T     uint64          `json:"t,omitempty"`
+	Ctl   json.RawMessage `json:"ctl,omitempty"`
 	After uint64          `json:"after,omitempty"` // fetch: re-send ring events with cursor > After
 }
 
@@ -582,6 +590,7 @@ type account struct {
 	clipSets    map[string]*chunkSet // clip_chunk sets (transient, see clipChunkBinVer)
 	clipBytes   int
 	clipOwner   map[string]string
+	ctl         map[string][]byte // kind + "/" + sender -> the full server "ctl" frame
 	conns       map[*conn]bool
 	stash       map[string]json.RawMessage // id -> encrypted StashEnvelope (whole-item, legacy)
 	stashBytes  int                        // aggregate bytes of stash (quota accounting)
@@ -882,7 +891,7 @@ func (h *hub) account(name string) *account {
 		if len(h.accounts) >= maxAccounts {
 			return nil
 		}
-		a = &account{cursor: cursorBase(), conns: map[*conn]bool{}, stash: map[string]json.RawMessage{}, stashOrigin: map[string]string{}, chunkItems: map[string]*chunkSet{}, chunkOwner: map[string]string{}, devices: map[string]*deviceInfo{}, eventIds: map[string]uint64{}, clipSets: map[string]*chunkSet{}, clipOwner: map[string]string{}}
+		a = &account{cursor: cursorBase(), conns: map[*conn]bool{}, stash: map[string]json.RawMessage{}, stashOrigin: map[string]string{}, chunkItems: map[string]*chunkSet{}, chunkOwner: map[string]string{}, devices: map[string]*deviceInfo{}, eventIds: map[string]uint64{}, clipSets: map[string]*chunkSet{}, clipOwner: map[string]string{}, ctl: map[string][]byte{}}
 		h.accounts[name] = a
 	}
 	return a
@@ -1152,6 +1161,12 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	} else if n := len(acc.ring); n > 0 && acc.ring[n-1].cursor > hl.LastCursor {
 		ringReplay = [][]byte{acc.ring[n-1].frame} // legacy: the newest only, exactly what lastClip was
 	}
+	var ctlReplay [][]byte
+	if reliable {
+		for _, f := range acc.ctl {
+			ctlReplay = append(ctlReplay, f)
+		}
+	}
 	have := map[string]bool{}
 	for _, id := range hl.HaveSets {
 		have[id] = true
@@ -1267,6 +1282,12 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if !deliver(c, mustJSON(begin)) {
 		log.Printf("sync_begin FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
+	}
+	for _, f := range ctlReplay {
+		if !deliver(c, f) {
+			log.Printf("ctl replay FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
+			break
+		}
 	}
 	for _, f := range ringReplay {
 		if !deliver(c, f) {
@@ -1412,6 +1433,10 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 			h.handleFetch(acc, c, cm.After)
 		case "clip_fetch":
 			h.handleClipFetch(acc, c, cm.Id)
+		case "ctl":
+			if c.proto >= protoReliable {
+				h.handleCtl(acc, c, hl.Account, cm.Ctl)
+			}
 		case "event":
 			h.handleEvent(acc, c, hl.Account, cm.Event)
 		case "stash_add":
@@ -1495,6 +1520,45 @@ func (h *hub) handleFetch(acc *account, c *conn, after uint64) {
 			}
 		}
 	}()
+}
+
+// handleCtl stores the latest control message per (kind, sender) and forwards it to every
+// protocol-2 device. The relay checks only routing: the sender must own the `from` id. The
+// signature and the group-key MAC are the devices' business.
+func (h *hub) handleCtl(acc *account, c *conn, accName string, raw json.RawMessage) {
+	var meta struct {
+		Kind string `json:"kind"`
+		From string `json:"from"`
+	}
+	if len(raw) == 0 || len(raw) > maxCtlFrameBytes || json.Unmarshal(raw, &meta) != nil {
+		return
+	}
+	if (meta.Kind != "announce" && meta.Kind != "rekey") || !c.owns(meta.From) {
+		deliver(c, mustJSON(map[string]any{"type": "error", "message": "ctl denied"}))
+		return
+	}
+	frame := mustJSON(map[string]any{"type": "ctl", "ctl": raw})
+	key := meta.Kind + "/" + meta.From
+	acc.mu.Lock()
+	if _, exists := acc.ctl[key]; !exists && len(acc.ctl) >= maxCtlEntriesPerAccount {
+		acc.mu.Unlock()
+		deliver(c, mustJSON(map[string]any{"type": "error", "message": "ctl quota exceeded"}))
+		return
+	}
+	acc.ctl[key] = frame
+	conns := make([]*conn, 0, len(acc.conns))
+	for cc := range acc.conns {
+		if cc != c && cc.proto >= protoReliable {
+			conns = append(conns, cc)
+		}
+	}
+	acc.mu.Unlock()
+	log.Printf("ctl account=%s kind=%s from=%s len=%d", accName, meta.Kind, meta.From, len(raw))
+	for _, cc := range conns {
+		if !deliver(cc, frame) {
+			log.Printf("ctl DROPPED kind=%s device=%s", meta.Kind, cc.deviceID)
+		}
+	}
 }
 
 // handleClipChunk stores and forwards one clip_chunk frame. Forwarded lossily (a receiver that

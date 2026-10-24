@@ -353,3 +353,42 @@ func TestClipSetsBounded(t *testing.T) {
 		t.Fatalf("a chunk bigger than the whole budget must be rejected, got %d", r)
 	}
 }
+
+// Control messages (membership) are stored per (kind, sender), forwarded live to protocol-2
+// peers, and handed to every protocol-2 joiner — a device offline during a key rotation still
+// finds its wrapped key. Senders can only post under their own id.
+func TestCtlStoredForwardedAndReplayed(t *testing.T) {
+	h, url := startPresenceRelay(t)
+	a := joinProto(t, url, presenceDevA, protoReliable, 0, nil)
+	readUntil(t, a, "replay_complete", 5*time.Second)
+	b := joinProto(t, url, presenceDevB, protoReliable, 0, nil)
+	readUntil(t, b, "replay_complete", 5*time.Second)
+	ann := map[string]any{"kind": "announce", "from": presenceDevA, "body": "{}", "sig": "00"}
+	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": ann})
+	readUntil(t, b, "ctl", 3*time.Second)
+	// a newer message of the same kind replaces the stored one
+	ann["body"] = `{"v":2}`
+	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": ann})
+	readUntil(t, b, "ctl", 3*time.Second)
+	// spoofing another device's id is refused
+	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": map[string]any{"kind": "rekey", "from": presenceDevB, "body": "{}", "sig": "00"}})
+	readUntil(t, a, "error", 3*time.Second)
+
+	late := joinProto(t, url, strings.Repeat("c", 32), protoReliable, 0, nil)
+	var ctls []string
+	for _, f := range readUntil(t, late, "sync_complete", 5*time.Second) {
+		if f.Type == "ctl" {
+			ctls = append(ctls, string(f.raw))
+		}
+	}
+	if len(ctls) != 1 || !strings.Contains(ctls[0], `{\"v\":2}`) {
+		t.Fatalf("a joiner must get exactly the latest announce of A, got %v", ctls)
+	}
+	legacy := joinProto(t, url, strings.Repeat("d", 32), 0, 0, nil)
+	for _, f := range readUntil(t, legacy, "replay_complete", 5*time.Second) {
+		if f.Type == "ctl" {
+			t.Fatal("a pre-v1.0 client must not get ctl frames it cannot parse")
+		}
+	}
+	_ = h
+}

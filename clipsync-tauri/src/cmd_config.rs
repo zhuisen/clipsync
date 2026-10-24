@@ -69,6 +69,8 @@ pub(crate) fn get_config(state: State<AppState>) -> Value {
         "cfg_path": state.cfg_path.display().to_string(),
         "secrets_in_keychain": f.secret_ref.is_some() && state.secret_warning.is_none(),
         "secret_warning": state.secret_warning.clone(),
+        // Another device rotated the group key without this one.
+        "removed": state.flags.removed.load(Ordering::SeqCst),
     })
 }
 #[tauri::command]
@@ -223,3 +225,22 @@ pub(crate) fn suspend_hotkey(app: tauri::AppHandle) {
 }
 
 // ---- device pairing (copy-paste short code) ----
+
+/// Remove a device from the group for real: the engine rotates the group key and hands the new
+/// one to every other member. Returns the labels of devices that could NOT get the new key (no
+/// v1.0 key seen yet) — they lose access too and must pair again.
+#[tauri::command]
+pub(crate) async fn remove_device(state: State<'_, AppState>, device_id: String) -> Result<Vec<String>, String> {
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    state
+        .cmd_tx
+        .send(clipsync_daemon::sync::EngineCmd::RemoveDevice { device_id, reply })
+        .map_err(|_| "同步引擎未运行".to_string())?;
+    let cut = rx.await.map_err(|_| "同步引擎没有响应".to_string())??;
+    let labels = state.devices.lock().map(|v| {
+        cut.iter()
+            .map(|id| v.iter().find(|d| &d.device_id == id).map(|d| d.label.clone()).unwrap_or_else(|| id[..8.min(id.len())].to_string()))
+            .collect()
+    });
+    Ok(labels.unwrap_or(cut))
+}

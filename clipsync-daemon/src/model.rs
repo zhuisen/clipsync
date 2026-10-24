@@ -672,6 +672,9 @@ pub enum ClientMsg {
     /// Ask the relay for every chunk it holds of one clip_chunk set (protocol 2).
     #[serde(rename = "clip_fetch")]
     ClipFetch { id: String },
+    /// A signed membership message (announce / rekey), stored and forwarded by the relay.
+    #[serde(rename = "ctl")]
+    Ctl { ctl: crate::membership::Ctl },
     #[serde(rename = "stash_add")]
     StashAdd { item: StashEnvelope },
     #[serde(rename = "stash_chunk")]
@@ -717,6 +720,8 @@ pub enum ServerMsg {
     /// The relay no longer holds this clip_chunk set: stop waiting for it.
     #[serde(rename = "clip_gone")]
     ClipGone { id: String },
+    #[serde(rename = "ctl")]
+    Ctl { ctl: crate::membership::Ctl },
     #[serde(rename = "error")]
     Error { message: String },
     #[serde(rename = "stash_item")]

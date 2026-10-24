@@ -135,5 +135,28 @@ legacy_img(){ [ "$(ctl 7103 IMG)" = "$want" ]; }
 wait_for 20 legacy_img && ok "$LEGACY_TAG device got the large image (inline fallback)" || bad "C image: $(ctl 7103 IMG)"
 [ "$(grep -c 'clip_chunk account=acct' "$RELAY_LOG")" -eq "$chunks_before" ] && ok "no clip chunks while an old device is in the room" || bad "clip chunks sent despite an old peer"
 
+echo "== T5 remove a device (key rotation), with a member offline across a relay restart =="
+stop_daemon C
+start_daemon D 7104
+wait_for 15 connected D 1 || abort "D 没连上" "$RELAY_LOG" "$WORK/D.log"
+sleep 2 # announces travel; everyone learns everyone's keys
+stop_daemon B
+D_ID=$(device_id D)
+[ "$(ctl 7101 "RMDEV $D_ID")" = "SENT" ] || abort "RMDEV 没被接受" "$WORK/A.log"
+wait_for 10 grep -q "device removed; group key rotated" "$WORK/A.log" && ok "A rotated the key to remove D" || bad "A did not rotate: $(grep -E 'RMDEV|removed' "$WORK/A.log" | tail -2)"
+wait_for 10 grep -q "this device was removed from the group" "$WORK/D.log" && ok "D learns it was removed" || bad "D was not told"
+kill "$RELAY_PID"; wait "$RELAY_PID" 2>/dev/null   # the relay forgets the stored rekey
+start_relay
+wait_for 30 connected A 3 || abort "A 没重连" "$RELAY_LOG"
+start_daemon B 7102
+wait_for 20 grep -q "group key rotated by another device" "$WORK/B.log" && ok "B, offline during the rotation, got the key by re-wrap" || bad "B never got the new key"
+sleep 1
+ctl 7104 COPY "d-before" >/dev/null; sleep 3.5
+ctl 7101 COPY "after-rotation" >/dev/null
+wait_for 10 reads 7102 "after-rotation" && ok "A -> B still syncs on the new key" || bad "B reads $(ctl 7102 READ)"
+sleep 2
+[ "$(ctl 7104 READ)" != "after-rotation" ] && ok "D cannot read clips sent after its removal" || bad "D read the post-rotation clip"
+grep -q "epoch mismatch" "$WORK/D.log" && ok "D rejects them (epoch mismatch)" || bad "no epoch rejection logged on D"
+
 echo "===== E2E reliable: $PASS passed, $FAIL failed ====="
 [ "$FAIL" -eq 0 ]
