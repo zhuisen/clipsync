@@ -172,6 +172,9 @@ pub(crate) fn main() {
         file.retention.unwrap_or(200),
         config::retention_days(&file),
     ));
+    if let Ok(mut w) = flags.filters.write() {
+        *w = clipsync_daemon::filters::Filters::from_config(&file).0;
+    }
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let devices: Devices = Arc::new(Mutex::new(Vec::new()));
     // The device identity used by BOTH the UI (own_device for self-detection) and the

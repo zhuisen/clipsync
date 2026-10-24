@@ -353,6 +353,7 @@ pub async fn run(
         st.rel.member = Some(MemberState::new(seed, path, config.group_key, config.key_sink.clone()));
     }
     let mut config = config;
+    let change_notifier = clipboard.change_notifier();
     let mut cmd_rx = cmd_rx;
     let wm_path = config.watermark_path.clone();
     // Outer reconnect loop. A clipboard daemon MUST survive transient WS drops
@@ -548,19 +549,14 @@ pub async fn run(
                             "clipboard producer heartbeat"
                         );
                     }
-                    if let Some(frame) = poll_clipboard(&mut st, clipboard.as_ref(), &history, &flags) {
-                        // try_send, NEVER .await (watchdog starvation rule). A Full queue is
-                        // NOT automatically a dead link — a big stash upload is LEGIT
-                        // backpressure — so the frame stays unsent in the outbox for the
-                        // resend tick, and only a SUSTAINED stall breaks the session.
-                        match writer_try_send(&out_tx, Message::Text(frame), &mut st.writer_stalled_since) {
-                            WriterSend::Ok => { if let Some(last) = st.outbox.back_mut() { last.2 = true; } }
-                            WriterSend::Full => {
-                                if writer_stall_expired(st.writer_stalled_since, std::time::Instant::now()) { warn!("writer stalled for >{WRITER_STALL_TIMEOUT:?}; reconnecting"); break; }
-                            }
-                            WriterSend::Closed => { warn!("writer gone; reconnecting"); break; }
-                            WriterSend::Refused => {} // enqueue_stash_del-only outcome; writer_try_send never yields it
-                        }
+                    if poll_and_send(&mut st, clipboard.as_ref(), &history, &flags, &out_tx) {
+                        break;
+                    }
+                }
+                // Windows: WM_CLIPBOARDUPDATE wakes us at once instead of at the next 250ms tick.
+                _ = async { match &change_notifier { Some(n) => n.notified().await, None => std::future::pending().await } } => {
+                    if poll_and_send(&mut st, clipboard.as_ref(), &history, &flags, &out_tx) {
+                        break;
                     }
                 }
                 _ = ping.tick() => {
@@ -719,6 +715,41 @@ pub async fn run(
         backoff_ms = if lived > 5_000 { 800 } else { backoff_ms.saturating_mul(2).min(20_000) };
         warn!("disconnected after {lived}ms; reconnecting in {backoff_ms}ms");
         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+    }
+}
+
+/// Read the clipboard and hand a new local clip to the writer. Returns true when the session
+/// must reconnect (writer gone, or stalled past WRITER_STALL_TIMEOUT).
+fn poll_and_send(
+    st: &mut State,
+    clipboard: &dyn Clipboard,
+    history: &Option<History>,
+    flags: &Option<Flags>,
+    out_tx: &tokio::sync::mpsc::Sender<Message>,
+) -> bool {
+    let Some(frame) = poll_clipboard(st, clipboard, history, flags) else { return false };
+    // try_send, NEVER .await (watchdog starvation rule). A Full queue is NOT automatically a
+    // dead link — a big stash upload is LEGIT backpressure — so the frame stays unsent in the
+    // outbox for the resend tick, and only a SUSTAINED stall breaks the session.
+    match writer_try_send(out_tx, Message::Text(frame), &mut st.writer_stalled_since) {
+        WriterSend::Ok => {
+            if let Some(last) = st.outbox.back_mut() {
+                last.2 = true;
+            }
+            false
+        }
+        WriterSend::Full => {
+            let stalled = writer_stall_expired(st.writer_stalled_since, std::time::Instant::now());
+            if stalled {
+                warn!("writer stalled for >{WRITER_STALL_TIMEOUT:?}; reconnecting");
+            }
+            stalled
+        }
+        WriterSend::Closed => {
+            warn!("writer gone; reconnecting");
+            true
+        }
+        WriterSend::Refused => false, // enqueue_stash_del-only outcome; writer_try_send never yields it
     }
 }
 

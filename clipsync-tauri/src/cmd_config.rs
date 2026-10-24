@@ -17,6 +17,7 @@ pub(crate) fn get_config(state: State<AppState>) -> Value {
     // does not reshuffle or empty out on every reconnect (docs/review_sync_health_20260923.md,
     // problem 5: the panel read "已同步" with every device, this one included, offline).
     let retention_days = config::retention_days(&f);
+    let (_, bad_patterns) = clipsync_daemon::filters::Filters::from_config(&f);
     let roster_fresh = state.flags.roster_fresh.load(Ordering::SeqCst);
     let devices: Vec<Value> = state
         .devices
@@ -72,10 +73,24 @@ pub(crate) fn get_config(state: State<AppState>) -> Value {
         "secret_warning": state.secret_warning.clone(),
         // Another device rotated the group key without this one.
         "removed": state.flags.removed.load(Ordering::SeqCst),
+        "ignore_apps": f.ignore_apps.clone().unwrap_or_default(),
+        "ignore_regex": f.ignore_regex.clone().unwrap_or_default(),
+        "bad_patterns": bad_patterns,
+        "detect_secrets": f.detect_secrets.unwrap_or(true),
+        "forward_universal_clipboard": f.forward_universal_clipboard.unwrap_or(false),
+        "auto_paste": f.auto_paste.unwrap_or(false),
     })
 }
 #[tauri::command]
 pub(crate) fn set_config(app: tauri::AppHandle, state: State<AppState>, patch: Value) -> Result<(), String> {
+    // An invalid ignore pattern is refused here, not saved and silently skipped later.
+    if let Some(list) = patch.get("ignore_regex").and_then(|v| v.as_array()) {
+        let pats: Vec<String> = list.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+        let (_, bad) = clipsync_daemon::filters::Filters::new(&[], &pats, true, false);
+        if !bad.is_empty() {
+            return Err(format!("无效的忽略规则：{}", bad.join("、")));
+        }
+    }
     // Apply the login-item change BEFORE persisting: if the OS registration fails, surface the
     // error and don't save launch_at_login=true — otherwise the toggle would show "on" while
     // doing nothing, exactly the bug the old silent no-op had.
@@ -105,6 +120,12 @@ pub(crate) fn set_config(app: tauri::AppHandle, state: State<AppState>, patch: V
     }
     if let Some(v) = patch.get("retention_days").and_then(|v| v.as_u64()) {
         state.flags.retention_days.store(v.min(3650) as u32, Ordering::Relaxed);
+    }
+    if ["ignore_apps", "ignore_regex", "detect_secrets", "forward_universal_clipboard"].iter().any(|k| patch.get(*k).is_some()) {
+        let (f, _) = clipsync_daemon::filters::Filters::from_config(&config::load(&state.cfg_path));
+        if let Ok(mut w) = state.flags.filters.write() {
+            *w = f;
+        }
     }
     // config now lives in a separate settings window — tell the main window to re-apply
     // theme / panel_mode (and refresh) live.

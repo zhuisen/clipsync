@@ -14,6 +14,8 @@ struct Inner {
     concealed: bool,
     transient: bool,
     marker: Option<[u8; 16]>,
+    remote: bool,
+    source_app: Option<String>,
     read_fail: bool, // simulate a transient snapshot read failure (Windows OpenClipboard loss)
     rtf_log: Vec<Option<String>>, // every rtf the engine tried to push via write_rich
 }
@@ -38,6 +40,20 @@ impl MockClipboard {
         g.concealed = concealed;
         g.transient = transient;
         g.marker = None;
+        g.remote = false;
+        g.source_app = None;
+    }
+
+    /// Simulate a copy made in a given app (filters by source app).
+    pub fn user_copy_from(&self, text: &str, app: &str) {
+        self.user_copy(text, false, false);
+        self.inner.lock().unwrap().source_app = Some(app.to_string());
+    }
+
+    /// Simulate an item arriving through Apple's Universal Clipboard.
+    pub fn universal_clipboard_copy(&self, text: &str) {
+        self.user_copy(text, false, false);
+        self.inner.lock().unwrap().remote = true;
     }
 
     /// Simulate a user copying an image.
@@ -94,6 +110,8 @@ impl Clipboard for MockClipboard {
             concealed: g.concealed,
             transient: g.transient,
             our_marker: g.marker,
+            remote: g.remote,
+            source_app: g.source_app.clone(),
         }
     }
 

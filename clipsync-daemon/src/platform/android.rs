@@ -158,6 +158,8 @@ impl Clipboard for AndroidClipboard {
             concealed: false,
             transient: false,
             our_marker: st.observed_marker,
+            remote: false,
+            source_app: None,
         }
     }
 

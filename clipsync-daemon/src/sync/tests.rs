@@ -1923,3 +1923,47 @@ fn pinned_survives_retention() {
     let keys: Vec<_> = v.iter().map(|h| h.fp.clone().unwrap()).collect();
     assert_eq!(keys, vec!["old-pinned", "fresh"]);
 }
+
+/// ★ A filtered copy takes the concealed path: nothing broadcast, nothing in history, the change
+/// consumed, and the content protected from a remote overwrite.
+#[test]
+fn filtered_equals_concealed_path() {
+    let gk = [19u8; 32];
+    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, 0)));
+    *flags.as_ref().unwrap().filters.write().unwrap() =
+        crate::filters::Filters::new(&["com.agilebits.onepassword7".into()], &[], true, false).0;
+    let cases: Vec<Box<dyn Fn(&crate::platform::mock::MockClipboard)>> = vec![
+        Box::new(|c| c.user_copy("hunter2", true, false)), // the concealed baseline
+        Box::new(|c| c.user_copy_from("from the password app", "com.agilebits.onepassword7")),
+        Box::new(|c| c.universal_clipboard_copy("from my iPhone")),
+        Box::new(|c| c.user_copy(&format!("{}{}", "-----BEGIN PRIVATE ", "KEY-----"), false, false)),
+    ];
+    for (i, copy) in cases.iter().enumerate() {
+        let mut st = test_state(gk, [1u8; 16]);
+        let clip = crate::platform::mock::MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        copy(&clip);
+        assert!(poll_clipboard(&mut st, &clip, &history, &flags).is_none(), "case {i}: must not broadcast");
+        assert!(history.as_ref().unwrap().lock().unwrap().is_empty(), "case {i}: must not enter history");
+        assert_eq!(st.last_change, clip.change_count(), "case {i}: the change is consumed");
+        assert!(st.clipboard_local_unsynced, "case {i}: protected from a remote overwrite");
+    }
+    // and a normal copy from another app still syncs
+    let mut st = test_state(gk, [1u8; 16]);
+    let clip = crate::platform::mock::MockClipboard::new();
+    clip.user_copy_from("hello", "com.apple.Notes");
+    assert!(poll_clipboard(&mut st, &clip, &None, &flags).is_some());
+}
+
+/// Universal Clipboard items sync when the user turns forwarding on.
+#[test]
+fn remote_item_not_broadcast_when_off() {
+    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, 0)));
+    let clip = crate::platform::mock::MockClipboard::new();
+    let mut st = test_state([20u8; 32], [1u8; 16]);
+    clip.universal_clipboard_copy("from my iPhone");
+    assert!(poll_clipboard(&mut st, &clip, &None, &flags).is_none());
+    flags.as_ref().unwrap().filters.write().unwrap().forward_universal_clipboard = true;
+    clip.universal_clipboard_copy("again from my iPhone");
+    assert!(poll_clipboard(&mut st, &clip, &None, &flags).is_some());
+}

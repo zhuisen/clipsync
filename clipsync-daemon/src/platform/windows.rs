@@ -1,7 +1,7 @@
-//! Real Windows clipboard via Win32 (windows crate). P0 uses a polling model
-//! (GetClipboardSequenceNumber), symmetric with the macOS changeCount backend;
-//! the event-driven AddClipboardFormatListener path is a later refinement
-//! (see spike-0/README.md). Writes tag content with an app-private registered
+//! Real Windows clipboard via Win32 (windows crate). Changes are reported by
+//! AddClipboardFormatListener (WM_CLIPBOARDUPDATE on a message-only window, see
+//! `change_notifier`); GetClipboardSequenceNumber stays the cheap "did it change" check
+//! the engine's 250ms tick also uses, as a backstop. Writes tag content with an app-private registered
 //! clipboard format carrying our 16B write-token (loop guard), and reads the
 //! ExcludeClipboardContentFromMonitorProcessing hint as a best-effort sensitive
 //! skip. `::windows::` paths are used so the `windows` crate is unambiguous
@@ -185,6 +185,95 @@ impl Default for WindowsClipboard {
     }
 }
 
+/// Executable name (lower case) of the process that owns the clipboard, i.e. the app that
+/// copied. GetClipboardOwner needs no OpenClipboard.
+unsafe fn owner_exe() -> Option<String> {
+    use ::windows::core::PWSTR;
+    use ::windows::Win32::Foundation::CloseHandle;
+    use ::windows::Win32::System::DataExchange::GetClipboardOwner;
+    use ::windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    use ::windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let hwnd = GetClipboardOwner().ok()?;
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return None;
+    }
+    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+    let _ = CloseHandle(h);
+    r.ok()?;
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    path.rsplit(['\\', '/']).next().map(|s| s.to_ascii_lowercase())
+}
+
+/// WM_CLIPBOARDUPDATE listener: one message-only window on its own thread, started once per
+/// process. Microsoft's guidance is to use this instead of polling the sequence number.
+mod listener {
+    use std::sync::{Arc, OnceLock};
+    use tokio::sync::Notify;
+    use ::windows::core::PCWSTR;
+    use ::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use ::windows::Win32::System::DataExchange::AddClipboardFormatListener;
+    use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_CLIPBOARDUPDATE, WNDCLASSW,
+    };
+
+    static NOTIFY: OnceLock<Option<Arc<Notify>>> = OnceLock::new();
+
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == WM_CLIPBOARDUPDATE {
+            if let Some(Some(n)) = NOTIFY.get() {
+                n.notify_one();
+            }
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, w, l)
+    }
+
+    pub(super) fn start() -> Option<Arc<Notify>> {
+        NOTIFY
+            .get_or_init(|| {
+                let n = Arc::new(Notify::new());
+                let (tx, rx) = std::sync::mpsc::channel::<bool>();
+                let spawned = std::thread::Builder::new().name("clipboard-listener".into()).spawn(move || unsafe {
+                    let class: Vec<u16> = "ClipsyncClipboardListener\0".encode_utf16().collect();
+                    let hinst = GetModuleHandleW(None).ok().map(Into::into).unwrap_or_default();
+                    let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
+                    RegisterClassW(&wc);
+                    let hwnd = CreateWindowExW(
+                        WINDOW_EX_STYLE(0), PCWSTR(class.as_ptr()), PCWSTR(class.as_ptr()), WINDOW_STYLE(0),
+                        0, 0, 0, 0, HWND_MESSAGE, None, hinst, None,
+                    );
+                    let ok = match hwnd {
+                        Ok(h) => AddClipboardFormatListener(h).is_ok(),
+                        Err(_) => false,
+                    };
+                    let _ = tx.send(ok);
+                    if !ok {
+                        return;
+                    }
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                });
+                match spawned.ok().and_then(|_| rx.recv_timeout(std::time::Duration::from_secs(2)).ok()) {
+                    Some(true) => Some(n),
+                    _ => {
+                        tracing::warn!("clipboard listener unavailable; falling back to polling");
+                        None
+                    }
+                }
+            })
+            .clone()
+    }
+}
+
 /// The clipboard is a global lock; OpenClipboard often fails while another app
 /// holds it. Retry with bounded backoff (spec v1.1 §6 / review item).
 unsafe fn open_with_backoff() -> bool {
@@ -202,9 +291,14 @@ impl Clipboard for WindowsClipboard {
         unsafe { GetClipboardSequenceNumber() as i64 }
     }
 
+    fn change_notifier(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        listener::start()
+    }
+
     fn snapshot(&self) -> ClipSnapshot {
         unsafe {
             let cc = GetClipboardSequenceNumber() as i64;
+            let source_app = owner_exe();
             if !open_with_backoff() {
                 // Couldn't open the clipboard (lock contention) — a TRANSIENT read failure, not
                 // "read ok but empty". read_ok=false tells poll to retry rather than swallow it.
@@ -217,6 +311,8 @@ impl Clipboard for WindowsClipboard {
                     concealed: false,
                     transient: false,
                     our_marker: None,
+                    remote: false,
+                    source_app: None,
                 };
             }
 
@@ -288,6 +384,8 @@ impl Clipboard for WindowsClipboard {
                 concealed,
                 transient: false,
                 our_marker,
+                remote: false,
+                source_app,
             }
         }
     }

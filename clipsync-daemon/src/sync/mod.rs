@@ -146,6 +146,8 @@ pub struct EngineFlags {
     pub roster_fresh: std::sync::atomic::AtomicBool,
     /// Another device rotated the group key without us: this device has been removed.
     pub removed: std::sync::atomic::AtomicBool,
+    /// What never syncs (ignored apps / patterns / credentials / Universal Clipboard items).
+    pub filters: std::sync::RwLock<crate::filters::Filters>,
 }
 
 impl EngineFlags {
@@ -159,6 +161,7 @@ impl EngineFlags {
             conn_status: AtomicU32::new(0),
             roster_fresh: AtomicBool::new(false),
             removed: AtomicBool::new(false),
+            filters: std::sync::RwLock::new(crate::filters::Filters::default()),
         }
     }
 }

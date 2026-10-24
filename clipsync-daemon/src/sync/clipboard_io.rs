@@ -93,6 +93,11 @@ pub(super) fn poll_clipboard(
         debug!("skip sensitive clipboard content");
         return None;
     }
+    // ★ Same path as concealed content, on purpose (see filters.rs).
+    if let Some(reason) = flags.as_ref().and_then(|f| f.filters.read().ok().and_then(|x| x.check(&snap))) {
+        debug!(reason, source_app = ?snap.source_app, "skip filtered clipboard content");
+        return None;
+    }
 
     let allow_image = flag(flags, |f| f.image_sync.load(Ordering::Relaxed), true);
     // Captured before the bundle build consumes the snapshot. Only the guard-miss diagnostic

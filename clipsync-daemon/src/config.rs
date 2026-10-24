@@ -47,6 +47,14 @@ pub struct FileConfig {
     // Handle of this config's token + group_key in the OS credential store (see secrets.rs).
     // Once set, config.json no longer holds those two values.
     pub secret_ref: Option<String>,
+    // What never syncs (filters.rs).
+    pub ignore_apps: Option<Vec<String>>,
+    pub ignore_regex: Option<Vec<String>>,
+    pub detect_secrets: Option<bool>,
+    pub forward_universal_clipboard: Option<bool>,
+    // After choosing a history item, paste it into the app that was in front (needs the
+    // Accessibility permission on macOS).
+    pub auto_paste: Option<bool>,
 }
 
 /// Load the raw config as a JSON object (for shallow-merge updates).
@@ -416,6 +424,11 @@ pub fn write_template(path: &Path) -> std::io::Result<()> {
         device_hw: hardware_fingerprint(), // bound to the machine that wrote the template
         prev_device_uuids: None,
         secret_ref: None,
+        ignore_apps: None,
+        ignore_regex: None,
+        detect_secrets: None,
+        forward_universal_clipboard: None,
+        auto_paste: None,
     };
     write_secure(path, serde_json::to_string_pretty(&tmpl).unwrap().as_bytes())
 }

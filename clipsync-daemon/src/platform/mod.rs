@@ -34,6 +34,12 @@ pub struct ClipSnapshot {
     pub transient: bool,
     /// Our app-private write-token marker if this content was written by us.
     pub our_marker: Option<[u8; 16]>,
+    /// macOS `com.apple.is-remote-clipboard`: the item came from another Apple device via
+    /// Universal Clipboard (Handoff), not from a copy on this machine.
+    pub remote: bool,
+    /// The app the copy came from, when the platform can tell: macOS bundle id of the frontmost
+    /// app at the moment we saw the change; Windows executable name of the clipboard owner.
+    pub source_app: Option<String>,
 }
 
 /// Result of a clipboard write attempt. Three states, deliberately distinct: the engine
@@ -60,6 +66,11 @@ pub enum WriteOutcome {
 
 pub trait Clipboard: Send + Sync {
     fn change_count(&self) -> i64;
+    /// Fires when the OS reports a clipboard change (Windows WM_CLIPBOARDUPDATE). None = the
+    /// platform has no change event and the engine's 250ms poll is the only trigger.
+    fn change_notifier(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        None
+    }
     fn snapshot(&self) -> ClipSnapshot;
     /// Write text + tag it with our write_token (app-private pasteboard format), but ONLY
     /// if the clipboard's change counter still equals `expected_change` (checked while
