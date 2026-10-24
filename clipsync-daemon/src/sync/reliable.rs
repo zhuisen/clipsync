@@ -8,6 +8,12 @@
 //! rejected for its epoch (a key rotation) is still a cursor we have seen, or the client would
 //! fetch it forever.
 //!
+//! ★ Invariant: a cursor watermark (rx_high, and the resume cursor we persist and send in hello)
+//! only moves past an event that actually arrived, or that the relay has said it no longer
+//! holds (`fetch_done.first`). Sending a fetch proves nothing — the reply can be lost with the
+//! link — so an unanswered fetch, an unresolved gap and a parked image reference all hold the
+//! resume cursor back (`resume_cursor`); the next session's ring replay then brings them back.
+//!
 //! Large images travel as `clip_chunk` frames plus a small reference event, so no single frame
 //! outlasts the relay's ping period (the 80s half-open loop, review_sync_health P4). The chunks
 //! are transient: the relay keeps them only for `clip_fetch`, never replays them on join.
@@ -25,6 +31,12 @@ pub(super) const CLIP_CHUNK_THRESHOLD: usize = 256 * 1024;
 pub(super) const CLIP_PARK_STALL_MS: u64 = 30_000;
 /// clip_fetch attempts before a parked reference is dropped (with a warning).
 pub(super) const MAX_CLIP_FETCHES: u8 = 2;
+/// A fetch with no fetch_done after this long is asked again.
+pub(super) const FETCH_REPLY_TIMEOUT_MS: u64 = 30_000;
+/// Parked references kept at once; past it the oldest is dropped (with a warning).
+const MAX_PARKED: usize = 16;
+/// Reassembled images waiting for their reference event.
+const MAX_CLIP_READY: usize = 4;
 /// At most one fetch request per this window: a gap is re-checked, not hammered.
 pub(super) const FETCH_DEBOUNCE_MS: u64 = 5_000;
 /// Clip sets being reassembled at once; a newer set evicts the stalest.
@@ -33,8 +45,10 @@ const MAX_CLIP_IN_SETS: usize = 2;
 const CLIP_READY_TTL_MS: u64 = 5 * 60 * 1000;
 /// Bytes of outgoing clip-chunk frames we queue before falling back to a single frame.
 const MAX_CLIP_OUT_BYTES: usize = 64 * 1024 * 1024;
-/// Clip-chunk frames handed to the writer per 250ms tick (~16 MB/s ceiling, above any uplink).
-const CLIP_CHUNKS_PER_TICK: u32 = 64;
+/// Clip-chunk frames handed to the writer per 250ms tick (16/s, ~4 MB/s). ★ Together with the
+/// stash pump (UPLOAD_CHUNKS_PER_TICK) this must stay under the relay's binary-frame rate cut
+/// (main.go maxBinPerWindow per rateWindow), or a fast uplink gets disconnected mid-image.
+pub(super) const CLIP_CHUNKS_PER_TICK: u32 = 4;
 
 pub(super) struct ClipAccum {
     pub(super) total: u32,
@@ -50,6 +64,8 @@ pub(super) struct Parked {
     /// Last progress (park time, a chunk, or a clip_fetch sent).
     pub(super) since: u64,
     pub(super) fetches: u8,
+    /// The reference event's cursor: holds the resume cursor back until the image is resolved.
+    pub(super) cursor: u64,
 }
 
 #[derive(Default)]
@@ -63,7 +79,13 @@ pub(super) struct Reliable {
     /// Highest head a pong has reported.
     pub(super) head_seen: u64,
     pub(super) fetch_after: Option<u64>,
+    /// A fetch that was sent and not yet answered by fetch_done: (after, sent_ms).
+    pub(super) fetch_inflight: Option<(u64, u64)>,
     pub(super) last_fetch_ms: u64,
+    /// Highest LIVE cursor (above the barrier base) seen while the join barrier runs.
+    pub(super) live_high: u64,
+    /// The cursor of the event being applied right now (for `park`).
+    pub(super) cur_cursor: u64,
     /// The last_cursor value the watermark file holds.
     pub(super) saved_cursor: u64,
     pub(super) clip_out: VecDeque<Vec<u8>>,
@@ -72,6 +94,8 @@ pub(super) struct Reliable {
     pub(super) clip_ready: HashMap<String, (Vec<u8>, u64)>,
     pub(super) parked: HashMap<String, Parked>,
     pub(super) clip_fetch_req: VecDeque<String>,
+    /// The one clip_fetch outstanding: (id, sent_ms). The next waits for it.
+    pub(super) clip_fetch_inflight: Option<(String, u64)>,
     /// Device keys + membership (None when the device seed is unavailable).
     pub(super) member: Option<MemberState>,
     /// Control messages (announce / rekey) waiting for the writer.
@@ -87,18 +111,64 @@ pub(super) fn on_sync_begin(st: &mut State, features: &[String]) {
     st.rel.rx_high = 0;
     st.rel.head_seen = 0;
     st.rel.fetch_after = None;
+    st.rel.fetch_inflight = None; // its reply died with the old link; resume_cursor covered it
+    st.rel.live_high = 0;
+    st.rel.clip_fetch_inflight = None;
+    st.rel.clip_fetch_req.clear();
 }
 
-/// The barrier is done: everything up to its base is accounted for.
+/// The barrier is done: everything up to its base is accounted for. Live events that raced the
+/// barrier were buffered, not checked for gaps — and the buffer can overflow — so if any came,
+/// fetch everything after the base once (duplicates are dropped by event id).
 pub(super) fn on_sync_complete(st: &mut State, cursor: u64) {
-    st.rel.rx_high = st.rel.rx_high.max(cursor);
+    st.rel.rx_high = cursor;
+    if st.rel.live_high > cursor {
+        request_fetch(&mut st.rel, cursor);
+    }
+}
+
+/// The relay answered a fetch: every event it still had in (after, head] has been sent (and,
+/// on one ordered link, already arrived). `first` is its oldest cursor; (after, first) is gone.
+pub(super) fn on_fetch_done(st: &mut State, after: u64, head: u64, first: u64) {
+    st.rel.rx_high = st.rel.rx_high.max(head);
+    if first > after.saturating_add(1) {
+        warn!(after, first, "events between our cursor and the relay's oldest are gone (ring rolled over); they will not arrive");
+    }
+    if st.rel.fetch_inflight.is_some_and(|(a, _)| a >= after) {
+        st.rel.fetch_inflight = None;
+    }
+}
+
+/// The cursor that is safe to persist and to resume from: below every gap still being fetched
+/// and every parked image reference.
+pub(super) fn resume_cursor(st: &State) -> u64 {
+    let mut c = st.last_cursor;
+    if let Some(a) = st.rel.fetch_after {
+        c = c.min(a);
+    }
+    if let Some((a, _)) = st.rel.fetch_inflight {
+        c = c.min(a);
+    }
+    if let Some(p) = st.rel.parked.values().map(|p| p.cursor).filter(|c| *c > 0).min() {
+        c = c.min(p - 1);
+    }
+    c
 }
 
 /// Record a received cursor (event or ack). Outside a barrier, a jump past rx_high+1 means the
 /// lossy fanout dropped something: ask for everything after what we had.
 pub(super) fn note_rx(st: &mut State, cursor: u64) {
     let rel = &mut st.rel;
-    if !st.syncing && rel.rx_high > 0 && cursor > rel.rx_high + 1 {
+    rel.cur_cursor = cursor;
+    if st.syncing {
+        // Inside the barrier rx_high is not known yet (sync_complete sets it); just remember
+        // whether live events raced it.
+        if cursor > st.barrier_base_cursor {
+            rel.live_high = rel.live_high.max(cursor);
+        }
+        return;
+    }
+    if rel.rx_high > 0 && cursor > rel.rx_high + 1 {
         debug!(have = rel.rx_high, got = cursor, "cursor gap: fetching the missed events");
         request_fetch(rel, rel.rx_high);
     }
@@ -118,11 +188,39 @@ fn request_fetch(rel: &mut Reliable, after: u64) {
     if !rel.relay_fetch {
         return;
     }
+    if rel.fetch_inflight.is_some_and(|(a, _)| a <= after) {
+        return; // the fetch in flight already covers it
+    }
     rel.fetch_after = Some(rel.fetch_after.map_or(after, |a| a.min(after)));
 }
 
+/// ★ The relay's roster is memory-only: after a relay restart (every deploy) an offline
+/// pre-v1.0 device is simply absent, and would silently get image references it cannot read.
+/// So every device ever seen on an old protocol is remembered (members.json) until it shows up
+/// on protocol 2, and chunking stays off while any is left.
 pub(super) fn on_devices(st: &mut State, list: &[DeviceInfo]) {
-    st.rel.peers_reliable = list.iter().filter(|d| d.device_id != st.device_hex).all(|d| d.proto >= PROTO_RELIABLE);
+    let me = st.device_hex.clone();
+    let roster_ok = list.iter().filter(|d| d.device_id != me).all(|d| d.proto >= PROTO_RELIABLE);
+    let legacy_left = match st.rel.member.as_mut() {
+        Some(ms) => {
+            let before = ms.m.legacy.clone();
+            for d in list.iter().filter(|d| d.device_id != me) {
+                if d.proto >= PROTO_RELIABLE {
+                    ms.m.legacy.remove(&d.device_id);
+                } else {
+                    ms.m.legacy.insert(d.device_id.clone());
+                }
+            }
+            if ms.m.legacy != before {
+                if let Err(e) = ms.m.save(&ms.path) {
+                    warn!("members.json save failed: {e}");
+                }
+            }
+            !ms.m.legacy.is_empty()
+        }
+        None => false,
+    };
+    st.rel.peers_reliable = roster_ok && !legacy_left;
 }
 
 /// Chunk-set ids we hold in full — the relay skips them in the join replay.
@@ -185,7 +283,14 @@ pub(super) fn take_ready(st: &mut State, r: &ImageRef) -> Result<Option<Vec<u8>>
 pub(super) fn park(st: &mut State, r: &ImageRef, ev: ClipEvent) {
     let syncing = st.syncing;
     let since = if syncing { 0 } else { now_ms() };
-    st.rel.parked.entry(r.id.clone()).or_insert(Parked { ev, syncing, since, fetches: 0 });
+    let cursor = st.rel.cur_cursor;
+    if !st.rel.parked.contains_key(&r.id) && st.rel.parked.len() >= MAX_PARKED {
+        if let Some(old) = st.rel.parked.iter().min_by_key(|(_, p)| p.cursor).map(|(k, _)| k.clone()) {
+            st.rel.parked.remove(&old);
+            warn!(id = %old, "too many images waiting for their chunks; dropped the oldest");
+        }
+    }
+    st.rel.parked.entry(r.id.clone()).or_insert(Parked { ev, syncing, since, fetches: 0, cursor });
     debug!(id = %r.id, total = r.total, syncing, "image reference parked until its chunks arrive");
 }
 
@@ -223,21 +328,28 @@ pub(super) fn accept_clip_chunk(
     if acc.total != h.total {
         return;
     }
-    acc.last_ms = now;
     if acc.parts[h.seq as usize].is_none() {
         acc.parts[h.seq as usize] = Some(pt);
         acc.have += 1;
-    }
-    if let Some(p) = st.rel.parked.get_mut(&id) {
-        p.since = p.since.max(now); // progress
+        acc.last_ms = now;
+        if let Some(p) = st.rel.parked.get_mut(&id) {
+            p.since = p.since.max(now); // progress (a duplicate chunk is not)
+        }
     }
     if acc.have < acc.total {
         return;
     }
     let acc = st.rel.clip_in.remove(&id).expect("present");
     let png: Vec<u8> = acc.parts.into_iter().flatten().flatten().collect();
-    st.rel.clip_ready.retain(|_, (_, t)| now.saturating_sub(*t) < CLIP_READY_TTL_MS);
+    sweep_clip_ready(&mut st.rel, now);
+    while st.rel.clip_ready.len() >= MAX_CLIP_READY {
+        let Some(old) = st.rel.clip_ready.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) else { break };
+        st.rel.clip_ready.remove(&old);
+    }
     st.rel.clip_ready.insert(id.clone(), (png, now));
+    if st.rel.clip_fetch_inflight.as_ref().is_some_and(|(f, _)| *f == id) {
+        st.rel.clip_fetch_inflight = None;
+    }
     if let Some(p) = st.rel.parked.remove(&id) {
         let saved = st.syncing;
         st.syncing = saved || p.syncing;
@@ -251,7 +363,24 @@ pub(super) fn accept_clip_chunk(
 }
 
 /// The relay no longer holds this set: stop waiting.
+fn sweep_clip_ready(rel: &mut Reliable, now: u64) {
+    rel.clip_ready.retain(|_, (_, t)| now.saturating_sub(*t) < CLIP_READY_TTL_MS);
+}
+
+/// The relay's clip_fetch queue was full: not an attempt, ask again later.
+pub(super) fn on_clip_busy(st: &mut State, id: &str) {
+    if st.rel.clip_fetch_inflight.as_ref().is_some_and(|(f, _)| f == id) {
+        st.rel.clip_fetch_inflight = None;
+    }
+    if let Some(p) = st.rel.parked.get_mut(id) {
+        p.fetches = p.fetches.saturating_sub(1);
+    }
+}
+
 pub(super) fn on_clip_gone(st: &mut State, id: &str) {
+    if st.rel.clip_fetch_inflight.as_ref().is_some_and(|(f, _)| f == id) {
+        st.rel.clip_fetch_inflight = None;
+    }
     st.rel.clip_in.remove(id);
     if st.rel.parked.remove(id).is_some() {
         warn!(id, "image chunks are gone from the relay; this image will not arrive");
@@ -262,16 +391,21 @@ pub(super) fn on_clip_gone(st: &mut State, id: &str) {
 /// chunks. Returns true if the writer is gone.
 pub(super) fn pump_reliable(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<Message>) -> bool {
     let now = now_ms();
+    if let Some((after, sent)) = st.rel.fetch_inflight {
+        if now.saturating_sub(sent) >= FETCH_REPLY_TIMEOUT_MS {
+            st.rel.fetch_inflight = None;
+            request_fetch(&mut st.rel, after); // no answer: ask again
+        }
+    }
     if let Some(after) = st.rel.fetch_after {
         if now.saturating_sub(st.rel.last_fetch_ms) >= FETCH_DEBOUNCE_MS {
             if let Ok(f) = serde_json::to_string(&ClientMsg::Fetch { after }) {
                 match writer_try_send(out_tx, Message::Text(f), &mut st.writer_stalled_since) {
                     WriterSend::Ok => {
+                        // Not answered yet: rx_high moves on fetch_done, not here.
                         st.rel.fetch_after = None;
+                        st.rel.fetch_inflight = Some((after, now));
                         st.rel.last_fetch_ms = now;
-                        // Everything up to the head we know of has now been asked for: if the ring
-                        // no longer has it, asking again every 5s would not change that.
-                        st.rel.rx_high = st.rel.rx_high.max(st.rel.head_seen);
                     }
                     WriterSend::Closed => return true,
                     WriterSend::Full | WriterSend::Refused => {}
@@ -279,29 +413,47 @@ pub(super) fn pump_reliable(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<M
             }
         }
     }
+    sweep_clip_ready(&mut st.rel, now);
+    // One clip_fetch outstanding at a time: the relay serves them in order, and a burst of them
+    // (a joiner with many parked images) would trip its text-frame rate cut.
+    if st.rel.clip_fetch_inflight.as_ref().is_some_and(|(id, sent)| {
+        now.saturating_sub(*sent) >= CLIP_PARK_STALL_MS || !st.rel.parked.contains_key(id)
+    }) {
+        st.rel.clip_fetch_inflight = None;
+    }
     let mut give_up = Vec::new();
-    for (id, p) in st.rel.parked.iter_mut() {
+    let mut next: Option<(String, u64)> = None;
+    for (id, p) in st.rel.parked.iter() {
         if now.saturating_sub(p.since) < CLIP_PARK_STALL_MS {
             continue;
         }
         if p.fetches >= MAX_CLIP_FETCHES {
             give_up.push(id.clone());
-            continue;
+        } else if next.as_ref().is_none_or(|(_, c)| p.cursor < *c) {
+            next = Some((id.clone(), p.cursor));
         }
-        p.fetches += 1;
-        p.since = now;
-        st.rel.clip_fetch_req.push_back(id.clone());
     }
     for id in give_up {
         st.rel.parked.remove(&id);
         st.rel.clip_in.remove(&id);
         warn!(id = %id, "image chunks never completed after {MAX_CLIP_FETCHES} fetches; dropped");
     }
+    if st.rel.clip_fetch_inflight.is_none() && st.rel.clip_fetch_req.is_empty() {
+        if let Some((id, _)) = next {
+            if let Some(p) = st.rel.parked.get_mut(&id) {
+                p.fetches += 1;
+                p.since = now;
+            }
+            st.rel.clip_fetch_req.push_back(id);
+        }
+    }
     while let Some(id) = st.rel.clip_fetch_req.front().cloned() {
         let Ok(f) = serde_json::to_string(&ClientMsg::ClipFetch { id }) else { break };
         match writer_try_send(out_tx, Message::Text(f), &mut st.writer_stalled_since) {
             WriterSend::Ok => {
-                st.rel.clip_fetch_req.pop_front();
+                if let Some(id) = st.rel.clip_fetch_req.pop_front() {
+                    st.rel.clip_fetch_inflight = Some((id, now));
+                }
             }
             WriterSend::Closed => return true,
             WriterSend::Full | WriterSend::Refused => break,

@@ -1967,3 +1967,151 @@ fn remote_item_not_broadcast_when_off() {
     clip.universal_clipboard_copy("again from my iPhone");
     assert!(poll_clipboard(&mut st, &clip, &None, &flags).is_some());
 }
+
+// ---- review 2026-10-24: a cursor watermark only moves past what actually arrived ----
+
+fn sent_texts(rx: &mut tokio::sync::mpsc::Receiver<Message>) -> Vec<String> {
+    let mut v = Vec::new();
+    while let Ok(m) = rx.try_recv() {
+        if let Message::Text(t) = m {
+            v.push(t.to_string());
+        }
+    }
+    v
+}
+
+/// ★ Sending a fetch proves nothing (the reply can die with the link): rx_high and the resume
+/// cursor stay put until fetch_done, and an unanswered fetch is asked again.
+#[test]
+fn fetch_counts_only_when_answered() {
+    let (mut st, clip, history) = reliable_recv([21u8; 32], 20);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(64);
+    handle_server(r#"{"type":"pong","t":1,"head":23}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    st.rel.last_fetch_ms = 0;
+    assert!(!pump_reliable(&mut st, &tx));
+    assert!(sent_texts(&mut rx).iter().any(|t| t.contains(r#""type":"fetch""#)));
+    assert_eq!(st.rel.rx_high, 20, "a SENT fetch must not advance rx_high");
+    assert_eq!(resume_cursor(&st), 20);
+    // no answer within the timeout: asked again
+    st.rel.fetch_inflight = Some((20, now_ms() - FETCH_REPLY_TIMEOUT_MS - 1));
+    st.rel.last_fetch_ms = 0;
+    pump_reliable(&mut st, &tx);
+    assert!(sent_texts(&mut rx).iter().any(|t| t.contains(r#""after":20"#)), "an unanswered fetch is re-sent");
+    handle_server(r#"{"type":"fetch_done","after":20,"head":23,"first":1}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.rel.rx_high, 23);
+    assert_eq!(st.rel.fetch_inflight, None);
+}
+
+/// ★ A gap still being fetched holds back the cursor we persist and resume from, even though a
+/// later event (or our own ack) already committed last_cursor past it.
+#[test]
+fn resume_cursor_stays_below_an_open_gap() {
+    let gk = [22u8; 32];
+    let mut sender = test_state(gk, [1u8; 16]);
+    let (mut st, clip, history) = reliable_recv(gk, 10);
+    handle_server(&ev_frame(13, &clip_event(&mut sender, "c")), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.last_cursor, 13);
+    assert_eq!(resume_cursor(&st), 10, "11 and 12 are not here yet: resume from 10");
+    handle_server(&ev_frame(11, &clip_event(&mut sender, "a")), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(&ev_frame(12, &clip_event(&mut sender, "b")), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    st.rel.fetch_inflight = st.rel.fetch_after.take().map(|a| (a, now_ms()));
+    handle_server(r#"{"type":"fetch_done","after":10,"head":13,"first":1}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(resume_cursor(&st), 13);
+}
+
+/// ★ Live events that race the join barrier are not gap-checked one by one (and the buffer can
+/// overflow), so any of them means one fetch after the base.
+#[test]
+fn live_events_during_barrier_trigger_a_fetch() {
+    let gk = [23u8; 32];
+    let mut sender = test_state(gk, [1u8; 16]);
+    let mut st = test_state(gk, [2u8; 16]);
+    let clip = crate::platform::mock::MockClipboard::new();
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    handle_server(r#"{"type":"sync_begin","base_cursor":10,"features":["fetch","clip_chunk"]}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(&ev_frame(13, &clip_event(&mut sender, "live")), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(r#"{"type":"sync_complete","cursor":10}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.rel.rx_high, 10, "rx_high starts at the base, not at the racing event");
+    assert_eq!(st.rel.fetch_after, Some(10), "11 and 12 may have been dropped while we were in the barrier");
+    assert!(resume_cursor(&st) <= 10);
+}
+
+/// ★ A parked image reference holds the resume cursor below itself: a restart before its chunks
+/// arrive replays it instead of skipping it.
+#[test]
+fn parked_reference_holds_the_resume_cursor() {
+    let gk = [24u8; 32];
+    let mut sender = test_state(gk, [1u8; 16]);
+    let png = noisy_png(400, 300);
+    let (ev, frames) = chunked_image(&mut sender, &png);
+    let (mut st, clip, history) = reliable_recv(gk, 1);
+    handle_server(&ev_frame(2, &ev), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.last_cursor, 2);
+    assert_eq!(resume_cursor(&st), 1, "the parked reference at 2 is not resolved yet");
+    for f in &frames {
+        accept_clip_chunk(&mut st, &clip, &history, &None, f);
+    }
+    assert_eq!(resume_cursor(&st), 2);
+}
+
+/// ★ One clip_fetch outstanding at a time (the relay used to drop the rest silently, and a burst
+/// trips its rate cut); a busy relay does not cost an attempt.
+#[test]
+fn one_clip_fetch_at_a_time() {
+    let gk = [25u8; 32];
+    let mut sender = test_state(gk, [1u8; 16]);
+    let mut st = test_state(gk, [2u8; 16]);
+    let clip = crate::platform::mock::MockClipboard::new();
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    handle_server(r#"{"type":"sync_begin","base_cursor":5,"features":["fetch","clip_chunk"]}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    let (ev1, _) = chunked_image(&mut sender, &noisy_png(400, 300));
+    let (ev2, _) = chunked_image(&mut sender, &noisy_png(410, 300));
+    handle_server(&ev_frame(4, &ev1), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(&ev_frame(5, &ev2), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(r#"{"type":"sync_complete","cursor":5}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.rel.parked.len(), 2);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(64);
+    pump_reliable(&mut st, &tx);
+    pump_reliable(&mut st, &tx);
+    let sent: Vec<String> = sent_texts(&mut rx).into_iter().filter(|t| t.contains("clip_fetch")).collect();
+    assert_eq!(sent.len(), 1, "only one clip_fetch may be outstanding: {sent:?}");
+    let id = st.rel.clip_fetch_inflight.clone().unwrap().0;
+    handle_server(&format!(r#"{{"type":"clip_busy","id":"{id}"}}"#), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.rel.parked[&id].fetches, 0, "a busy relay is not a failed attempt");
+}
+
+/// ★ Clip + stash chunk pumps together stay under the relay's binary-frame rate cut, or a fast
+/// uplink is disconnected mid-transfer.
+#[test]
+fn chunk_pumps_stay_under_the_relay_rate_cut() {
+    let go = include_str!("../../../clipsync-relay/main.go");
+    let num = |name: &str| -> u64 {
+        let line = go.lines().find(|l| l.trim_start().starts_with(name) && l.contains('=')).unwrap_or_else(|| panic!("{name} not in main.go"));
+        line.split('=').nth(1).unwrap().trim().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+    };
+    let max_bin = num("maxBinPerWindow");
+    let window_s = num("rateWindow");
+    let per_window = (super::upload::UPLOAD_CHUNKS_PER_TICK + CLIP_CHUNKS_PER_TICK) as u64 * 4 * window_s;
+    assert!(per_window < max_bin, "pumps send {per_window} binary frames per {window_s}s; the relay cuts at {max_bin}");
+}
+
+/// ★ A device seen on an old protocol is remembered across relay restarts (the relay's roster
+/// forgets offline devices), so chunking stays off until it shows up on protocol 2.
+#[test]
+fn legacy_peer_is_remembered_across_relay_restart() {
+    let (mut st, _clip, _h) = reliable_recv([26u8; 32], 1);
+    let dir = std::env::temp_dir().join(format!("clipsync-legacy-{}", now_ms()));
+    std::fs::create_dir_all(&dir).unwrap();
+    st.rel.member = Some(MemberState::new(&[9u8; 32], dir.join("members.json"), [26u8; 32], None));
+    let big = CLIP_CHUNK_THRESHOLD + 1;
+    let peer = |id: &str, proto: u8| DeviceInfo { device_id: id.into(), label: id.into(), online: true, last_seen: 1, proto };
+    on_devices(&mut st, &[peer("new", 2), peer("old", 0)]);
+    assert!(!want_clip_chunks(&st, big));
+    on_devices(&mut st, &[peer("new", 2)]); // relay restarted: "old" is just absent
+    assert!(!want_clip_chunks(&st, big), "an absent legacy device must still force inline images");
+    let reloaded = crate::membership::Membership::load(&dir.join("members.json"));
+    assert!(reloaded.legacy.contains("old"), "remembered on disk too");
+    on_devices(&mut st, &[peer("new", 2), peer("old", 2)]); // it upgraded
+    assert!(want_clip_chunks(&st, big));
+    let _ = std::fs::remove_dir_all(&dir);
+}

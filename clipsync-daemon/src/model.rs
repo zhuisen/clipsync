@@ -720,6 +720,13 @@ pub enum ServerMsg {
     /// The relay no longer holds this clip_chunk set: stop waiting for it.
     #[serde(rename = "clip_gone")]
     ClipGone { id: String },
+    /// The relay's clip_fetch queue is full: ask again later (not a failed attempt).
+    #[serde(rename = "clip_busy")]
+    ClipBusy { id: String },
+    /// A fetch is answered: every ring event in (after, head] has been sent; `first` is the
+    /// oldest cursor the ring still holds.
+    #[serde(rename = "fetch_done")]
+    FetchDone { after: u64, head: u64, first: u64 },
     #[serde(rename = "ctl")]
     Ctl { ctl: crate::membership::Ctl },
     #[serde(rename = "error")]

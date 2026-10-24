@@ -114,6 +114,10 @@ const ringMaxEvents = 256
 
 var ringMaxBytes = 32 << 20
 
+// wsReadLimit caps one inbound frame. The ring always keeps its newest event, so one ring can pin
+// max(ringMaxBytes, wsReadLimit) — the quota test counts it that way.
+const wsReadLimit = 64 << 20
+
 // The ring outlives the last connection (that is its point), but not indefinitely.
 const ringTTLMs = 24 * 60 * 60 * 1000
 
@@ -130,7 +134,7 @@ const clipChunkMaxTotal = clientMaxImageBytes/stashChunkPlainBytes + 8
 const maxClipSetsPerAccount = 8
 const clipSetTTLMs = 24 * 60 * 60 * 1000
 
-var maxClipBytesPerAccount = 64 << 20
+var maxClipBytesPerAccount = 48 << 20
 
 // Control plane (membership: announce / rekey). Signed by the devices, opaque to the relay, and
 // small. The relay keeps the LATEST message per (kind, sender) and hands them to every protocol-2
@@ -1136,7 +1140,7 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	// 30MB image base64+AEAD, MAX_IMAGE_BYTES in the client); chunks are ~0.7MB. 64MB
 	// caps that with headroom while rejecting a hostile client trying to OOM the relay
 	// with one giant frame. Must stay >= client MAX_IMAGE_BYTES * ~1.8.
-	ws.SetReadLimit(64 << 20)
+	ws.SetReadLimit(wsReadLimit)
 	// Pre-hello the conn is UNAUTHENTICATED: bound the first read so a slowloris can't
 	// pin a goroutine forever, and bound the early writes (the error frames below).
 	_ = ws.SetReadDeadline(time.Now().Add(helloWait))

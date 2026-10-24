@@ -53,7 +53,7 @@ pub(super) fn save_watermark(path: &std::path::Path, st: &State, cfg: &EngineCon
         wm: st.hlc_watermark.iter().map(|(k, v)| (to_hex(k), *v)).collect(),
         last_applied: st.last_applied.map(|(ok, o)| (ok, to_hex(&o))),
         hlc_wall: st.hlc.max_known_wall_ms,
-        cursor: st.last_cursor,
+        cursor: super::reliable::resume_cursor(st),
     };
     match serde_json::to_vec(&f) {
         Ok(json) => match crate::config::write_secure(path, &json) {

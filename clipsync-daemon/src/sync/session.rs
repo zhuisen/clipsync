@@ -386,7 +386,7 @@ pub async fn run(
             label: config.device_label.clone(),
             token: config.token.clone(),
             epoch: st.epoch,
-            last_cursor: st.last_cursor,
+            last_cursor: resume_cursor(&st),
             proto: PROTO_RELIABLE,
             have_sets: have_sets(&st, &stash),
             // The legacy blake3(label) identity from before device_uuid existed: the relay
@@ -526,11 +526,11 @@ pub async fn run(
                     // Persist the anti-replay watermark and the cursor (~4s cadence, only when
                     // either advanced).
                     st.wm_ticks = st.wm_ticks.wrapping_add(1);
-                    if st.wm_ticks >= 16 && (st.wm_dirty || st.last_cursor != st.rel.saved_cursor) {
+                    if st.wm_ticks >= 16 && (st.wm_dirty || resume_cursor(&st) != st.rel.saved_cursor) {
                         // The dirty flag clears ONLY on a confirmed write (failures retry).
                         st.wm_dirty = !save_watermark(&wm_path, &st, &config);
                         if !st.wm_dirty {
-                            st.rel.saved_cursor = st.last_cursor;
+                            st.rel.saved_cursor = resume_cursor(&st);
                         }
                         st.wm_ticks = 0;
                     }
@@ -699,10 +699,10 @@ pub async fn run(
         // Flush the anti-replay watermark before the link churns — a crash between the 4s
         // cadence and the next session is exactly the replay window we're closing. The
         // dirty flag clears ONLY on a confirmed write.
-        if st.wm_dirty || st.last_cursor != st.rel.saved_cursor {
+        if st.wm_dirty || resume_cursor(&st) != st.rel.saved_cursor {
             st.wm_dirty = !save_watermark(&wm_path, &st, &config);
             if !st.wm_dirty {
-                st.rel.saved_cursor = st.last_cursor;
+                st.rel.saved_cursor = resume_cursor(&st);
             }
         }
 
@@ -833,6 +833,7 @@ pub(super) fn handle_server(
             // must NEVER be flushed to the live clipboard (that WAS the clipboard-hijack bug).
             let pending = std::mem::take(&mut st.pending_barrier);
             for (c, ev) in pending {
+                st.rel.cur_cursor = c;
                 match apply_event(st, clip, history, flags, ev) {
                     Ok(ApplyOutcome::Authenticated) => st.last_cursor = st.last_cursor.max(c),
                     Ok(ApplyOutcome::Skipped) => {} // paused/self/dup: no cursor commit
@@ -862,6 +863,8 @@ pub(super) fn handle_server(
         ServerMsg::ReplayComplete => set_conn(flags, Conn::Synced),
         ServerMsg::Pong { head, .. } => note_head(st, head),
         ServerMsg::ClipGone { id } => on_clip_gone(st, &id),
+        ServerMsg::ClipBusy { id } => on_clip_busy(st, &id),
+        ServerMsg::FetchDone { after, head, first } => on_fetch_done(st, after, head, first),
         ServerMsg::Ctl { ctl } => on_ctl(st, flags, &ctl),
         ServerMsg::Error { message } => warn!("relay error: {message}"),
         ServerMsg::Event { cursor, event } => {

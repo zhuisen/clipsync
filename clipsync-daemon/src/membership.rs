@@ -122,6 +122,9 @@ pub struct Membership {
     pub epoch: u32,
     /// Who signed the rotation that set `epoch` (for the concurrent-rotation tie-break).
     pub rekey_signer: Option<String>,
+    /// Devices last seen on a pre-v1.0 protocol (see sync::reliable::on_devices).
+    #[serde(default)]
+    pub legacy: std::collections::BTreeSet<String>,
 }
 
 fn sig_input(kind: &str, from: &str, body: &str) -> Vec<u8> {
