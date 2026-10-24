@@ -150,6 +150,7 @@ const ctlTTLMs = 7 * 24 * 60 * 60 * 1000
 
 type ctlEntry struct {
 	frame []byte
+	raw   json.RawMessage // the device's message as sent (a re-post of the same one is a no-op)
 	ms    int64
 	seq   uint64 // relay arrival order: replays and live forwards follow it
 }
@@ -648,16 +649,21 @@ type chunkSet struct {
 }
 
 type account struct {
-	mu          sync.Mutex
-	cursor      uint64
-	ring        []ringEntry // accepted clip events, oldest first (see ringMaxEvents)
-	ringBytes   int
-	clipSets    map[string]*chunkSet // clip_chunk sets (transient, see clipChunkBinVer)
-	clipBytes   int
-	clipOwner   map[string]string
-	ctl         map[string]ctlEntry // kind + "/" + sender -> the latest control message
-	ctlKeys     map[string]string   // device_id -> ed25519 public key (hex) from its first stored announce
-	ctlSeq      uint64              // last ctl sequence number handed out
+	mu        sync.Mutex
+	cursor    uint64
+	ring      []ringEntry // accepted clip events, oldest first (see ringMaxEvents)
+	ringBytes int
+	clipSets  map[string]*chunkSet // clip_chunk sets (transient, see clipChunkBinVer)
+	clipBytes int
+	clipOwner map[string]string
+	ctl       map[string]ctlEntry // kind + "/" + sender -> the latest control message
+	ctlKeys   map[string]string   // device_id -> ed25519 public key (hex) from its first stored announce
+	ctlSeq    uint64              // last ctl sequence number handed out
+	// Rotation ordering (see handleCtl): the current epoch (0 = unknown, e.g. after a restart),
+	// its members (nil = unknown) and every device ever removed.
+	rotEpoch    uint32
+	rotMembers  map[string]bool
+	rotRemoved  map[string]bool
 	conns       map[*conn]bool
 	stash       map[string]json.RawMessage // id -> encrypted StashEnvelope (whole-item, legacy)
 	stashBytes  int                        // aggregate bytes of stash (quota accounting)
@@ -958,7 +964,7 @@ func (h *hub) account(name string) *account {
 		if len(h.accounts) >= maxAccounts {
 			return nil
 		}
-		a = &account{cursor: cursorBase(), conns: map[*conn]bool{}, stash: map[string]json.RawMessage{}, stashOrigin: map[string]string{}, chunkItems: map[string]*chunkSet{}, chunkOwner: map[string]string{}, devices: map[string]*deviceInfo{}, eventIds: map[string]uint64{}, clipSets: map[string]*chunkSet{}, clipOwner: map[string]string{}, ctl: map[string]ctlEntry{}, ctlKeys: map[string]string{}}
+		a = &account{cursor: cursorBase(), conns: map[*conn]bool{}, stash: map[string]json.RawMessage{}, stashOrigin: map[string]string{}, chunkItems: map[string]*chunkSet{}, chunkOwner: map[string]string{}, devices: map[string]*deviceInfo{}, eventIds: map[string]uint64{}, clipSets: map[string]*chunkSet{}, clipOwner: map[string]string{}, ctl: map[string]ctlEntry{}, ctlKeys: map[string]string{}, rotRemoved: map[string]bool{}}
 		h.accounts[name] = a
 	}
 	return a
@@ -1545,9 +1551,9 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 			h.handleFetch(acc, c, cm.After)
 		case "clip_fetch":
 			h.handleClipFetch(acc, c, cm.Id)
-		case "ctl":
+		case "ctl", "ctl_repost":
 			if c.proto >= protoReliable {
-				h.handleCtl(acc, c, hl.Account, cm.Ctl)
+				h.handleCtl(acc, c, hl.Account, cm.Ctl, cm.Type == "ctl_repost")
 			}
 		case "event":
 			h.handleEvent(acc, c, hl.Account, cm.Event)
@@ -1670,10 +1676,21 @@ func (h *hub) serveFetches(acc *account, c *conn) {
 	}
 }
 
-// handleCtl stores the latest control message per (kind, sender) and forwards it to every
-// protocol-2 device. The relay checks only routing: the sender must own the `from` id. The
-// signature and the group-key MAC are the devices' business.
-func (h *hub) handleCtl(acc *account, c *conn, accName string, raw json.RawMessage) {
+// handleCtl stores and forwards control messages (devices' signed announce / rekey). The relay
+// cannot read the group key, but it checks signatures and it ORDERS rotations:
+//   - an id is bound to the key of its first stored announce; every later message from that id
+//     must verify under it (otherwise anyone holding the token could overwrite a device's
+//     announce or claim its rotations);
+//   - ★ one rotation per epoch per account, only from a current member, never from a removed
+//     device — the role of the delivery service in MLS (RFC 9420). Without an ordering point, a
+//     device that missed a rotation cannot tell the real one from one a removed device forged
+//     with the old key (three client-side designs failed review on exactly that, 2026-10-24);
+//   - anything a removed device sends is refused.
+//
+// repost = a device re-sends a message signed by ANOTHER device (the current rotation and its
+// author's announce), so a restarted relay gets its ordering state back from whoever connects.
+// The sender of a rekey (not a repost) gets ctl_result: the author adopts its rotation only on ok.
+func (h *hub) handleCtl(acc *account, c *conn, accName string, raw json.RawMessage, repost bool) {
 	var meta struct {
 		Kind string `json:"kind"`
 		From string `json:"from"`
@@ -1683,50 +1700,97 @@ func (h *hub) handleCtl(acc *account, c *conn, accName string, raw json.RawMessa
 	if len(raw) == 0 || len(raw) > maxCtlFrameBytes || json.Unmarshal(raw, &meta) != nil {
 		return
 	}
-	denied := mustJSON(map[string]any{"type": "error", "message": "ctl denied"})
-	if (meta.Kind != "announce" && meta.Kind != "rekey" && meta.Kind != "rewrap") || !c.owns(meta.From) {
-		deliver(c, denied)
+	denied := func(why string) {
+		if meta.Kind == "rekey" && !repost {
+			deliver(c, mustJSON(map[string]any{"type": "ctl_result", "kind": meta.Kind, "ok": false, "reason": why}))
+			return
+		}
+		deliver(c, mustJSON(map[string]any{"type": "error", "message": "ctl denied: " + why}))
+	}
+	if meta.Kind != "announce" && meta.Kind != "rekey" {
+		denied("kind")
 		return
 	}
-	// The relay cannot read the group key, but it can check signatures: a device id is bound to
-	// the key in its first stored announce, and every later control message from that id must
-	// verify under it. Without this, anyone holding the relay token (a removed device, too)
-	// could claim an id in hello and overwrite that device's stored announce or rotation.
+	if !repost && !c.owns(meta.From) {
+		denied("sender")
+		return
+	}
 	var ann struct {
 		DeviceID string `json:"device_id"`
 		EdPub    string `json:"ed_pub"`
 	}
+	var rot struct {
+		EpochNew uint32   `json:"epoch_new"`
+		Members  []string `json:"members"`
+		Removed  []string `json:"removed"`
+	}
 	if meta.Kind == "announce" && (json.Unmarshal([]byte(meta.Body), &ann) != nil || ann.DeviceID != meta.From) {
-		deliver(c, denied)
+		denied("announce")
 		return
 	}
-	key := meta.Kind + "/" + meta.From
+	if meta.Kind == "rekey" && (json.Unmarshal([]byte(meta.Body), &rot) != nil || rot.EpochNew == 0) {
+		denied("rotation")
+		return
+	}
 	acc.mu.Lock()
+	defer acc.mu.Unlock()
+	if acc.rotRemoved[meta.From] || (!repost && acc.rotRemoved[c.deviceID]) {
+		denied("removed")
+		return
+	}
 	bound, known := acc.ctlKeys[meta.From]
 	switch {
 	case known && !verifyCtl(bound, meta.Kind, meta.From, meta.Body, meta.Sig):
-		acc.mu.Unlock()
-		deliver(c, denied)
+		denied("signature")
 		return
 	case !known && (meta.Kind != "announce" || !verifyCtl(ann.EdPub, meta.Kind, meta.From, meta.Body, meta.Sig)):
-		acc.mu.Unlock()
-		deliver(c, denied)
+		denied("unknown signer")
 		return
 	}
-	// The quota only limits NEW ids (an announce from a device not bound yet): a device that is
-	// already known can always replace its own (at most three) entries, so a token holder that
-	// floods fresh ids cannot stop a member's rotation from being stored.
-	if _, exists := acc.ctl[key]; !exists && !known && len(acc.ctl) >= maxCtlEntriesPerAccount {
-		acc.mu.Unlock()
+	key := meta.Kind + "/" + meta.From
+	if meta.Kind == "rekey" {
+		key = "rekey" // the account's current rotation: exactly one
+		if cur, ok := acc.ctl[key]; ok && string(cur.raw) == string(raw) {
+			cur.ms = nowMs() // the same rotation re-posted: keep its place in the order
+			acc.ctl[key] = cur
+			if !repost {
+				deliver(c, mustJSON(map[string]any{"type": "ctl_result", "kind": "rekey", "ok": true, "epoch": rot.EpochNew}))
+			}
+			return
+		}
+		if acc.rotEpoch != 0 && rot.EpochNew != acc.rotEpoch+1 {
+			denied(fmt.Sprintf("epoch %d is not the next one (current %d)", rot.EpochNew, acc.rotEpoch))
+			return
+		}
+		if acc.rotMembers != nil && !acc.rotMembers[meta.From] {
+			denied("author is not a member")
+			return
+		}
+	} else if _, exists := acc.ctl[key]; !exists && !known && len(acc.ctl) >= maxCtlEntriesPerAccount {
+		// The quota limits NEW ids only: a known device can always replace its own announce.
 		deliver(c, mustJSON(map[string]any{"type": "error", "message": "ctl quota exceeded"}))
 		return
 	}
 	if !known {
 		acc.ctlKeys[meta.From] = ann.EdPub
 	}
+	if meta.Kind == "rekey" {
+		acc.rotEpoch = rot.EpochNew
+		acc.rotMembers = map[string]bool{}
+		for _, m := range rot.Members {
+			acc.rotMembers[m] = true
+		}
+		for _, r := range rot.Removed {
+			acc.rotRemoved[r] = true
+			delete(acc.ctl, "announce/"+r) // no longer replayed to anyone
+		}
+	}
 	acc.ctlSeq++
 	frame := mustJSON(map[string]any{"type": "ctl", "seq": acc.ctlSeq, "ctl": raw})
-	acc.ctl[key] = ctlEntry{frame: frame, ms: nowMs(), seq: acc.ctlSeq}
+	acc.ctl[key] = ctlEntry{frame: frame, raw: append(json.RawMessage(nil), raw...), ms: nowMs(), seq: acc.ctlSeq}
+	if meta.Kind == "rekey" && !repost {
+		deliver(c, mustJSON(map[string]any{"type": "ctl_result", "kind": "rekey", "ok": true, "epoch": rot.EpochNew}))
+	}
 	// Forward now, under acc.mu, without blocking: every peer gets control messages in arrival
 	// order. A peer whose queue is full is torn down; the stored message replays on reconnect.
 	for cc := range acc.conns {
@@ -1735,8 +1799,7 @@ func (h *hub) handleCtl(acc *account, c *conn, accName string, raw json.RawMessa
 			cc.teardown()
 		}
 	}
-	acc.mu.Unlock()
-	log.Printf("ctl account=%s kind=%s from=%s len=%d", accName, meta.Kind, meta.From, len(raw))
+	log.Printf("ctl account=%s kind=%s from=%s repost=%v len=%d", accName, meta.Kind, meta.From, repost, len(raw))
 }
 
 // handleClipChunk stores and forwards one clip_chunk frame. Forwarded lossily (a receiver that

@@ -700,7 +700,7 @@ pub async fn run(
                             let roster: Vec<String> = devices.as_ref()
                                 .and_then(|d| d.lock().ok().map(|v| v.iter().map(|x| x.device_id.clone()).collect()))
                                 .unwrap_or_default();
-                            let _ = reply.send(remove_device(&mut st, &device_id, &roster));
+                            remove_device(&mut st, &device_id, &roster, reply);
                         }
                         None => { cmd_rx = None; } // channel closed; stop polling it
                     }
@@ -882,6 +882,7 @@ pub(super) fn handle_server(
         ServerMsg::ClipBusy { id } => on_clip_busy(st, &id),
         ServerMsg::FetchDone { after, head, first } => on_fetch_done(st, after, head, first),
         ServerMsg::Ctl { ctl, seq } => on_ctl(st, flags, &ctl, seq),
+        ServerMsg::CtlResult { kind, ok, epoch, reason } => on_ctl_result(st, flags, &kind, ok, epoch, &reason),
         ServerMsg::Error { message } => warn!("relay error: {message}"),
         ServerMsg::Event { cursor, event } => {
             note_rx(st, cursor);

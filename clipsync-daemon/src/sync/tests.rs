@@ -2116,49 +2116,15 @@ fn legacy_peer_is_remembered_across_relay_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ★ A rotation that overtakes its signer's announce is held and applied once the announce
-/// arrives — not dropped (the device would sit on the old key until some member re-wraps).
-#[test]
-fn rekey_before_its_signers_announce_is_retried() {
-    use crate::membership::{DeviceKeys, Membership};
-    let gk = [27u8; 32];
-    let (mut st, clip, history) = reliable_recv(gk, 1);
-    st.epoch = 1;
-    let dir = std::env::temp_dir().join(format!("clipsync-pending-{}", now_ms()));
-    std::fs::create_dir_all(&dir).unwrap();
-    st.rel.member = Some(MemberState::new(&[1u8; 32], dir.join("members.json"), gk, None));
-    let my_id = st.device_hex.clone();
-    let my_ann = {
-        let ms = st.rel.member.as_mut().unwrap();
-        ms.m.announce(&ms.keys, &my_id, 1, &gk)
-    };
-    // X (the rotator) and T (the device it removes) know us; we do not know X yet.
-    let (x_keys, t_keys) = (DeviceKeys::from_seed(&[2u8; 32]), DeviceKeys::from_seed(&[3u8; 32]));
-    let (x_id, t_id) = (to_hex(&[0x22u8; 16]), to_hex(&[0x33u8; 16]));
-    let mut mx = Membership::default();
-    let x_ann = mx.announce(&x_keys, &x_id, 1, &gk);
-    let t_ann = Membership::default().announce(&t_keys, &t_id, 1, &gk);
-    mx.handle(&my_ann, &x_keys, &x_id, 1, &gk);
-    mx.handle(&t_ann, &x_keys, &x_id, 1, &gk);
-    let (rekey, new_gk, _, _) = mx.remove(&t_id, &x_keys, &x_id, 1).unwrap();
-
-    handle_server(&serde_json::json!({"type":"ctl","ctl":rekey}).to_string(), &mut st, &clip, &history, &None, &None, &None).unwrap();
-    assert_eq!(st.epoch, 1, "unknown signer: not applied yet");
-    handle_server(&serde_json::json!({"type":"ctl","ctl":x_ann}).to_string(), &mut st, &clip, &history, &None, &None, &None).unwrap();
-    assert_eq!(st.epoch, 2, "applied once the signer is known");
-    assert_eq!(st.rel.member.as_ref().unwrap().gk, new_gk);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// Membership fixtures for engine-level tests: our state as a member, plus other devices'
-/// memberships that know us.
-fn member_room(gk: [u8; 32], others: &[u8]) -> (State, crate::platform::mock::MockClipboard, Option<History>, std::path::PathBuf, Vec<(String, crate::membership::DeviceKeys, crate::membership::Membership)>) {
+/// memberships that know us (everyone announced to everyone at epoch 1).
+fn member_room(gk: [u8; 32], others: &[u8]) -> (State, crate::platform::mock::MockClipboard, Option<History>, std::path::PathBuf, Vec<(String, crate::membership::DeviceKeys, crate::membership::Membership)>, Vec<crate::membership::Ctl>) {
     use crate::membership::{DeviceKeys, Membership};
     let mut st = test_state(gk, [2u8; 16]);
     st.epoch = 1;
     let clip = crate::platform::mock::MockClipboard::new();
     let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
-    let dir = std::env::temp_dir().join(format!("clipsync-room-{}-{}", now_ms(), others.len()));
+    let dir = std::env::temp_dir().join(format!("clipsync-room-{}-{}", now_ms(), crate::model::to_hex(&crate::crypto::random_bytes::<4>())));
     std::fs::create_dir_all(&dir).unwrap();
     st.rel.member = Some(MemberState::new(&[1u8; 32], dir.join("members.json"), gk, None));
     st.rel.relay_fetch = true;
@@ -2169,54 +2135,101 @@ fn member_room(gk: [u8; 32], others: &[u8]) -> (State, crate::platform::mock::Mo
     for (id, k, m) in devs.iter_mut() {
         anns.push(m.announce(k, id, 1, &gk));
     }
-    for a in &anns {
-        { let ms = st.rel.member.as_mut().unwrap(); let keys = DeviceKeys::from_seed(&[1u8; 32]); ms.m.handle(a, &keys, &my_id, 1, &gk); }
-        for (id, k, m) in devs.iter_mut() {
+    for (id, k, m) in devs.iter_mut() {
+        for a in &anns {
             m.handle(a, k, id, 1, &gk);
         }
     }
-    (st, clip, history, dir, devs)
+    (st, clip, history, dir, devs, anns)
 }
 
 fn ctl_frame(ctl: &crate::membership::Ctl, seq: u64) -> String {
     serde_json::json!({"type":"ctl","seq":seq,"ctl":ctl}).to_string()
 }
 
-/// ★ Replayed control messages are applied in the relay's arrival order, not the order they
-/// happen to come in: a device that missed A's removal of D, then gets D's forged rotation
-/// replayed BEFORE A's, still ends on A's key.
+fn hs(st: &mut State, clip: &crate::platform::mock::MockClipboard, history: &Option<History>, frame: &str) {
+    handle_server(frame, st, clip, history, &None, &None, &None).unwrap();
+}
+
+/// ★ A rotation that overtakes its signer's announce is held and applied once the announce
+/// arrives — not dropped.
 #[test]
-fn barrier_applies_ctl_in_arrival_order() {
+fn rekey_before_its_signers_announce_is_retried() {
+    let gk = [27u8; 32];
+    let (mut st, clip, history, dir, devs, anns) = member_room(gk, &[0x0a, 0x0b]);
+    let (a_id, b_id) = (devs[0].0.clone(), devs[1].0.clone());
+    let p = devs[0].2.prepare_removal(&b_id, &devs[0].1, &a_id, 1).unwrap();
+    hs(&mut st, &clip, &history, &ctl_frame(&p.ctl, 5));
+    assert_eq!(st.epoch, 1, "unknown signer: not applied yet");
+    hs(&mut st, &clip, &history, &ctl_frame(&anns[1], 6));
+    assert_eq!(st.epoch, 2, "applied once the signer is known");
+    assert_eq!(st.rel.member.as_ref().unwrap().gk, p.gk);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A replayed batch is applied announces first, then rotations by epoch — whatever order the
+/// frames arrive in.
+#[test]
+fn barrier_applies_announces_before_rotations() {
     let gk = [40u8; 32];
-    let (mut st, clip, history, dir, mut devs) = member_room(gk, &[0x0a, 0x0d]);
+    let (mut st, clip, history, dir, devs, anns) = member_room(gk, &[0x0a, 0x0d]);
     let (a_id, d_id) = (devs[0].0.clone(), devs[1].0.clone());
-    let s_a = { let (id, k, m) = &mut devs[0]; m.remove(&d_id, k, id, 1).unwrap() };
-    let s_d = { let (id, k, m) = &mut devs[1]; m.remove(&a_id, k, id, 1).unwrap() };
-    handle_server(r#"{"type":"sync_begin","base_cursor":1,"features":["fetch","clip_chunk"]}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
-    handle_server(&ctl_frame(&s_d.0, 9), &mut st, &clip, &history, &None, &None, &None).unwrap();
-    handle_server(&ctl_frame(&s_a.0, 4), &mut st, &clip, &history, &None, &None, &None).unwrap();
-    handle_server(r#"{"type":"sync_complete","cursor":1}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    let p = devs[0].2.prepare_removal(&d_id, &devs[0].1, &a_id, 1).unwrap();
+    hs(&mut st, &clip, &history, r#"{"type":"sync_begin","base_cursor":1,"features":["fetch","clip_chunk"]}"#);
+    hs(&mut st, &clip, &history, &ctl_frame(&p.ctl, 9));
+    hs(&mut st, &clip, &history, &ctl_frame(&anns[1], 10));
+    hs(&mut st, &clip, &history, r#"{"type":"sync_complete","cursor":1}"#);
     assert_eq!(st.epoch, 2);
-    assert_eq!(st.rel.member.as_ref().unwrap().gk, s_a.1, "A's rotation (earlier arrival) wins");
+    assert_eq!(st.rel.member.as_ref().unwrap().gk, p.gk);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn remove_and_wait(st: &mut State, target: &str) -> tokio::sync::oneshot::Receiver<Result<Vec<String>, String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    remove_device(st, target, &[], tx);
+    rx
+}
+
+/// ★ The author switches only when the relay accepts its rotation; a refusal changes nothing.
+#[test]
+fn removal_waits_for_the_relay() {
+    let gk = [42u8; 32];
+    let (mut st, clip, history, dir, devs, _) = member_room(gk, &[0x0a, 0x0c]);
+    let c_id = devs[1].0.clone();
+    let mut rx = remove_and_wait(&mut st, &c_id);
+    assert!(st.rel.pending_ctl.iter().any(|(_, c)| c.kind == "rekey"), "the rotation is sent");
+    assert_eq!(st.epoch, 1, "but not adopted before the relay accepts it");
+    hs(&mut st, &clip, &history, r#"{"type":"ctl_result","kind":"rekey","ok":false,"epoch":2,"reason":"epoch"}"#);
+    assert!(rx.try_recv().unwrap().is_err());
+    assert_eq!(st.epoch, 1);
+    let mut rx = remove_and_wait(&mut st, &c_id);
+    hs(&mut st, &clip, &history, r#"{"type":"ctl_result","kind":"rekey","ok":true,"epoch":2}"#);
+    assert!(rx.try_recv().unwrap().is_ok());
+    assert_eq!(st.epoch, 2);
+    assert_eq!(crate::membership::Membership::load(&dir.join("members.json")).epoch, 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// ★ members.json first, then the key store; if the key store fails, nothing switches and
-/// members.json is back to where it was.
+/// members.json does not keep the rotation.
 #[test]
 fn failed_key_store_write_leaves_no_half_rotation() {
     let gk = [41u8; 32];
-    let (mut st, clip, history, dir, mut devs) = member_room(gk, &[0x0a, 0x0c]);
+    let (mut st, clip, history, dir, mut devs, _) = member_room(gk, &[0x0a, 0x0c]);
     let c_id = devs[1].0.clone();
     st.rel.member.as_mut().unwrap().sink = Some(Arc::new(|_: &[u8; 32], _: u32| Err("keychain locked".to_string())));
-    assert!(remove_device(&mut st, &c_id, &[]).is_err());
+    let mut rx = remove_and_wait(&mut st, &c_id);
+    hs(&mut st, &clip, &history, r#"{"type":"ctl_result","kind":"rekey","ok":true,"epoch":2}"#);
+    assert!(rx.try_recv().unwrap().is_err());
     assert_eq!(st.epoch, 1);
     let on_disk = crate::membership::Membership::load(&dir.join("members.json"));
-    assert!(on_disk.commit.is_none() && on_disk.epoch != 2, "members.json must not keep the rotation whose key was never stored");
+    assert!(on_disk.commit.is_none(), "members.json must not keep the rotation whose key was never stored");
     // the same for a rotation received from another device
-    let (rot, _, _, _) = { let (id, k, m) = &mut devs[0]; m.remove(&c_id, k, id, 1).unwrap() };
-    handle_server(&ctl_frame(&rot, 1), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    let (a_id, a_keys) = (devs[0].0.clone(), crate::membership::DeviceKeys::from_seed(&[0x0a; 32]));
+    let p = devs[0].2.prepare_removal(&c_id, &a_keys, &a_id, 1).unwrap();
+    hs(&mut st, &clip, &history, &ctl_frame(&p.ctl, 1));
     assert_eq!(st.epoch, 1, "not persisted = not switched");
-    assert_eq!(crate::membership::Membership::load(&dir.join("members.json")).epoch, st.rel.member.as_ref().unwrap().m.epoch);
+    assert!(crate::membership::Membership::load(&dir.join("members.json")).commit.is_none());
+    let _ = &mut devs;
     let _ = std::fs::remove_dir_all(&dir);
 }

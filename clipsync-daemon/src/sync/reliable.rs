@@ -102,7 +102,8 @@ pub(super) struct Reliable {
     /// are batched and applied in the relay's arrival order).
     pub(super) ctl_ready: bool,
     /// Control messages (announce / rekey) waiting for the writer.
-    pub(super) pending_ctl: VecDeque<crate::membership::Ctl>,
+    /// (repost?, message): a repost carries another device's statement.
+    pub(super) pending_ctl: VecDeque<(bool, crate::membership::Ctl)>,
     /// Set when the group key changed; the session loop updates its EngineConfig copy.
     pub(super) key_switched: Option<([u8; 32], u32)>,
 }
@@ -394,6 +395,7 @@ pub(super) fn on_clip_gone(st: &mut State, id: &str) {
 /// chunks. Returns true if the writer is gone.
 pub(super) fn pump_reliable(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<Message>) -> bool {
     let now = now_ms();
+    super::members::check_pending_rotation(st, now);
     if let Some((after, sent)) = st.rel.fetch_inflight {
         if now.saturating_sub(sent) >= FETCH_REPLY_TIMEOUT_MS {
             st.rel.fetch_inflight = None;
@@ -463,8 +465,9 @@ pub(super) fn pump_reliable(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<M
         }
     }
     if st.rel.relay_fetch {
-        while let Some(c) = st.rel.pending_ctl.front().cloned() {
-            let Ok(f) = serde_json::to_string(&ClientMsg::Ctl { ctl: c }) else { break };
+        while let Some((repost, c)) = st.rel.pending_ctl.front().cloned() {
+            let m = if repost { ClientMsg::CtlRepost { ctl: c } } else { ClientMsg::Ctl { ctl: c } };
+            let Ok(f) = serde_json::to_string(&m) else { break };
             match writer_try_send(out_tx, Message::Text(f), &mut st.writer_stalled_since) {
                 WriterSend::Ok => {
                     st.rel.pending_ctl.pop_front();

@@ -675,6 +675,10 @@ pub enum ClientMsg {
     /// A signed membership message (announce / rekey), stored and forwarded by the relay.
     #[serde(rename = "ctl")]
     Ctl { ctl: crate::membership::Ctl },
+    /// Re-post the current rotation statement (signed by its author, not by us): after a relay
+    /// restart it re-establishes the relay's ordering state.
+    #[serde(rename = "ctl_repost")]
+    CtlRepost { ctl: crate::membership::Ctl },
     #[serde(rename = "stash_add")]
     StashAdd { item: StashEnvelope },
     #[serde(rename = "stash_chunk")]
@@ -727,6 +731,16 @@ pub enum ServerMsg {
     /// oldest cursor the ring still holds.
     #[serde(rename = "fetch_done")]
     FetchDone { after: u64, head: u64, first: u64 },
+    /// The relay's verdict on a rotation we sent (accepted = it is now the epoch's rotation).
+    #[serde(rename = "ctl_result")]
+    CtlResult {
+        kind: String,
+        ok: bool,
+        #[serde(default)]
+        epoch: u32,
+        #[serde(default)]
+        reason: String,
+    },
     /// `seq`: the relay's arrival order (replays are applied in it).
     #[serde(rename = "ctl")]
     Ctl {

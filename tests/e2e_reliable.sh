@@ -149,7 +149,7 @@ kill "$RELAY_PID"; wait "$RELAY_PID" 2>/dev/null   # the relay forgets the store
 start_relay
 wait_for 30 connected A 3 || abort "A 没重连" "$RELAY_LOG"
 start_daemon B 7102
-wait_for 20 grep -q "group key rotated by another device" "$WORK/B.log" && ok "B, offline during the rotation, got the key by re-wrap" || bad "B never got the new key"
+wait_for 20 grep -q "group key rotated; switched" "$WORK/B.log" && ok "B, offline during the rotation, got the key from the re-posted rotation" || bad "B never got the new key"
 sleep 1
 ctl 7104 COPY "d-before" >/dev/null; sleep 3.5
 ctl 7101 COPY "after-rotation" >/dev/null

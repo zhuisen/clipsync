@@ -368,51 +368,6 @@ func announceBody(id string, pub ed25519.PublicKey, v int) string {
 	return fmt.Sprintf(`{"device_id":"%s","epoch":0,"ed_pub":"%s","x_pub":"00","ts":%d}`, id, hex.EncodeToString(pub), v)
 }
 
-func TestCtlStoredForwardedAndReplayed(t *testing.T) {
-	h, url := startPresenceRelay(t)
-	pubA, privA, _ := ed25519.GenerateKey(nil)
-	_, privX, _ := ed25519.GenerateKey(nil)
-	a := joinProto(t, url, presenceDevA, protoReliable, 0, nil)
-	readUntil(t, a, "replay_complete", 5*time.Second)
-	b := joinProto(t, url, presenceDevB, protoReliable, 0, nil)
-	readUntil(t, b, "replay_complete", 5*time.Second)
-	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privA, "announce", presenceDevA, announceBody(presenceDevA, pubA, 1))})
-	readUntil(t, b, "ctl", 3*time.Second)
-	// a newer message of the same kind replaces the stored one
-	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privA, "announce", presenceDevA, announceBody(presenceDevA, pubA, 2))})
-	readUntil(t, b, "ctl", 3*time.Second)
-	// spoofing another device's id is refused
-	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privA, "rekey", presenceDevB, "{}")})
-	readUntil(t, a, "error", 3*time.Second)
-	// ★ a token holder claiming A's id cannot overwrite A's stored messages: A's id is bound to
-	// the key of its first announce
-	imp := joinProto(t, url, presenceDevA, protoReliable, 0, nil)
-	readUntil(t, imp, "replay_complete", 5*time.Second)
-	_ = imp.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privX, "rekey", presenceDevA, `{"forged":1}`)})
-	readUntil(t, imp, "error", 3*time.Second)
-	// a rekey from an id that never announced is refused too
-	_ = b.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privX, "rekey", presenceDevB, "{}")})
-	readUntil(t, b, "error", 3*time.Second)
-
-	late := joinProto(t, url, strings.Repeat("c", 32), protoReliable, 0, nil)
-	var ctls []string
-	for _, f := range readUntil(t, late, "sync_complete", 5*time.Second) {
-		if f.Type == "ctl" {
-			ctls = append(ctls, string(f.raw))
-		}
-	}
-	if len(ctls) != 1 || !strings.Contains(ctls[0], `\"ts\":2`) {
-		t.Fatalf("a joiner must get exactly the latest announce of A, got %v", ctls)
-	}
-	legacy := joinProto(t, url, strings.Repeat("d", 32), 0, 0, nil)
-	for _, f := range readUntil(t, legacy, "replay_complete", 5*time.Second) {
-		if f.Type == "ctl" {
-			t.Fatal("a pre-v1.0 client must not get ctl frames it cannot parse")
-		}
-	}
-	_ = h
-}
-
 // ★ Requests are never dropped: a fetch that arrives while another is being served is merged
 // (lower `after` wins) and answered, each run ending with fetch_done{head}. In-process, so the
 // second request deterministically lands while the first is in flight. A dropped fetch used to be
@@ -478,57 +433,43 @@ func TestBackToBackClipFetchesAreAllServed(t *testing.T) {
 	}
 }
 
-// Announces replay before rotations: a rekey is only accepted from a signer the device trusts.
-func TestCtlReplayAnnouncesFirst(t *testing.T) {
-	_, url := startPresenceRelay(t)
-	pub, priv, _ := ed25519.GenerateKey(nil)
-	// an id that sorts AFTER "rekey/..." would put its announce last in plain key order
-	a := joinProto(t, url, presenceDevA, protoReliable, 0, nil)
-	readUntil(t, a, "replay_complete", 5*time.Second)
-	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(priv, "rekey", presenceDevA, "{}")})
-	readUntil(t, a, "error", 3*time.Second) // no announce yet: refused
-	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(priv, "announce", presenceDevA, announceBody(presenceDevA, pub, 1))})
-	_ = a.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(priv, "rekey", presenceDevA, `{"r":1}`)})
-	time.Sleep(200 * time.Millisecond)
-	late := joinProto(t, url, presenceDevB, protoReliable, 0, nil)
-	var kinds []string
-	for _, f := range readUntil(t, late, "sync_complete", 5*time.Second) {
-		if f.Type == "ctl" {
-			var m struct {
-				Ctl struct {
-					Kind string `json:"kind"`
-				} `json:"ctl"`
-			}
-			_ = json.Unmarshal(f.raw, &m)
-			kinds = append(kinds, m.Ctl.Kind)
-		}
-	}
-	if len(kinds) != 2 || kinds[0] != "announce" || kinds[1] != "rekey" {
-		t.Fatalf("ctl replay order %v, want [announce rekey]", kinds)
-	}
+func rotBody(epoch int, members, removed []string) string {
+	b, _ := json.Marshal(map[string]any{"epoch_new": epoch, "members": members, "removed": removed, "commit": "c", "envelopes": []any{}, "ts": epoch})
+	return string(b)
 }
 
-// ★ Stored control messages replay in ARRIVAL order (announces first): a device that missed a
-// rotation and the removed device's reaction to it sees the rotation first (review 2026-10-24).
-// Here the later-arriving rotation's sender id sorts first, so key order would get it wrong.
-func TestCtlReplayFollowsArrivalOrder(t *testing.T) {
-	_, url := startPresenceRelay(t)
-	pubA, privA, _ := ed25519.GenerateKey(nil)
-	pubB, privB, _ := ed25519.GenerateKey(nil)
-	idLow, idHigh := strings.Repeat("1", 32), strings.Repeat("9", 32)
-	hi := joinProto(t, url, idHigh, protoReliable, 0, nil)
-	readUntil(t, hi, "replay_complete", 5*time.Second)
-	lo := joinProto(t, url, idLow, protoReliable, 0, nil)
-	readUntil(t, lo, "replay_complete", 5*time.Second)
-	_ = hi.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privA, "announce", idHigh, announceBody(idHigh, pubA, 1))})
-	_ = lo.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privB, "announce", idLow, announceBody(idLow, pubB, 1))})
-	time.Sleep(100 * time.Millisecond)
-	_ = hi.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privA, "rekey", idHigh, `{"first":1}`)})
-	time.Sleep(100 * time.Millisecond)
-	_ = lo.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privB, "rewrap", idLow, `{"second":1}`)})
-	time.Sleep(200 * time.Millisecond)
-	late := joinProto(t, url, presenceDevA, protoReliable, 0, nil)
-	var order []string
+type ctlDev struct {
+	id   string
+	pub  ed25519.PublicKey
+	priv ed25519.PrivateKey
+	ws   *websocket.Conn
+}
+
+func newCtlDev(t *testing.T, url, id string) *ctlDev {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	d := &ctlDev{id: id, pub: pub, priv: priv, ws: joinProto(t, url, id, protoReliable, 0, nil)}
+	readUntil(t, d.ws, "replay_complete", 5*time.Second)
+	return d
+}
+
+func (d *ctlDev) send(kind, body string) {
+	_ = d.ws.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(d.priv, kind, d.id, body)})
+}
+
+func (d *ctlDev) announce(v int) { d.send("announce", announceBody(d.id, d.pub, v)) }
+
+func ctlResult(t *testing.T, ws *websocket.Conn) (ok bool, raw string) {
+	t.Helper()
+	fs := readUntil(t, ws, "ctl_result", 3*time.Second)
+	var r struct {
+		Ok bool `json:"ok"`
+	}
+	_ = json.Unmarshal(fs[len(fs)-1].raw, &r)
+	return r.Ok, string(fs[len(fs)-1].raw)
+}
+
+func replayedCtl(t *testing.T, url, id string) (kinds []string) {
+	late := joinProto(t, url, id, protoReliable, 0, nil)
 	for _, f := range readUntil(t, late, "sync_complete", 5*time.Second) {
 		if f.Type == "ctl" {
 			var m struct {
@@ -538,16 +479,118 @@ func TestCtlReplayFollowsArrivalOrder(t *testing.T) {
 				} `json:"ctl"`
 			}
 			_ = json.Unmarshal(f.raw, &m)
-			order = append(order, m.Ctl.Kind+"/"+m.Ctl.From[:1])
+			kinds = append(kinds, m.Ctl.Kind+"/"+m.Ctl.From[:1])
 		}
 	}
-	want := []string{"announce/9", "announce/1", "rekey/9", "rewrap/1"}
-	if strings.Join(order, ",") != strings.Join(want, ",") {
-		t.Fatalf("replay order %v, want %v", order, want)
+	return kinds
+}
+
+// ★ The relay ORDERS rotations (the MLS delivery-service role): exactly one per epoch, only from
+// a current member, nothing from a removed device — and the author learns the verdict.
+func TestRelayOrdersRotations(t *testing.T) {
+	_, url := startPresenceRelay(t)
+	a := newCtlDev(t, url, strings.Repeat("a", 32))
+	b := newCtlDev(t, url, strings.Repeat("b", 32))
+	x := newCtlDev(t, url, strings.Repeat("e", 32))
+	a.announce(1)
+	b.announce(1)
+	x.announce(1)
+	time.Sleep(100 * time.Millisecond)
+	a.send("rekey", rotBody(2, []string{a.id, b.id}, []string{x.id}))
+	if ok, r := ctlResult(t, a.ws); !ok {
+		t.Fatalf("the first rotation for epoch 2 must be accepted: %s", r)
+	}
+	b.send("rekey", rotBody(2, []string{a.id, b.id, x.id}, nil))
+	if ok, _ := ctlResult(t, b.ws); ok {
+		t.Fatal("a second rotation for the same epoch must be refused")
+	}
+	x.send("rekey", rotBody(3, []string{x.id, b.id}, []string{a.id}))
+	readUntil(t, x.ws, "ctl_result", 3*time.Second)
+	x.announce(2)
+	readUntil(t, x.ws, "error", 3*time.Second)
+	b.send("rekey", rotBody(4, []string{a.id, b.id}, []string{x.id}))
+	if ok, _ := ctlResult(t, b.ws); ok {
+		t.Fatal("an epoch that skips one must be refused")
+	}
+	b.send("rekey", rotBody(3, []string{a.id, b.id}, []string{x.id}))
+	if ok, r := ctlResult(t, b.ws); !ok {
+		t.Fatalf("a member's rotation to the next epoch must be accepted: %s", r)
+	}
+	f := newCtlDev(t, url, strings.Repeat("f", 32)) // announced, but not listed by the rotation
+	f.announce(1)
+	time.Sleep(100 * time.Millisecond)
+	f.send("rekey", rotBody(4, []string{f.id, a.id}, []string{b.id}))
+	if ok, _ := ctlResult(t, f.ws); ok {
+		t.Fatal("a device the current rotation does not list must not author the next one")
+	}
+	got := strings.Join(replayedCtl(t, url, strings.Repeat("c", 32)), ",")
+	if got != "announce/a,announce/b,announce/f,rekey/b" {
+		t.Fatalf("a joiner must get the members' announces (not the removed one's) and the one current rotation, got %s", got)
 	}
 }
 
-// ★ The ctl quota limits NEW ids only: flooding fresh announces cannot stop a known device from
+// A re-posted, unchanged rotation keeps its place; after a relay restart a re-post (by any
+// device) of the author's announce and the rotation restores the ordering state.
+func TestRepostRestoresOrdering(t *testing.T) {
+	h, url := startPresenceRelay(t)
+	a := newCtlDev(t, url, strings.Repeat("a", 32))
+	b := newCtlDev(t, url, strings.Repeat("b", 32))
+	a.announce(1)
+	b.announce(1)
+	time.Sleep(100 * time.Millisecond)
+	rot := signedCtl(a.priv, "rekey", a.id, rotBody(2, []string{a.id, b.id}, []string{strings.Repeat("e", 32)}))
+	_ = a.ws.WriteJSON(map[string]any{"type": "ctl", "ctl": rot})
+	ctlResult(t, a.ws)
+	acc := h.account("presence")
+	acc.mu.Lock()
+	seq := acc.ctl["rekey"].seq
+	acc.mu.Unlock()
+	_ = b.ws.WriteJSON(map[string]any{"type": "ctl_repost", "ctl": rot})
+	time.Sleep(100 * time.Millisecond)
+	acc.mu.Lock()
+	if acc.ctl["rekey"].seq != seq {
+		acc.mu.Unlock()
+		t.Fatal("re-posting the same rotation must not move it in the order")
+	}
+	// relay restart: all ordering state gone
+	acc.rotEpoch, acc.rotMembers, acc.rotRemoved = 0, nil, map[string]bool{}
+	acc.ctl, acc.ctlKeys = map[string]ctlEntry{}, map[string]string{}
+	acc.mu.Unlock()
+	annA := signedCtl(a.priv, "announce", a.id, announceBody(a.id, a.pub, 1))
+	_ = b.ws.WriteJSON(map[string]any{"type": "ctl_repost", "ctl": annA})
+	_ = b.ws.WriteJSON(map[string]any{"type": "ctl_repost", "ctl": rot})
+	time.Sleep(150 * time.Millisecond)
+	acc.mu.Lock()
+	defer acc.mu.Unlock()
+	if acc.rotEpoch != 2 || !acc.rotRemoved[strings.Repeat("e", 32)] {
+		t.Fatalf("re-post must restore the rotation state, got epoch %d", acc.rotEpoch)
+	}
+}
+
+// Ids bind to their first announce's key: a token holder claiming another id is refused, and so
+// is a rotation from an id that never announced.
+func TestCtlSignatureBinding(t *testing.T) {
+	_, url := startPresenceRelay(t)
+	a := newCtlDev(t, url, presenceDevA)
+	a.announce(1)
+	time.Sleep(100 * time.Millisecond)
+	imp := newCtlDev(t, url, presenceDevA) // same id, different key
+	imp.send("announce", announceBody(imp.id, imp.pub, 2))
+	readUntil(t, imp.ws, "error", 3*time.Second)
+	b := newCtlDev(t, url, presenceDevB)
+	b.send("rekey", rotBody(2, []string{b.id}, nil))
+	if ok, _ := ctlResult(t, b.ws); ok {
+		t.Fatal("a rotation from an id that never announced must be refused")
+	}
+	legacy := joinProto(t, url, strings.Repeat("d", 32), 0, 0, nil)
+	for _, f := range readUntil(t, legacy, "replay_complete", 5*time.Second) {
+		if f.Type == "ctl" {
+			t.Fatal("a pre-v1.0 client must not get ctl frames it cannot parse")
+		}
+	}
+}
+
+// ★ The ctl quota limits NEW ids only: flooding fresh announces cannot stop a known member from
 // storing its rotation.
 func TestCtlQuotaNeverBlocksAKnownDevice(t *testing.T) {
 	h := newHub("")
@@ -557,22 +600,22 @@ func TestCtlQuotaNeverBlocksAKnownDevice(t *testing.T) {
 	kc := newTestConn(1024)
 	kc.deviceID = known
 	raw := func(m map[string]any) json.RawMessage { b, _ := json.Marshal(m); return b }
-	h.handleCtl(acc, kc, "q", raw(signedCtl(priv, "announce", known, announceBody(known, pub, 1))))
+	h.handleCtl(acc, kc, "q", raw(signedCtl(priv, "announce", known, announceBody(known, pub, 1))), false)
 	for i := 0; len(acc.ctl) < maxCtlEntriesPerAccount; i++ {
 		id := fmt.Sprintf("%032x", i+1)
 		fp, fpriv, _ := ed25519.GenerateKey(nil)
 		fc := newTestConn(1024)
 		fc.deviceID = id
-		h.handleCtl(acc, fc, "q", raw(signedCtl(fpriv, "announce", id, announceBody(id, fp, 1))))
+		h.handleCtl(acc, fc, "q", raw(signedCtl(fpriv, "announce", id, announceBody(id, fp, 1))), false)
 	}
-	h.handleCtl(acc, kc, "q", raw(signedCtl(priv, "rekey", known, `{"r":1}`)))
-	if _, ok := acc.ctl["rekey/"+known]; !ok {
+	h.handleCtl(acc, kc, "q", raw(signedCtl(priv, "rekey", known, rotBody(2, []string{known}, nil))), false)
+	if _, ok := acc.ctl["rekey"]; !ok {
 		t.Fatal("a known device's rotation was refused by the quota")
 	}
 	nc := newTestConn(1024)
 	nc.deviceID = strings.Repeat("f", 32)
 	np, npriv, _ := ed25519.GenerateKey(nil)
-	h.handleCtl(acc, nc, "q", raw(signedCtl(npriv, "announce", nc.deviceID, announceBody(nc.deviceID, np, 1))))
+	h.handleCtl(acc, nc, "q", raw(signedCtl(npriv, "announce", nc.deviceID, announceBody(nc.deviceID, np, 1))), false)
 	if _, ok := acc.ctl["announce/"+nc.deviceID]; ok {
 		t.Fatal("a new id must still be refused past the quota")
 	}
