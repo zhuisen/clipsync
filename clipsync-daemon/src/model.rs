@@ -746,7 +746,7 @@ pub struct DeviceInfo {
     pub label: String,
     pub online: bool,
     pub last_seen: i64,
-    /// The device's protocol level from its latest hello (0 = older than v1.0).
+    /// The device's protocol level from its latest hello (0 = older than v0.10).
     #[serde(default)]
     pub proto: u8,
 }

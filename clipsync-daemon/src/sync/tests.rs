@@ -1860,7 +1860,7 @@ fn ref_in_barrier_completes_history_only() {
     assert_eq!(history.as_ref().unwrap().lock().unwrap().len(), 1, "but it lands in history");
 }
 
-/// A room with any pre-v1.0 device keeps sending images inline: that device could not resolve
+/// A room with any pre-v0.10 device keeps sending images inline: that device could not resolve
 /// a reference. So does a relay without clip_chunk.
 #[test]
 fn legacy_peer_forces_single_frame_image() {

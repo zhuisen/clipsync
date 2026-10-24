@@ -1,6 +1,6 @@
 # Clipsync 架构
 
-> 当前状态文档（v1.0.0）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
+> 当前状态文档（v0.10.0）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
 > 设计/研究的历史记录见 `docs/` 下其它时点性文件（`architecture_decision_3way_*` 等）。
 
 ## 总体形态
@@ -45,15 +45,15 @@ workspace 成员：`["clipsync-daemon", "clipsync-tauri", "clipsync-jni"]`（`cl
 
 | 模块 | 作用 |
 |---|---|
-| `sync/`（v1.0 由单文件 `sync.rs` 拆成 `mod` / `transport` / `session` / `clipboard_io` / `stash` / `upload` / `history` / `watermark` / `reliable` / `rekey`） | 状态机：连 relay、`hello`、收发 event、HLC LWW 全序、防回环（**像素级 `image_fp` + `current_content_fp` 5s 窗 + `WriteOutcome` 三态**，v0.2.9）、断线重连、`Devices` 名册（relay 广播驱动，`EngineFlags.roster_fresh` 标记本会话是否已收到）、`EngineFlags.conn_status`（类型化 `Conn`：0 离线 / 1 连接中 / 2 已同步，**只由屏障处理器置 2**）|
+| `sync/`（v0.10 由单文件 `sync.rs` 拆成 `mod` / `transport` / `session` / `clipboard_io` / `stash` / `upload` / `history` / `watermark` / `reliable` / `rekey`） | 状态机：连 relay、`hello`、收发 event、HLC LWW 全序、防回环（**像素级 `image_fp` + `current_content_fp` 5s 窗 + `WriteOutcome` 三态**，v0.2.9）、断线重连、`Devices` 名册（relay 广播驱动，`EngineFlags.roster_fresh` 标记本会话是否已收到）、`EngineFlags.conn_status`（类型化 `Conn`：0 离线 / 1 连接中 / 2 已同步，**只由屏障处理器置 2**）|
 | `crypto.rs` | GroupKey→HKDF 子密钥（`K_clip` / `K_event_id`）；XChaCha20-Poly1305 内容加密；`event_id = HMAC(K_event_id, …)`（不含明文哈希）；定长二进制 AAD 绑进 AEAD；**SPAKE2 平衡 PAKE 配对握手**（`spake2` crate，v0.3.0 起接 relay `/pair` 线，取代早期裸 ephemeral X25519） |
 | `model.rs` | `Bundle`（多格式：text/plain · image/png · text/rtf）、`DeviceInfo`、WS 消息类型、HLC |
 | `platform/` | `Clipboard` trait + 4 后端：`macos`(NSPasteboard/objc；读**优先 `public.png`、回落 `public.tiff` 经 `NSBitmapImageRep` 重编码**——`writeObjects([NSImage])` 只产 TIFF，v0.9.2 前这类复制被静默丢弃)、`windows`(Win32；读优先 PNG 格式，回落 `CF_DIBV5`→`CF_DIB`；写 **`CF_DIBV5`（定义 alpha 通道）+ 不透明 `CF_DIB` 兜底 + PNG**，v0.3.1 修透明图粘贴成空白)、**`android`**(**邮箱式**：引擎不直接碰剪贴板，只往 mailbox 投递「待写入」、从 mailbox 取「已观察到」，由 Kotlin 侧在有焦点时搬运，v0.8.0)、`mock`(内存，测试) |
 | `config.rs` | `~/.config/clipsync/config.json` 的读写/模板 |
-| `secrets.rs`（v1.0） | `SecretStore`：桌面端 token / group_key 存进系统钥匙串（macOS Keychain / Windows 凭据管理器，service `com.clipsync.app`），config.json 只留句柄 `secret_ref`；CLI 与 Android 用 `ConfigFileStore`（config.json 里的 `secrets` 表）。迁移顺序：写入 → 读回比对 → 才删明文 |
-| `history_db.rs`（v1.0） | `history.db`（SQLite，0600，WAL）：差量保存、FTS5 trigram 全文索引（含图片 OCR 文本）、从 `history.json` 一次性迁移 |
-| `filters.rs`（v1.0） | 忽略的应用 / 忽略的正则 / 密钥与令牌识别 |
-| `platform/ocr.rs` · `platform/paste.rs`（v1.0） | 本机 OCR（macOS Vision、Windows `Windows.Media.Ocr`）；自动粘贴（macOS CGEvent ⌘V，需辅助功能权限；Windows `SendInput` Ctrl+V） |
+| `secrets.rs`（v0.10） | `SecretStore`：桌面端 token / group_key 存进系统钥匙串（macOS Keychain / Windows 凭据管理器，service `com.clipsync.app`），config.json 只留句柄 `secret_ref`；CLI 与 Android 用 `ConfigFileStore`（config.json 里的 `secrets` 表）。迁移顺序：写入 → 读回比对 → 才删明文 |
+| `history_db.rs`（v0.10） | `history.db`（SQLite，0600，WAL）：差量保存、FTS5 trigram 全文索引（含图片 OCR 文本）、从 `history.json` 一次性迁移 |
+| `filters.rs`（v0.10） | 忽略的应用 / 忽略的正则 / 密钥与令牌识别 |
+| `platform/ocr.rs` · `platform/paste.rs`（v0.10） | 本机 OCR（macOS Vision、Windows `Windows.Media.Ocr`）；自动粘贴（macOS CGEvent ⌘V，需辅助功能权限；Windows `SendInput` Ctrl+V） |
 | `control.rs` | 本地控制 socket（mock/E2E 测试驱动）|
 
 引擎入口（被 GUI 调用）：
@@ -67,8 +67,8 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 
 - **传输**：`tokio-tungstenite`，`MaybeTlsStream`（`ws://` 或 `wss://` 皆可）。TLS 走 **rustls**（`ring` provider，`rustls-tls-native-roots` + `rustls-tls-webpki-roots` 双根）——v0.4.2 从 native-tls 换过来：native-tls 在 Windows 是 SChannel、macOS 是 Secure Transport，两套栈的大写入/缓冲行为不同，Windows 上传大文件因此失败；纯 Rust 的 rustls 两平台行为一致。`ring` 是刻意选择（`aws-lc-rs` 的 C/NASM 构建会破 cargo-xwin 交叉编译），进程启动时显式 `install_crypto_provider()`。带退避重连。
 - **消息**（节选）：上行 `hello` / `event`（带 cursor）/ stash 增删 / `ping`；下行 `Devices` / `Event` / `Ack` / `SyncBegin` / `SyncComplete` / `StashItem` / `StashSnapshot` / `StashRemoved` / `Pong` / `Error`。
-- ★ **可靠投递（v1.0，协议 2）**：relay 给每个账号保留一个**有界事件环**（256 条 / 32MiB / 24h，最新一条无论多大都保留），取代原来只存一条的 `lastClip`。游标从 `UnixMilli<<10` 起算，relay 重启后仍单调递增（修掉了「重启后游标归零、客户端游标反而更大、最新一条被静默跳过」）。客户端把游标持久化在 `watermark.json`，hello 带 `proto:2` + `last_cursor`，join 时 relay 补发环里更新的事件。会话中客户端维护 `rx_high`：游标跳号，或 `pong.head > rx_high`，就发 `fetch{after}`（5s 内最多一次）；已滚出环的范围 relay 回 `error{gap}`。★ **epoch 不匹配被拒的事件也算已消费**（推进 `rx_high`），否则轮换密钥后会无限 fetch；AEAD 解密失败同理不会卡住缺口检测。重放在独立 goroutine 里跑，relay 先开始读上行再重放。proto 0/1 客户端的时序与 v0.9.6 完全一致（只拿最新一条）。
-- **大图分片 `clip_chunk`（v1.0）**：超过 256KiB 的剪贴板图片走二进制帧 version 3（AAD 类型 0x04），最后发一个 `image/png-ref` 引用事件。relay 把分片存在 `clipSets`（每账号 8 组 / 48MiB / 闲置 24h），**join 时绝不推送**，只在收到 `clip_fetch{id}` 时可靠补发；接收端收到引用后最多等 30s，没进展就 `clip_fetch`，仍不全则丢弃并告警。只有名册里所有设备都是 proto ≥ 2 时才走分片，否则退回单帧（混跑期间仍互通）。
+- ★ **可靠投递（v0.10，协议 2）**：relay 给每个账号保留一个**有界事件环**（256 条 / 32MiB / 24h，最新一条无论多大都保留），取代原来只存一条的 `lastClip`。游标从 `UnixMilli<<10` 起算，relay 重启后仍单调递增（修掉了「重启后游标归零、客户端游标反而更大、最新一条被静默跳过」）。客户端把游标持久化在 `watermark.json`，hello 带 `proto:2` + `last_cursor`，join 时 relay 补发环里更新的事件。会话中客户端维护 `rx_high`：游标跳号，或 `pong.head > rx_high`，就发 `fetch{after}`（5s 内最多一次）；已滚出环的范围 relay 回 `error{gap}`。★ **epoch 不匹配被拒的事件也算已消费**（推进 `rx_high`），否则轮换密钥后会无限 fetch；AEAD 解密失败同理不会卡住缺口检测。重放在独立 goroutine 里跑，relay 先开始读上行再重放。proto 0/1 客户端的时序与 v0.9.6 完全一致（只拿最新一条）。
+- **大图分片 `clip_chunk`（v0.10）**：超过 256KiB 的剪贴板图片走二进制帧 version 3（AAD 类型 0x04），最后发一个 `image/png-ref` 引用事件。relay 把分片存在 `clipSets`（每账号 8 组 / 48MiB / 闲置 24h），**join 时绝不推送**，只在收到 `clip_fetch{id}` 时可靠补发；接收端收到引用后最多等 30s，没进展就 `clip_fetch`，仍不全则丢弃并告警。只有名册里所有设备都是 proto ≥ 2 时才走分片，否则退回单帧（混跑期间仍互通）。
 - **冲突解决**：HLC（混合逻辑时钟，抗时钟回拨）+ LWW 全序 `(wall, logical, origin)`。
 - **防回环**（v0.2.9 重构，取代旧 write-token+3s LRU）：
   - **像素级指纹 `image_fp`**：图片按解码后 RGB 像素（忽略 α）哈希，对 PNG↔CF_DIB 重编码不变——旧的原始 PNG 字节哈希在 Windows round-trip 后必失配，是图片无限回环的根因。
@@ -86,13 +86,13 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 - 预共享 **GroupKey**（32B hex，配对码携带）→ HKDF 派生 `K_clip` / `K_event_id`。
 - 内容用 **XChaCha20-Poly1305** 加密；`event_id` 用 HMAC 派生，**不含明文哈希**（relay 无猜测 oracle）。
 - relay 是 **content-confidential**：只见密文 + `ct_len` + 路由元数据，从不解密。
-- ★ **移除设备（v1.0，定稿 2026-10-24）**：移除 D = 本机生成随机新 group key、epoch+1，先落盘（钥匙串 + config epoch，`secrets::set_group_key_epoch`，epoch 写失败则写回旧密钥），再切换。新密钥**不分发**：其余每台设备都用本机的短码重新配对（SPAKE2），确认框会点名列出它们。收到更新 epoch 的事件时，设备置 `needs_repair`，设置页和状态胶囊提示「需要重新配对」（更旧 epoch 的事件不提示：那是还没重新配对的设备）。被移除的设备仍有旧密钥和全局 token，能连上 relay，只能看到元数据和密文长度，读不到新内容。持 token 者可以伪造一条更高 epoch 的事件让设备误报「需要重新配对」，只影响提示，不影响密钥。弃案：自动分发新密钥（客户端规则裁决冲突；relay 排序轮换）——四轮四方评审每轮都找到被移除设备保住或拿回密钥、或让设备分裂的办法，根因是持 token + 旧密钥的设备与错过轮换的设备无法区分。
+- ★ **移除设备（v0.10，定稿 2026-10-24）**：移除 D = 本机生成随机新 group key、epoch+1，先落盘（钥匙串 + config epoch，`secrets::set_group_key_epoch`，epoch 写失败则写回旧密钥），再切换。新密钥**不分发**：其余每台设备都用本机的短码重新配对（SPAKE2），确认框会点名列出它们。收到更新 epoch 的事件时，设备置 `needs_repair`，设置页和状态胶囊提示「需要重新配对」（更旧 epoch 的事件不提示：那是还没重新配对的设备）。被移除的设备仍有旧密钥和全局 token，能连上 relay，只能看到元数据和密文长度，读不到新内容。持 token 者可以伪造一条更高 epoch 的事件让设备误报「需要重新配对」，只影响提示，不影响密钥。弃案：自动分发新密钥（客户端规则裁决冲突；relay 排序轮换）——四轮四方评审每轮都找到被移除设备保住或拿回密钥、或让设备分裂的办法，根因是持 token + 旧密钥的设备与错过轮换的设备无法区分。
 - 配对（v0.3.0 已上线，GUI 可用）：已配置设备生成一次性短码 `nameplate-secret`（2min 有效）→ 双方经 relay **`/pair` 撮合端点**碰面 → **SPAKE2 平衡 PAKE** 用短码盲化密钥协商 → 拿到同步配置（含 GroupKey）+ 双向 key confirmation。短码本身低熵，但 PAKE 使恶意 relay 每次只能做**一次在线猜测**（不可离线爆破——这是早期裸 X25519 方案被 agy 评审否掉的原因），relay 全程只见不透明 payload。离线 base64 配对码（`clipsync1:…`）作为「高级」回退保留。
 
 ## Tauri app 层（`clipsync-tauri`）
 
 - **内嵌引擎**：`std::thread::spawn` 内跑 `sync::run()`；与 Tauri 命令通过 `Arc<Mutex<History/Stash/Flags/Devices>>` + `mpsc` 命令通道（`EngineCmd`）共享状态。
-- **命令**（v1.0 新增 `paste_item` / `search_history` / `remove_device` / `download_update`；其余如下，`invoke_handler` 全量）：`get_state` / `get_revision`（版本号门控轮询）· `copy_item` / `copy_item_plain` / `copy_secret_text` / `get_clip_image` · `toggle_pin` · `clear_history` · `add_stash` / `add_stash_path` / **`add_stash_folder`** / `download_stash` / `delete_stash` · `get_config` / `set_config`（`merge_save` 浅合并）· `set_panel_mode` · **`open_settings`**（**必须 async**——非 async 的建窗命令会死锁 Windows 的 WebView2 消息泵）· `set_always_on_top` · `set_hotkey` / `suspend_hotkey` · `generate_pair_code` / `import_pair_code` / **`pair_host_start`** / **`pair_guest_join`**（SPAKE2 短码配对）· `app_version` · `check_update`（spawn_blocking 调本机 `gh`）· `open_url` · `restart_app`。
+- **命令**（v0.10 新增 `paste_item` / `search_history` / `remove_device` / `download_update`；其余如下，`invoke_handler` 全量）：`get_state` / `get_revision`（版本号门控轮询）· `copy_item` / `copy_item_plain` / `copy_secret_text` / `get_clip_image` · `toggle_pin` · `clear_history` · `add_stash` / `add_stash_path` / **`add_stash_folder`** / `download_stash` / `delete_stash` · `get_config` / `set_config`（`merge_save` 浅合并）· `set_panel_mode` · **`open_settings`**（**必须 async**——非 async 的建窗命令会死锁 Windows 的 WebView2 消息泵）· `set_always_on_top` · `set_hotkey` / `suspend_hotkey` · `generate_pair_code` / `import_pair_code` / **`pair_host_start`** / **`pair_guest_join`**（SPAKE2 短码配对）· `app_version` · `check_update`（spawn_blocking 调本机 `gh`）· `open_url` · `restart_app`。
 - **托盘/窗口**：macOS `ActivationPolicy::Accessory`（无 Dock），单色 template 托盘图标三态（idle/active/未读红点，仅远端触发），popover 失焦自动收起（置顶时抑制，拖拽进收纳箱期间由 NSEvent 全局 mouse monitor 抑制）；窗口 `transparent:true`（macOS vibrancy 需要），**Windows 画不透明背景**（`html.win`，避黑边 + 去 acrylic 修缩放卡顿）。
 - **窗口装饰真值（两平台不同，改 chrome 前必看）**：
   | 窗口 | 尺寸 | macOS | Windows |
@@ -179,17 +179,17 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 ## 持久化 / 配置
 
 - `config.json`（`~/.config/clipsync/`）：`relay` · `account` · `device`（花名册显示名）· `device_uuid`（持久化随机设备身份，首启生成）· `device_hw`（生成该身份那台机器的硬件指纹**哈希**，v0.9.6；与本机不符 ⇒ 配置被迁移或克隆过来了，自动分叉出新身份）· `prev_device_uuids`（分叉前的旧身份，最多 2 个，经 hello 的 `prev_ids` 保住对旧收纳箱条目的删除权）· `token` · `group_key` · `clipboard`(后端) · UI 偏好（`sync_enabled` / `image_sync` / `retention` / `autoclean_7d` / `launch_at_login` / `theme` / `hotkey` / `panel_mode`）· 窗口尺寸（`win_w` / `win_h`）· `auto_update_check` · `hidden_devices`。
-- v1.0 起 `config.json` 新增：`secret_ref`（钥匙串句柄；迁移后 `token` / `group_key` 不再出现在文件里）· `retention_days`（0/1/7/30/90，取代 `autoclean_7d`）· `ignore_apps` / `ignore_regex` / `detect_secrets` / `forward_universal_clipboard` · `auto_paste`。
-- `history.db`（同目录，v1.0，取代 `history.json`）：SQLite **明文**、文件 0600（-wal/-shm 继承），每 4s 差量写入；首次启动导入 `history.json` 并改名为 `history.json.bak`。图片由后台单线程 OCR，结果进 FTS 索引。
-- `legacy_peers.json`（同目录，v1.0）：出现过的 pre-v1.0 设备，它们全部升级前不发大图分片。
+- v0.10 起 `config.json` 新增：`secret_ref`（钥匙串句柄；迁移后 `token` / `group_key` 不再出现在文件里）· `retention_days`（0/1/7/30/90，取代 `autoclean_7d`）· `ignore_apps` / `ignore_regex` / `detect_secrets` / `forward_universal_clipboard` · `auto_paste`。
+- `history.db`（同目录，v0.10，取代 `history.json`）：SQLite **明文**、文件 0600（-wal/-shm 继承），每 4s 差量写入；首次启动导入 `history.json` 并改名为 `history.json.bak`。图片由后台单线程 OCR，结果进 FTS 索引。
+- `legacy_peers.json`（同目录，v0.10）：出现过的 pre-v0.10 设备，它们全部升级前不发大图分片。
 - `watermark.json`（同目录）：durable anti-replay 水位（per-origin HLC 应用水位 + LWW 高水位 + HLC 上限，绑定 account/epoch/group_key 指纹），引擎 ~4s 节流 + 断线落盘。
 
 ## relay（`clipsync-relay`，Go）
 
 - 内存态 `account` 房间：`conns` + `stash` + `devices`（device_id → presence）。
-- 收 `hello` 加入房间、广播 `Devices`；收 `event` 广播给同房间所有连接（**含发送者**）+ 回 `Ack`；维护 cursor + 事件环（v1.0，见「同步模型 · 可靠投递」；老客户端只拿最新一条）+ `clipSets`（瞬时大图分片）。
+- 收 `hello` 加入房间、广播 `Devices`；收 `event` 广播给同房间所有连接（**含发送者**）+ 回 `Ack`；维护 cursor + 事件环（v0.10，见「同步模型 · 可靠投递」；老客户端只拿最新一条）+ `clipSets`（瞬时大图分片）。
 - **stash（收纳箱）**：大文件走 v2 二进制分块帧（`[ver][id][seq][total][origin][nonce][ct]`，relay 只读路由头不解密），按 `seq` 去重、集齐所有 seq 才回 `stash_ack`、进房补发已存分片。每账号有 **字节 + 条数配额**（`maxChunkBytesPerAccount` / `maxChunkSetsPerAccount`，最旧的完成件先淘汰）+ **chunk-set TTL**（未完成上传闲置淘汰、完成件 **24h** 保留）+ origin 所有权绑定（防 slot-squatting）。
-- **★ 转发是 lossy、补发是可靠 —— 二者必须配对使用**（v1.0 起剪贴内容的补发由客户端发现缺口后 `fetch`，见上；以下是收纳箱分片的情形）：实时转发用 `deliverLossyBin`（**非阻塞**，一个慢设备不该拖慢所有人的上传），发送队列只有 64 帧，所以**大件必然丢帧**（100 MiB = 400 帧；实测一次 100 MiB 传输丢了 148/400）。补救是「对端 (re)connect 时按存量重放」，而重放走 `deliverBin`（**阻塞 15s 预算，可靠**）。v0.7.0 前没有任何东西触发这个重连，于是大件对**已连接**的设备永远装不满、静默卡住——接收端现在会在分片停滞 20s 后主动重连补齐（`CHUNK_REPAIR_STALL_MS`）。★ 额度**按 id** 记在 `State::chunk_repairs`，封顶的是「连续无进展」次数（`MAX_CHUNK_REPAIRS=3`），不挂在累加器实例上——挂在实例上时每轮被清零，v0.9.3 及以前据此形成「幽灵累加器」自激循环（relay 每次 join 连**已完成**的集合也重放，尾巴在补齐后立刻重新长出累加器；9-22 实测 4.25h 断线 281 次、约 11.8GB）。现由 `completed_chunk_ids`（保留 relay 完成件 TTL 24h + 1h，命中即刷新）与「本地已 Synced 即丢弃」两道守卫切断。改动其中任何一侧前先想清楚另一侧。
+- **★ 转发是 lossy、补发是可靠 —— 二者必须配对使用**（v0.10 起剪贴内容的补发由客户端发现缺口后 `fetch`，见上；以下是收纳箱分片的情形）：实时转发用 `deliverLossyBin`（**非阻塞**，一个慢设备不该拖慢所有人的上传），发送队列只有 64 帧，所以**大件必然丢帧**（100 MiB = 400 帧；实测一次 100 MiB 传输丢了 148/400）。补救是「对端 (re)connect 时按存量重放」，而重放走 `deliverBin`（**阻塞 15s 预算，可靠**）。v0.7.0 前没有任何东西触发这个重连，于是大件对**已连接**的设备永远装不满、静默卡住——接收端现在会在分片停滞 20s 后主动重连补齐（`CHUNK_REPAIR_STALL_MS`）。★ 额度**按 id** 记在 `State::chunk_repairs`，封顶的是「连续无进展」次数（`MAX_CHUNK_REPAIRS=3`），不挂在累加器实例上——挂在实例上时每轮被清零，v0.9.3 及以前据此形成「幽灵累加器」自激循环（relay 每次 join 连**已完成**的集合也重放，尾巴在补齐后立刻重新长出累加器；9-22 实测 4.25h 断线 281 次、约 11.8GB）。现由 `completed_chunk_ids`（保留 relay 完成件 TTL 24h + 1h，命中即刷新）与「本地已 Synced 即丢弃」两道守卫切断。改动其中任何一侧前先想清楚另一侧。
 - **配额是按宿主内存定的，不是按客户端愿望**：stash 全在内存，relay 与其它服务共用一台 2 GB VPS，所有上限由 `clientMaxItemBytes` 派生（`stashChunkMaxTotal` 曾被手写成 50 MiB 时代的值，导致客户端提到 100 MiB 后每个分片都被静默丢弃）。`TestAccountQuotasStayHostSized` 钉住这些关系。
 - 设备名册随进程生命周期累积（在线/离线都留），**relay 重启即清空**。
 - 只解析路由所需字段，**从不解密内容**。

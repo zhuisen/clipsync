@@ -156,7 +156,7 @@ pub fn load_history(path: &std::path::Path) -> Vec<HistoryItem> {
         .collect()
 }
 
-/// The legacy history.json writer — kept only so tests can build a pre-v1.0 file to import.
+/// The legacy history.json writer — kept only so tests can build a pre-v0.10 file to import.
 /// History is persisted by `history_db` now.
 #[cfg(test)]
 pub fn save_history_json_for_tests(path: &std::path::Path, items: &[HistoryItem]) {

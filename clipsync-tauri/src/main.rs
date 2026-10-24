@@ -150,7 +150,7 @@ pub(crate) fn main() {
         tracing::warn!("{e}");
     }
     let secret_warning = secret_warning.or(read_err);
-    // SQLite since v1.0; the first load imports history.json and renames it to .bak.
+    // SQLite since v0.10; the first load imports history.json and renames it to .bak.
     let history_path = cfg_path.with_file_name("history.db");
     // Harden existing files at startup, not only on write: a config.json created before this
     // version stays 0644 (group_key + token world-readable) until the user next changes a

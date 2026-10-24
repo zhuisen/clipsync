@@ -18,7 +18,7 @@ pub struct FileConfig {
     pub sync_enabled: Option<bool>,
     pub image_sync: Option<bool>,
     pub retention: Option<usize>,
-    pub autoclean_7d: Option<bool>, // pre-v1.0; read once as retention_days = 7
+    pub autoclean_7d: Option<bool>, // pre-v0.10; read once as retention_days = 7
     // Days of unpinned history to keep (0 = no time limit): 0 / 1 / 7 / 30 / 90.
     pub retention_days: Option<u32>,
     pub launch_at_login: Option<bool>,
@@ -159,7 +159,7 @@ pub fn default_path() -> PathBuf {
     PathBuf::from(home).join(".config/clipsync/config.json")
 }
 
-/// Days of history to keep, honouring the pre-v1.0 7-day toggle.
+/// Days of history to keep, honouring the pre-v0.10 7-day toggle.
 pub fn retention_days(f: &FileConfig) -> u32 {
     f.retention_days.unwrap_or(if f.autoclean_7d == Some(true) { 7 } else { 0 })
 }

@@ -93,12 +93,12 @@ const sweepInterval = 10 * time.Minute
 // a fresh cursor (safe fallback: peers dedup on event_id anyway).
 const maxEventIdLog = 4096
 
-// ---- Event ring + clip_chunk (protocol 2, v1.0 reliable delivery) ----
+// ---- Event ring + clip_chunk (protocol 2, v0.10 reliable delivery) ----
 
 // protoReliable is the hello `proto` from which a client gets the protocol-2 behaviour: the join
 // replays every ring event after its persisted cursor, the stash/chunk replay skips the sets it
 // already holds (have_sets) and runs WHILE its uplink is read, and it may use fetch / clip_chunk.
-// Lower (older clients, which send no proto) get the exact pre-v1.0 join.
+// Lower (older clients, which send no proto) get the exact pre-v0.10 join.
 const protoReliable = 2
 
 // The ring keeps the room's accepted clip events, oldest first. ★ The live fanout stays lossy (a
@@ -311,7 +311,7 @@ type hello struct {
 	Epoch      uint32   `json:"epoch"`
 	LastCursor uint64   `json:"last_cursor"`
 	PrevIDs    []string `json:"prev_ids"`  // legacy identities (e.g. blake3(label) pre-UUID) accepted as owner
-	Proto      int      `json:"proto"`     // 0 on clients older than v1.0 (see protoReliable)
+	Proto      int      `json:"proto"`     // 0 on clients older than v0.10 (see protoReliable)
 	HaveSets   []string `json:"have_sets"` // chunk-set ids the client already holds in full (proto >= 2)
 }
 

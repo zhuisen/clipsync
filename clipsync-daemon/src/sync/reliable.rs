@@ -1,4 +1,4 @@
-//! Protocol 2 (v1.0): gap detection + fetch, and large images as clip_chunk streams.
+//! Protocol 2 (v0.10): gap detection + fetch, and large images as clip_chunk streams.
 //!
 //! ★ The relay's live fanout stays LOSSY on purpose (a slow device must never pace the room).
 //! What makes that safe is this module: every connection sees every cursor in order (the relay
@@ -96,7 +96,7 @@ pub(super) struct Reliable {
     pub(super) clip_fetch_req: VecDeque<String>,
     /// The one clip_fetch outstanding: (id, sent_ms). The next waits for it.
     pub(super) clip_fetch_inflight: Option<(String, u64)>,
-    /// Devices last seen on a pre-v1.0 protocol (see on_devices), persisted at `legacy_path`.
+    /// Devices last seen on a pre-v0.10 protocol (see on_devices), persisted at `legacy_path`.
     pub(super) legacy: std::collections::BTreeSet<String>,
     pub(super) legacy_path: Option<std::path::PathBuf>,
     /// Set when the group key changed; the session loop updates its EngineConfig copy.
@@ -194,7 +194,7 @@ fn request_fetch(rel: &mut Reliable, after: u64) {
 }
 
 /// ★ The relay's roster is memory-only: after a relay restart (every deploy) an offline
-/// pre-v1.0 device is simply absent, and would silently get image references it cannot read.
+/// pre-v0.10 device is simply absent, and would silently get image references it cannot read.
 /// So every device ever seen on an old protocol is remembered (legacy_peers.json) until it shows up
 /// on protocol 2, and chunking stays off while any is left.
 pub(super) fn on_devices(st: &mut State, list: &[DeviceInfo]) {

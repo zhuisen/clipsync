@@ -1,4 +1,4 @@
-//! What never leaves this device (v1.0): copies from ignored apps, text matching an ignore
+//! What never leaves this device (v0.10): copies from ignored apps, text matching an ignore
 //! pattern, text that looks like a credential, and — unless the user turns it on — items that
 //! arrived through Apple's Universal Clipboard.
 //!

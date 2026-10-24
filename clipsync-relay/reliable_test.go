@@ -1,6 +1,6 @@
 package main
 
-// Protocol 2 (v1.0 reliable delivery): the event ring, fetch, have_sets, clip_chunk, and the
+// Protocol 2 (v0.10 reliable delivery): the event ring, fetch, have_sets, clip_chunk, and the
 // replay that runs next to the read loop. Real WebSocket where the property lives in serve()'s
 // frame order; direct calls where it lives in one helper.
 
@@ -109,7 +109,7 @@ func TestRingResumeFromCursor(t *testing.T) {
 	}
 }
 
-// Older clients send no proto and must see the pre-v1.0 join unchanged: the newest event only,
+// Older clients send no proto and must see the pre-v0.10 join unchanged: the newest event only,
 // and only if it is newer than their cursor.
 func TestLegacyHelloGetsOnlyNewestEvent(t *testing.T) {
 	h, url := startPresenceRelay(t)
@@ -304,7 +304,7 @@ func TestClipChunkForwardFetchAndNeverPushedOnJoin(t *testing.T) {
 			break // timeout: nothing more for the legacy peer
 		}
 		if mt == websocket.BinaryMessage && raw[0] == clipChunkBinVer {
-			t.Fatal("a clip chunk reached a pre-v1.0 peer, which would read it as a stash chunk")
+			t.Fatal("a clip chunk reached a pre-v0.10 peer, which would read it as a stash chunk")
 		}
 	}
 

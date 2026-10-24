@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Protocol 2 (v1.0) end-to-end: one relay + mock daemons, plus one daemon built from the last
-# pre-v1.0 tag to prove a mixed room still works.
+# Protocol 2 (v0.10) end-to-end: one relay + mock daemons, plus one daemon built from the last
+# pre-v0.10 tag to prove a mixed room still works.
 #   T1 offline catch-up: a device that was off gets EVERY missed clip on rejoin (event ring)
 #   T2 relay restart: the newest clip still reaches a device whose cursor predates the restart
 #   T3 large image: streamed as clip chunks, arrives byte-identical, the event itself is small
@@ -114,10 +114,10 @@ start_daemon C 7103 "$LEGACY"
 wait_for 15 connected C 1 || abort "旧版 C 没连上" "$RELAY_LOG" "$WORK/C.log"
 sleep 6 # roster resync: A learns C is proto 0
 ctl 7101 COPY "to-legacy" >/dev/null
-wait_for 10 reads 7103 "to-legacy" && ok "v1.0 -> $LEGACY_TAG text" || bad "C reads $(ctl 7103 READ)"
+wait_for 10 reads 7103 "to-legacy" && ok "v0.10 -> $LEGACY_TAG text" || bad "C reads $(ctl 7103 READ)"
 sleep 3.5 # outside the 3s local-copy grace window
 ctl 7103 COPY "from-legacy" >/dev/null
-wait_for 10 reads 7101 "from-legacy" && ok "$LEGACY_TAG -> v1.0 text" || bad "A reads $(ctl 7101 READ)"
+wait_for 10 reads 7101 "from-legacy" && ok "$LEGACY_TAG -> v0.10 text" || bad "A reads $(ctl 7101 READ)"
 sleep 3.5
 # a second, different large image
 python3 - "$WORK/big2.png" <<'PY'
