@@ -145,7 +145,11 @@ pub(crate) fn main() {
             Some(format!("密钥仍保存在 config.json：系统钥匙串不可用（{e}）"))
         }
     };
-    let file = secrets::load_config(&cfg_path, store.as_ref());
+    let (file, read_err) = secrets::load_config_checked(&cfg_path, store.as_ref());
+    if let Some(e) = &read_err {
+        tracing::warn!("{e}");
+    }
+    let secret_warning = secret_warning.or(read_err);
     // SQLite since v1.0; the first load imports history.json and renames it to .bak.
     let history_path = cfg_path.with_file_name("history.db");
     // Harden existing files at startup, not only on write: a config.json created before this

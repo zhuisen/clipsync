@@ -140,7 +140,7 @@ var maxClipBytesPerAccount = 48 << 20
 // small. The relay keeps the LATEST message per (kind, sender) and hands them to every protocol-2
 // joiner, so a device that was offline during a key rotation still finds its wrapped key. Lost on
 // a relay restart — the devices re-announce and re-wrap on their own (see membership.rs).
-const maxCtlEntriesPerAccount = 128
+const maxCtlEntriesPerAccount = 128 // new ids only; known ids add at most 3 each (announce, rekey, rewrap)
 const maxCtlFrameBytes = 32 << 10
 
 // ctlTTLMs: a stored control message expires after this long. A device offline for longer than
@@ -151,6 +151,7 @@ const ctlTTLMs = 7 * 24 * 60 * 60 * 1000
 type ctlEntry struct {
 	frame []byte
 	ms    int64
+	seq   uint64 // relay arrival order: replays and live forwards follow it
 }
 
 // sweepCtlLocked drops expired control messages. Caller holds acc.mu.
@@ -158,6 +159,19 @@ func (acc *account) sweepCtlLocked(now int64) {
 	for k, e := range acc.ctl {
 		if now-e.ms > ctlTTLMs {
 			delete(acc.ctl, k)
+		}
+	}
+	// An id stays bound only while it has a stored message: this keeps ctlKeys (and the 3 entries
+	// a known id may add past the quota) bounded by the quota itself.
+	live := map[string]bool{}
+	for k := range acc.ctl {
+		if i := strings.IndexByte(k, '/'); i >= 0 {
+			live[k[i+1:]] = true
+		}
+	}
+	for id := range acc.ctlKeys {
+		if !live[id] {
+			delete(acc.ctlKeys, id)
 		}
 	}
 }
@@ -643,6 +657,7 @@ type account struct {
 	clipOwner   map[string]string
 	ctl         map[string]ctlEntry // kind + "/" + sender -> the latest control message
 	ctlKeys     map[string]string   // device_id -> ed25519 public key (hex) from its first stored announce
+	ctlSeq      uint64              // last ctl sequence number handed out
 	conns       map[*conn]bool
 	stash       map[string]json.RawMessage // id -> encrypted StashEnvelope (whole-item, legacy)
 	stashBytes  int                        // aggregate bytes of stash (quota accounting)
@@ -1226,12 +1241,16 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		for k := range acc.ctl {
 			keys = append(keys, k)
 		}
+		// Announces first (a rotation is only accepted from a signer the device already trusts),
+		// then in arrival order — the order every live device saw them in. A removed device can
+		// only react to its removal AFTER the rotation that removed it, so arrival order puts the
+		// legitimate rotation first for a device that missed both (review 2026-10-24).
 		sort.Slice(keys, func(i, j int) bool {
 			ai, aj := strings.HasPrefix(keys[i], "announce/"), strings.HasPrefix(keys[j], "announce/")
 			if ai != aj {
 				return ai
 			}
-			return keys[i] < keys[j]
+			return acc.ctl[keys[i]].seq < acc.ctl[keys[j]].seq
 		})
 		for _, k := range keys {
 			ctlReplay = append(ctlReplay, acc.ctl[k].frame)
@@ -1665,7 +1684,7 @@ func (h *hub) handleCtl(acc *account, c *conn, accName string, raw json.RawMessa
 		return
 	}
 	denied := mustJSON(map[string]any{"type": "error", "message": "ctl denied"})
-	if (meta.Kind != "announce" && meta.Kind != "rekey") || !c.owns(meta.From) {
+	if (meta.Kind != "announce" && meta.Kind != "rekey" && meta.Kind != "rewrap") || !c.owns(meta.From) {
 		deliver(c, denied)
 		return
 	}
@@ -1681,7 +1700,6 @@ func (h *hub) handleCtl(acc *account, c *conn, accName string, raw json.RawMessa
 		deliver(c, denied)
 		return
 	}
-	frame := mustJSON(map[string]any{"type": "ctl", "ctl": raw})
 	key := meta.Kind + "/" + meta.From
 	acc.mu.Lock()
 	bound, known := acc.ctlKeys[meta.From]
@@ -1695,7 +1713,10 @@ func (h *hub) handleCtl(acc *account, c *conn, accName string, raw json.RawMessa
 		deliver(c, denied)
 		return
 	}
-	if _, exists := acc.ctl[key]; !exists && len(acc.ctl) >= maxCtlEntriesPerAccount {
+	// The quota only limits NEW ids (an announce from a device not bound yet): a device that is
+	// already known can always replace its own (at most three) entries, so a token holder that
+	// floods fresh ids cannot stop a member's rotation from being stored.
+	if _, exists := acc.ctl[key]; !exists && !known && len(acc.ctl) >= maxCtlEntriesPerAccount {
 		acc.mu.Unlock()
 		deliver(c, mustJSON(map[string]any{"type": "error", "message": "ctl quota exceeded"}))
 		return
@@ -1703,25 +1724,19 @@ func (h *hub) handleCtl(acc *account, c *conn, accName string, raw json.RawMessa
 	if !known {
 		acc.ctlKeys[meta.From] = ann.EdPub
 	}
-	acc.ctl[key] = ctlEntry{frame: frame, ms: nowMs()}
-	conns := make([]*conn, 0, len(acc.conns))
+	acc.ctlSeq++
+	frame := mustJSON(map[string]any{"type": "ctl", "seq": acc.ctlSeq, "ctl": raw})
+	acc.ctl[key] = ctlEntry{frame: frame, ms: nowMs(), seq: acc.ctlSeq}
+	// Forward now, under acc.mu, without blocking: every peer gets control messages in arrival
+	// order. A peer whose queue is full is torn down; the stored message replays on reconnect.
 	for cc := range acc.conns {
-		if cc != c && cc.proto >= protoReliable {
-			conns = append(conns, cc)
+		if cc != c && cc.proto >= protoReliable && !cc.enqueue(outMsg{data: frame}, 0) {
+			log.Printf("ctl DROPPED kind=%s device=%s (conn torn down)", meta.Kind, cc.deviceID)
+			cc.teardown()
 		}
 	}
 	acc.mu.Unlock()
 	log.Printf("ctl account=%s kind=%s from=%s len=%d", accName, meta.Kind, meta.From, len(raw))
-	// Off the sender's read loop: deliver may wait up to deliverWait per peer. A peer that cannot
-	// take it is torn down; the stored message reaches it on reconnect.
-	go func() {
-		for _, cc := range conns {
-			if !deliver(cc, frame) {
-				log.Printf("ctl DROPPED kind=%s device=%s (conn torn down)", meta.Kind, cc.deviceID)
-				cc.teardown()
-			}
-		}
-	}()
 }
 
 // handleClipChunk stores and forwards one clip_chunk frame. Forwarded lossily (a receiver that

@@ -507,3 +507,73 @@ func TestCtlReplayAnnouncesFirst(t *testing.T) {
 		t.Fatalf("ctl replay order %v, want [announce rekey]", kinds)
 	}
 }
+
+// ★ Stored control messages replay in ARRIVAL order (announces first): a device that missed a
+// rotation and the removed device's reaction to it sees the rotation first (review 2026-10-24).
+// Here the later-arriving rotation's sender id sorts first, so key order would get it wrong.
+func TestCtlReplayFollowsArrivalOrder(t *testing.T) {
+	_, url := startPresenceRelay(t)
+	pubA, privA, _ := ed25519.GenerateKey(nil)
+	pubB, privB, _ := ed25519.GenerateKey(nil)
+	idLow, idHigh := strings.Repeat("1", 32), strings.Repeat("9", 32)
+	hi := joinProto(t, url, idHigh, protoReliable, 0, nil)
+	readUntil(t, hi, "replay_complete", 5*time.Second)
+	lo := joinProto(t, url, idLow, protoReliable, 0, nil)
+	readUntil(t, lo, "replay_complete", 5*time.Second)
+	_ = hi.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privA, "announce", idHigh, announceBody(idHigh, pubA, 1))})
+	_ = lo.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privB, "announce", idLow, announceBody(idLow, pubB, 1))})
+	time.Sleep(100 * time.Millisecond)
+	_ = hi.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privA, "rekey", idHigh, `{"first":1}`)})
+	time.Sleep(100 * time.Millisecond)
+	_ = lo.WriteJSON(map[string]any{"type": "ctl", "ctl": signedCtl(privB, "rewrap", idLow, `{"second":1}`)})
+	time.Sleep(200 * time.Millisecond)
+	late := joinProto(t, url, presenceDevA, protoReliable, 0, nil)
+	var order []string
+	for _, f := range readUntil(t, late, "sync_complete", 5*time.Second) {
+		if f.Type == "ctl" {
+			var m struct {
+				Ctl struct {
+					Kind string `json:"kind"`
+					From string `json:"from"`
+				} `json:"ctl"`
+			}
+			_ = json.Unmarshal(f.raw, &m)
+			order = append(order, m.Ctl.Kind+"/"+m.Ctl.From[:1])
+		}
+	}
+	want := []string{"announce/9", "announce/1", "rekey/9", "rewrap/1"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("replay order %v, want %v", order, want)
+	}
+}
+
+// ★ The ctl quota limits NEW ids only: flooding fresh announces cannot stop a known device from
+// storing its rotation.
+func TestCtlQuotaNeverBlocksAKnownDevice(t *testing.T) {
+	h := newHub("")
+	acc := h.account("q")
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	known := strings.Repeat("a", 32)
+	kc := newTestConn(1024)
+	kc.deviceID = known
+	raw := func(m map[string]any) json.RawMessage { b, _ := json.Marshal(m); return b }
+	h.handleCtl(acc, kc, "q", raw(signedCtl(priv, "announce", known, announceBody(known, pub, 1))))
+	for i := 0; len(acc.ctl) < maxCtlEntriesPerAccount; i++ {
+		id := fmt.Sprintf("%032x", i+1)
+		fp, fpriv, _ := ed25519.GenerateKey(nil)
+		fc := newTestConn(1024)
+		fc.deviceID = id
+		h.handleCtl(acc, fc, "q", raw(signedCtl(fpriv, "announce", id, announceBody(id, fp, 1))))
+	}
+	h.handleCtl(acc, kc, "q", raw(signedCtl(priv, "rekey", known, `{"r":1}`)))
+	if _, ok := acc.ctl["rekey/"+known]; !ok {
+		t.Fatal("a known device's rotation was refused by the quota")
+	}
+	nc := newTestConn(1024)
+	nc.deviceID = strings.Repeat("f", 32)
+	np, npriv, _ := ed25519.GenerateKey(nil)
+	h.handleCtl(acc, nc, "q", raw(signedCtl(npriv, "announce", nc.deviceID, announceBody(nc.deviceID, np, 1))))
+	if _, ok := acc.ctl["announce/"+nc.deviceID]; ok {
+		t.Fatal("a new id must still be refused past the quota")
+	}
+}

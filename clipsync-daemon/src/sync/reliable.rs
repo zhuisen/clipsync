@@ -98,6 +98,9 @@ pub(super) struct Reliable {
     pub(super) clip_fetch_inflight: Option<(String, u64)>,
     /// Device keys + membership (None when the device seed is unavailable).
     pub(super) member: Option<MemberState>,
+    /// This session's barrier is done: control messages apply as they come (before that they
+    /// are batched and applied in the relay's arrival order).
+    pub(super) ctl_ready: bool,
     /// Control messages (announce / rekey) waiting for the writer.
     pub(super) pending_ctl: VecDeque<crate::membership::Ctl>,
     /// Set when the group key changed; the session loop updates its EngineConfig copy.

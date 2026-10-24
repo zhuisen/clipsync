@@ -727,8 +727,13 @@ pub enum ServerMsg {
     /// oldest cursor the ring still holds.
     #[serde(rename = "fetch_done")]
     FetchDone { after: u64, head: u64, first: u64 },
+    /// `seq`: the relay's arrival order (replays are applied in it).
     #[serde(rename = "ctl")]
-    Ctl { ctl: crate::membership::Ctl },
+    Ctl {
+        ctl: crate::membership::Ctl,
+        #[serde(default)]
+        seq: u64,
+    },
     #[serde(rename = "error")]
     Error { message: String },
     #[serde(rename = "stash_item")]

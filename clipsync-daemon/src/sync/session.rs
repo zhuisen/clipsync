@@ -348,11 +348,25 @@ pub async fn run(
     };
 
     st.rel.saved_cursor = st.last_cursor;
+    let mut reconciled_epoch = None;
     if let Some(seed) = &config.device_seed {
         let path = config.watermark_path.with_file_name("members.json");
-        st.rel.member = Some(MemberState::new(seed, path, config.group_key, config.key_sink.clone()));
+        let mut ms = MemberState::new(seed, path, config.group_key, config.key_sink.clone());
+        reconciled_epoch = ms.reconcile(config.epoch);
+        if ms.m.removed_at.is_some() {
+            if let Some(f) = &flags {
+                f.removed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        st.rel.member = Some(ms);
     }
     let mut config = config;
+    if let Some(e) = reconciled_epoch {
+        // members.json proved the config lost the epoch of a rotation we did persist.
+        config.epoch = e;
+        st.epoch = e;
+        st.wm_dirty = true;
+    }
     let change_notifier = clipboard.change_notifier();
     let mut cmd_rx = cmd_rx;
     let wm_path = config.watermark_path.clone();
@@ -409,6 +423,7 @@ pub async fn run(
         // (docs/review_sync_health_20260923.md, problem 5). The barrier handlers own that.
         st.syncing = false; // clear any stuck catch-up flag from a session that dropped mid-barrier
         st.pending_barrier.clear(); // barrier-racing events from the dead session get re-delivered
+        st.rel.ctl_ready = false; // control messages wait for this session's barrier (members.rs)
 
         // Dedicated writer task owns the SplitSink; clip/ping/stash enqueue frames on a
         // BOUNDED channel (never unbounded -> no OOM under a burst of large uploads). A
@@ -850,6 +865,7 @@ pub(super) fn handle_server(
                 st.last_cursor = st.last_cursor.max(cursor);
             }
             on_sync_complete(st, cursor);
+            flush_ctl_batch(st, flags);
             queue_announce(st);
         }
         ServerMsg::Ack { event_id, cursor } => {
@@ -865,7 +881,7 @@ pub(super) fn handle_server(
         ServerMsg::ClipGone { id } => on_clip_gone(st, &id),
         ServerMsg::ClipBusy { id } => on_clip_busy(st, &id),
         ServerMsg::FetchDone { after, head, first } => on_fetch_done(st, after, head, first),
-        ServerMsg::Ctl { ctl } => on_ctl(st, flags, &ctl),
+        ServerMsg::Ctl { ctl, seq } => on_ctl(st, flags, &ctl, seq),
         ServerMsg::Error { message } => warn!("relay error: {message}"),
         ServerMsg::Event { cursor, event } => {
             note_rx(st, cursor);

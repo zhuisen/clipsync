@@ -137,16 +137,32 @@ pub fn platform_store(cfg_path: &Path) -> Box<dyn SecretStore> {
 /// `secret_ref` instead of the values. A file that still holds them (not yet migrated, or a
 /// store that failed) is returned as is.
 pub fn load_config(path: &Path, store: &dyn SecretStore) -> crate::config::FileConfig {
-    let mut f = crate::config::load(path);
-    if let Some(r) = f.secret_ref.clone() {
-        if f.token.is_none() {
-            f.token = store.get(&token_key(&r)).ok().flatten();
-        }
-        if f.group_key.is_none() {
-            f.group_key = store.get(&gk_key(&r)).ok().flatten();
-        }
+    let (f, err) = load_config_checked(path, store);
+    if let Some(e) = err {
+        tracing::warn!("{e}");
     }
     f
+}
+
+/// `load_config`, plus why a value could not be read. ★ A locked keychain or a denied prompt is
+/// NOT "no value": collapsing the two would show a paired device as unpaired and invite a
+/// needless re-pair. Only a missing entry reads as absent.
+pub fn load_config_checked(path: &Path, store: &dyn SecretStore) -> (crate::config::FileConfig, Option<String>) {
+    let mut f = crate::config::load(path);
+    let mut err = None;
+    if let Some(r) = f.secret_ref.clone() {
+        for (field, key) in [("token", token_key(&r)), ("group_key", gk_key(&r))] {
+            let slot = if field == "token" { &mut f.token } else { &mut f.group_key };
+            if slot.is_some() {
+                continue;
+            }
+            match store.get(&key) {
+                Ok(v) => *slot = v,
+                Err(e) => err = Some(format!("系统钥匙串读取失败（{field}）：{e}")),
+            }
+        }
+    }
+    (f, err)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -168,7 +184,16 @@ pub fn migrate_to_store(path: &Path, store: &dyn SecretStore) -> Result<Migratio
     if token.is_none() && gk.is_none() {
         return Ok(Migration::NotNeeded);
     }
-    let r = f.secret_ref.clone().unwrap_or_else(|| crate::model::to_hex(&crate::crypto::random_bytes::<16>()));
+    let r = match f.secret_ref.clone() {
+        Some(r) => r,
+        None => {
+            // Persist the handle BEFORE writing to the store: a failed attempt then retries under
+            // the same names instead of leaving orphaned copies under a new random one each launch.
+            let r = crate::model::to_hex(&crate::crypto::random_bytes::<16>());
+            crate::config::merge_save(path, &serde_json::json!({ "secret_ref": r })).map_err(|e| e.to_string())?;
+            r
+        }
+    };
     let pairs: Vec<(String, String)> = [(token_key(&r), token), (gk_key(&r), gk)]
         .into_iter()
         .filter_map(|(k, v)| v.map(|v| (k, v)))
@@ -200,6 +225,11 @@ pub fn set_group_key(path: &Path, store: &dyn SecretStore, gk_hex: &str) -> Resu
             store.set(&gk_key(&r), gk_hex)?;
             if store.get(&gk_key(&r))?.as_deref() != Some(gk_hex) {
                 return Err("钥匙串读回校验失败（group_key）".into());
+            }
+            // A plaintext copy still in the file (a re-pair whose migration has not run yet)
+            // would win over the store on the next load: keep it equal.
+            if f.group_key.is_some() {
+                crate::config::merge_save(path, &serde_json::json!({ "group_key": gk_hex })).map_err(|e| e.to_string())?;
             }
             Ok(())
         }
@@ -319,5 +349,47 @@ mod tests {
         assert_eq!(KeyringStore.get(&k).unwrap().as_deref(), Some("value"));
         KeyringStore.delete(&k).unwrap();
         assert_eq!(KeyringStore.get(&k).unwrap(), None);
+    }
+
+    /// ★ A keychain that cannot be read (locked, prompt denied) is not "no value": the caller
+    /// gets the reason, so a paired device is not shown as unpaired.
+    #[test]
+    fn keychain_read_error_is_not_absence() {
+        let p = tmp_cfg(serde_json::json!({"relay":"wss://r","account":"me","token":"tok","group_key":"cd".repeat(32)}));
+        let store = MemStore::default();
+        migrate_to_store(&p, &store).unwrap();
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (f, err) = load_config_checked(&p, &store);
+        assert!(f.group_key.is_none());
+        assert!(err.is_some(), "the read failure must be reported");
+        store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(load_config_checked(&p, &store).1.is_none());
+    }
+
+    /// A rotation must not be undone on the next load by a plaintext copy left in the file (a
+    /// re-pair whose migration has not run yet).
+    #[test]
+    fn rotation_updates_a_leftover_plaintext_key() {
+        let p = tmp_cfg(serde_json::json!({"relay":"wss://r","account":"me","token":"tok","group_key":"ab".repeat(32)}));
+        let store = MemStore::default();
+        migrate_to_store(&p, &store).unwrap();
+        crate::config::merge_save(&p, &serde_json::json!({"group_key": "ee".repeat(32)})).unwrap(); // re-pair wrote plaintext
+        set_group_key(&p, &store, &"ff".repeat(32)).unwrap();
+        assert_eq!(load_config(&p, &store).group_key, Some("ff".repeat(32)));
+    }
+
+    /// A failed migration retries under the SAME handle — no orphaned keychain copies per launch.
+    #[test]
+    fn failed_migration_keeps_one_handle() {
+        let p = tmp_cfg(serde_json::json!({"relay":"wss://r","account":"me","token":"tok","group_key":"ab".repeat(32)}));
+        let store = MemStore::default();
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(migrate_to_store(&p, &store).is_err());
+        let r1 = crate::config::load(&p).secret_ref;
+        assert!(migrate_to_store(&p, &store).is_err());
+        assert!(r1.is_some());
+        assert_eq!(crate::config::load(&p).secret_ref, r1);
+        let raw = std::fs::read_to_string(&p).unwrap();
+        assert!(raw.contains(&"ab".repeat(32)), "the key stays in the file until the store has it");
     }
 }

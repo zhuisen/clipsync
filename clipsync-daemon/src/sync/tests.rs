@@ -2149,3 +2149,74 @@ fn rekey_before_its_signers_announce_is_retried() {
     assert_eq!(st.rel.member.as_ref().unwrap().gk, new_gk);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Membership fixtures for engine-level tests: our state as a member, plus other devices'
+/// memberships that know us.
+fn member_room(gk: [u8; 32], others: &[u8]) -> (State, crate::platform::mock::MockClipboard, Option<History>, std::path::PathBuf, Vec<(String, crate::membership::DeviceKeys, crate::membership::Membership)>) {
+    use crate::membership::{DeviceKeys, Membership};
+    let mut st = test_state(gk, [2u8; 16]);
+    st.epoch = 1;
+    let clip = crate::platform::mock::MockClipboard::new();
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    let dir = std::env::temp_dir().join(format!("clipsync-room-{}-{}", now_ms(), others.len()));
+    std::fs::create_dir_all(&dir).unwrap();
+    st.rel.member = Some(MemberState::new(&[1u8; 32], dir.join("members.json"), gk, None));
+    st.rel.relay_fetch = true;
+    st.rel.ctl_ready = true;
+    let my_id = st.device_hex.clone();
+    let mut devs: Vec<(String, DeviceKeys, Membership)> = others.iter().map(|n| (to_hex(&[*n; 16]), DeviceKeys::from_seed(&[*n; 32]), Membership::default())).collect();
+    let mut anns = vec![{ let ms = st.rel.member.as_mut().unwrap(); ms.m.announce(&ms.keys, &my_id, 1, &gk) }];
+    for (id, k, m) in devs.iter_mut() {
+        anns.push(m.announce(k, id, 1, &gk));
+    }
+    for a in &anns {
+        { let ms = st.rel.member.as_mut().unwrap(); let keys = DeviceKeys::from_seed(&[1u8; 32]); ms.m.handle(a, &keys, &my_id, 1, &gk); }
+        for (id, k, m) in devs.iter_mut() {
+            m.handle(a, k, id, 1, &gk);
+        }
+    }
+    (st, clip, history, dir, devs)
+}
+
+fn ctl_frame(ctl: &crate::membership::Ctl, seq: u64) -> String {
+    serde_json::json!({"type":"ctl","seq":seq,"ctl":ctl}).to_string()
+}
+
+/// ★ Replayed control messages are applied in the relay's arrival order, not the order they
+/// happen to come in: a device that missed A's removal of D, then gets D's forged rotation
+/// replayed BEFORE A's, still ends on A's key.
+#[test]
+fn barrier_applies_ctl_in_arrival_order() {
+    let gk = [40u8; 32];
+    let (mut st, clip, history, dir, mut devs) = member_room(gk, &[0x0a, 0x0d]);
+    let (a_id, d_id) = (devs[0].0.clone(), devs[1].0.clone());
+    let s_a = { let (id, k, m) = &mut devs[0]; m.remove(&d_id, k, id, 1).unwrap() };
+    let s_d = { let (id, k, m) = &mut devs[1]; m.remove(&a_id, k, id, 1).unwrap() };
+    handle_server(r#"{"type":"sync_begin","base_cursor":1,"features":["fetch","clip_chunk"]}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(&ctl_frame(&s_d.0, 9), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(&ctl_frame(&s_a.0, 4), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(r#"{"type":"sync_complete","cursor":1}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.epoch, 2);
+    assert_eq!(st.rel.member.as_ref().unwrap().gk, s_a.1, "A's rotation (earlier arrival) wins");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ★ members.json first, then the key store; if the key store fails, nothing switches and
+/// members.json is back to where it was.
+#[test]
+fn failed_key_store_write_leaves_no_half_rotation() {
+    let gk = [41u8; 32];
+    let (mut st, clip, history, dir, mut devs) = member_room(gk, &[0x0a, 0x0c]);
+    let c_id = devs[1].0.clone();
+    st.rel.member.as_mut().unwrap().sink = Some(Arc::new(|_: &[u8; 32], _: u32| Err("keychain locked".to_string())));
+    assert!(remove_device(&mut st, &c_id, &[]).is_err());
+    assert_eq!(st.epoch, 1);
+    let on_disk = crate::membership::Membership::load(&dir.join("members.json"));
+    assert!(on_disk.commit.is_none() && on_disk.epoch != 2, "members.json must not keep the rotation whose key was never stored");
+    // the same for a rotation received from another device
+    let (rot, _, _, _) = { let (id, k, m) = &mut devs[0]; m.remove(&c_id, k, id, 1).unwrap() };
+    handle_server(&ctl_frame(&rot, 1), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.epoch, 1, "not persisted = not switched");
+    assert_eq!(crate::membership::Membership::load(&dir.join("members.json")).epoch, st.rel.member.as_ref().unwrap().m.epoch);
+    let _ = std::fs::remove_dir_all(&dir);
+}
