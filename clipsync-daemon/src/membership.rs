@@ -183,6 +183,10 @@ pub struct Membership {
     /// the current rotation so a restarted relay can check the author's signature.
     #[serde(default)]
     pub announces: BTreeMap<String, Ctl>,
+    /// The device this state belongs to: a device that changed identity (paired again) starts
+    /// from a fresh state instead of inheriting a removal.
+    #[serde(default)]
+    pub me: Option<String>,
 }
 
 fn sig_input(kind: &str, from: &str, body: &str) -> Vec<u8> {
@@ -383,6 +387,7 @@ impl Membership {
 
     /// Our own announce for this session.
     pub fn announce(&mut self, keys: &DeviceKeys, my_id: &str, epoch: u32, gk: &[u8; 32]) -> Ctl {
+        self.me = Some(my_id.to_string());
         self.trusted.insert(my_id.into(), Peer { ed_pub: to_hex(&keys.ed_pub), x_pub: to_hex(&keys.x_pub) });
         let body = serde_json::to_string(&Announce {
             device_id: my_id.into(),
@@ -526,6 +531,29 @@ impl Membership {
         next.stmt = Some(ctl.clone());
         Ok(Prepared { ctl, gk, epoch, unreachable, next })
     }
+}
+
+/// Pairing again after this device was removed: its old id stays removed everywhere (a tombstone
+/// is permanent), so it joins under a NEW identity. Returns the config patch for that (a new
+/// device_uuid, the old one remembered in prev_device_uuids) and sets members.json aside, or
+/// None when the device was not removed.
+pub fn identity_patch_for_repair(cfg_path: &Path) -> Option<serde_json::Value> {
+    let members = cfg_path.with_file_name("members.json");
+    if Membership::load(&members).removed_at.is_none() {
+        return None;
+    }
+    let cfg = crate::config::load(cfg_path);
+    let mut prev = cfg.prev_device_uuids.clone().unwrap_or_default();
+    if let Some(old) = cfg.device_uuid.clone() {
+        prev.retain(|p| *p != old);
+        prev.insert(0, old);
+    }
+    prev.truncate(crate::config::MAX_PREV_DEVICE_UUIDS);
+    let _ = std::fs::rename(&members, members.with_extension(format!("json.removed-{}", crate::model::now_ms())));
+    Some(serde_json::json!({
+        "device_uuid": to_hex(&crypto::random_bytes::<16>()),
+        "prev_device_uuids": prev,
+    }))
 }
 
 #[cfg(test)]
@@ -823,5 +851,22 @@ mod tests {
         assert!(matches!(deliver(&mut m, &s_a), CtlOutcome::Rekeyed { .. }));
         assert_eq!(deliver(&mut m, &s_b), CtlOutcome::Nothing);
         assert_eq!(m.gk, k_a);
+    }
+
+    /// A removed device that pairs again gets a new identity (its old id stays removed).
+    #[test]
+    fn repair_after_removal_gets_a_new_identity() {
+        let dir = std::env::temp_dir().join(format!("clipsync-repair-{}", to_hex(&crypto::random_bytes::<6>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, r#"{"device_uuid":"11111111111111111111111111111111"}"#).unwrap();
+        assert!(identity_patch_for_repair(&cfg).is_none(), "not removed: keep the identity");
+        let m = Membership { removed_at: Some(3), ..Default::default() };
+        m.save(&dir.join("members.json")).unwrap();
+        let patch = identity_patch_for_repair(&cfg).unwrap();
+        assert_ne!(patch["device_uuid"], "11111111111111111111111111111111");
+        assert_eq!(patch["prev_device_uuids"][0], "11111111111111111111111111111111");
+        assert!(!dir.join("members.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

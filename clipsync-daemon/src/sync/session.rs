@@ -351,7 +351,7 @@ pub async fn run(
     let mut reconciled_epoch = None;
     if let Some(seed) = &config.device_seed {
         let path = config.watermark_path.with_file_name("members.json");
-        let mut ms = MemberState::new(seed, path, config.group_key, config.key_sink.clone());
+        let mut ms = MemberState::new(seed, &st.device_hex, path, config.group_key, config.key_sink.clone());
         reconciled_epoch = ms.reconcile(config.epoch);
         if ms.m.removed_at.is_some() {
             if let Some(f) = &flags {

@@ -2102,7 +2102,7 @@ fn legacy_peer_is_remembered_across_relay_restart() {
     let (mut st, _clip, _h) = reliable_recv([26u8; 32], 1);
     let dir = std::env::temp_dir().join(format!("clipsync-legacy-{}", now_ms()));
     std::fs::create_dir_all(&dir).unwrap();
-    st.rel.member = Some(MemberState::new(&[9u8; 32], dir.join("members.json"), [26u8; 32], None));
+    st.rel.member = Some(MemberState::new(&[9u8; 32], &st.device_hex.clone(), dir.join("members.json"), [26u8; 32], None));
     let big = CLIP_CHUNK_THRESHOLD + 1;
     let peer = |id: &str, proto: u8| DeviceInfo { device_id: id.into(), label: id.into(), online: true, last_seen: 1, proto };
     on_devices(&mut st, &[peer("new", 2), peer("old", 0)]);
@@ -2126,7 +2126,7 @@ fn member_room(gk: [u8; 32], others: &[u8]) -> (State, crate::platform::mock::Mo
     let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
     let dir = std::env::temp_dir().join(format!("clipsync-room-{}-{}", now_ms(), crate::model::to_hex(&crate::crypto::random_bytes::<4>())));
     std::fs::create_dir_all(&dir).unwrap();
-    st.rel.member = Some(MemberState::new(&[1u8; 32], dir.join("members.json"), gk, None));
+    st.rel.member = Some(MemberState::new(&[1u8; 32], &st.device_hex.clone(), dir.join("members.json"), gk, None));
     st.rel.relay_fetch = true;
     st.rel.ctl_ready = true;
     let my_id = st.device_hex.clone();
@@ -2231,5 +2231,21 @@ fn failed_key_store_write_leaves_no_half_rotation() {
     assert_eq!(st.epoch, 1, "not persisted = not switched");
     assert!(crate::membership::Membership::load(&dir.join("members.json")).commit.is_none());
     let _ = &mut devs;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ★ A device that paired again under a new identity (Android mints one on every pairing, the
+/// desktop when it was removed) does not inherit the old identity's removal.
+#[test]
+fn new_identity_does_not_inherit_a_removal() {
+    let dir = std::env::temp_dir().join(format!("clipsync-newid-{}", now_ms()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("members.json");
+    let old = crate::membership::Membership { removed_at: Some(4), me: Some("aa".repeat(16)), ..Default::default() };
+    old.save(&path).unwrap();
+    let ms = MemberState::new(&[1u8; 32], &"aa".repeat(16), path.clone(), [0u8; 32], None);
+    assert_eq!(ms.m.removed_at, Some(4), "same identity: still removed");
+    let ms = MemberState::new(&[1u8; 32], &"bb".repeat(16), path.clone(), [0u8; 32], None);
+    assert_eq!(ms.m.removed_at, None, "new identity: fresh state");
     let _ = std::fs::remove_dir_all(&dir);
 }

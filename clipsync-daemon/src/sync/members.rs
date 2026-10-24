@@ -45,10 +45,16 @@ pub(super) struct MemberState {
 }
 
 impl MemberState {
-    pub(super) fn new(seed: &[u8; 32], path: PathBuf, gk: [u8; 32], sink: Option<KeySink>) -> Self {
-        let (m, err) = crate::membership::load_checked(&path);
+    pub(super) fn new(seed: &[u8; 32], my_id: &str, path: PathBuf, gk: [u8; 32], sink: Option<KeySink>) -> Self {
+        let (mut m, err) = crate::membership::load_checked(&path);
         if let Some(e) = err {
             warn!("{e}; device trust is re-learned from the relay");
+        }
+        if m.me.as_deref().is_some_and(|me| me != my_id) {
+            // This device paired again under a new identity: the old state (perhaps a removal)
+            // belongs to the old id.
+            let _ = std::fs::rename(&path, path.with_extension(format!("json.old-id-{}", crate::model::now_ms())));
+            m = Membership::default();
         }
         Self { keys: DeviceKeys::from_seed(seed), m, path, gk, sink, pending_rekeys: Vec::new(), batch: Vec::new(), pending: None }
     }
