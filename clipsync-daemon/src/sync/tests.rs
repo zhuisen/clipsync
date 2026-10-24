@@ -843,7 +843,6 @@ fn test_cfg(account: &str, epoch: u32, gk: [u8; 32]) -> EngineConfig {
         device_uuid: [5u8; 16],
         prev_device_ids: Vec::new(),
         watermark_path: std::path::PathBuf::from("/tmp/clipsync-test-watermark.json"),
-        device_seed: None,
         key_sink: None,
     }
 }
@@ -2102,150 +2101,79 @@ fn legacy_peer_is_remembered_across_relay_restart() {
     let (mut st, _clip, _h) = reliable_recv([26u8; 32], 1);
     let dir = std::env::temp_dir().join(format!("clipsync-legacy-{}", now_ms()));
     std::fs::create_dir_all(&dir).unwrap();
-    st.rel.member = Some(MemberState::new(&[9u8; 32], &st.device_hex.clone(), dir.join("members.json"), [26u8; 32], None));
+    st.rel.legacy_path = Some(dir.join("legacy_peers.json"));
     let big = CLIP_CHUNK_THRESHOLD + 1;
     let peer = |id: &str, proto: u8| DeviceInfo { device_id: id.into(), label: id.into(), online: true, last_seen: 1, proto };
     on_devices(&mut st, &[peer("new", 2), peer("old", 0)]);
     assert!(!want_clip_chunks(&st, big));
     on_devices(&mut st, &[peer("new", 2)]); // relay restarted: "old" is just absent
     assert!(!want_clip_chunks(&st, big), "an absent legacy device must still force inline images");
-    let reloaded = crate::membership::Membership::load(&dir.join("members.json"));
-    assert!(reloaded.legacy.contains("old"), "remembered on disk too");
+    assert!(load_legacy(&dir.join("legacy_peers.json")).contains("old"), "remembered on disk too");
     on_devices(&mut st, &[peer("new", 2), peer("old", 2)]); // it upgraded
     assert!(want_clip_chunks(&st, big));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Membership fixtures for engine-level tests: our state as a member, plus other devices'
-/// memberships that know us (everyone announced to everyone at epoch 1).
-fn member_room(gk: [u8; 32], others: &[u8]) -> (State, crate::platform::mock::MockClipboard, Option<History>, std::path::PathBuf, Vec<(String, crate::membership::DeviceKeys, crate::membership::Membership)>, Vec<crate::membership::Ctl>) {
-    use crate::membership::{DeviceKeys, Membership};
-    let mut st = test_state(gk, [2u8; 16]);
-    st.epoch = 1;
-    let clip = crate::platform::mock::MockClipboard::new();
-    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
-    let dir = std::env::temp_dir().join(format!("clipsync-room-{}-{}", now_ms(), crate::model::to_hex(&crate::crypto::random_bytes::<4>())));
-    std::fs::create_dir_all(&dir).unwrap();
-    st.rel.member = Some(MemberState::new(&[1u8; 32], &st.device_hex.clone(), dir.join("members.json"), gk, None));
-    st.rel.relay_fetch = true;
-    st.rel.ctl_ready = true;
-    let my_id = st.device_hex.clone();
-    let mut devs: Vec<(String, DeviceKeys, Membership)> = others.iter().map(|n| (to_hex(&[*n; 16]), DeviceKeys::from_seed(&[*n; 32]), Membership::default())).collect();
-    let mut anns = vec![{ let ms = st.rel.member.as_mut().unwrap(); ms.m.announce(&ms.keys, &my_id, 1, &gk) }];
-    for (id, k, m) in devs.iter_mut() {
-        anns.push(m.announce(k, id, 1, &gk));
-    }
-    for (id, k, m) in devs.iter_mut() {
-        for a in &anns {
-            m.handle(a, k, id, 1, &gk);
+fn sink_into(log: Arc<Mutex<Vec<([u8; 32], u32)>>>, fail: bool) -> Option<KeySink> {
+    Some(Arc::new(move |gk: &[u8; 32], e: u32| {
+        if fail {
+            return Err("keychain locked".to_string());
         }
-    }
-    (st, clip, history, dir, devs, anns)
+        log.lock().unwrap().push((*gk, e));
+        Ok(())
+    }))
 }
 
-fn ctl_frame(ctl: &crate::membership::Ctl, seq: u64) -> String {
-    serde_json::json!({"type":"ctl","seq":seq,"ctl":ctl}).to_string()
-}
-
-fn hs(st: &mut State, clip: &crate::platform::mock::MockClipboard, history: &Option<History>, frame: &str) {
-    handle_server(frame, st, clip, history, &None, &None, &None).unwrap();
-}
-
-/// ★ A rotation that overtakes its signer's announce is held and applied once the announce
-/// arrives — not dropped.
+/// ★ Removing a device switches THIS device to a fresh key at epoch+1, persisted first; nothing
+/// is sent, and every other device in the roster must pair again.
 #[test]
-fn rekey_before_its_signers_announce_is_retried() {
-    let gk = [27u8; 32];
-    let (mut st, clip, history, dir, devs, anns) = member_room(gk, &[0x0a, 0x0b]);
-    let (a_id, b_id) = (devs[0].0.clone(), devs[1].0.clone());
-    let p = devs[0].2.prepare_removal(&b_id, &devs[0].1, &a_id, 1).unwrap();
-    hs(&mut st, &clip, &history, &ctl_frame(&p.ctl, 5));
-    assert_eq!(st.epoch, 1, "unknown signer: not applied yet");
-    hs(&mut st, &clip, &history, &ctl_frame(&anns[1], 6));
-    assert_eq!(st.epoch, 2, "applied once the signer is known");
-    assert_eq!(st.rel.member.as_ref().unwrap().gk, p.gk);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A replayed batch is applied announces first, then rotations by epoch — whatever order the
-/// frames arrive in.
-#[test]
-fn barrier_applies_announces_before_rotations() {
-    let gk = [40u8; 32];
-    let (mut st, clip, history, dir, devs, anns) = member_room(gk, &[0x0a, 0x0d]);
-    let (a_id, d_id) = (devs[0].0.clone(), devs[1].0.clone());
-    let p = devs[0].2.prepare_removal(&d_id, &devs[0].1, &a_id, 1).unwrap();
-    hs(&mut st, &clip, &history, r#"{"type":"sync_begin","base_cursor":1,"features":["fetch","clip_chunk"]}"#);
-    hs(&mut st, &clip, &history, &ctl_frame(&p.ctl, 9));
-    hs(&mut st, &clip, &history, &ctl_frame(&anns[1], 10));
-    hs(&mut st, &clip, &history, r#"{"type":"sync_complete","cursor":1}"#);
+fn remove_device_switches_to_a_fresh_key() {
+    let gk = [28u8; 32];
+    let mut st = test_state(gk, [2u8; 16]);
+    st.outbox.push_back(("e".into(), "stale".into(), false));
+    let me = st.device_hex.clone();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let roster = vec![me.clone(), "aa".into(), "bb".into(), "cc".into()];
+    let others = remove_device(&mut st, &sink_into(log.clone(), false), "bb", &roster).unwrap();
+    assert_eq!(others, vec!["aa".to_string(), "cc".to_string()]);
     assert_eq!(st.epoch, 2);
-    assert_eq!(st.rel.member.as_ref().unwrap().gk, p.gk);
-    let _ = std::fs::remove_dir_all(&dir);
+    let stored = log.lock().unwrap().clone();
+    assert_eq!(stored.len(), 1);
+    assert_ne!(stored[0].0, gk, "a fresh key, not the old one");
+    assert_eq!(stored[0].1, 2);
+    assert_eq!(st.keys.k_event_id, crate::crypto::derive_subkeys(&stored[0].0).k_event_id, "switched to the stored key");
+    assert_eq!(st.rel.key_switched, Some((stored[0].0, 2)));
+    assert!(st.outbox.is_empty(), "frames sealed under the old key are dropped");
+    assert!(remove_device(&mut st, &None, &me, &roster).is_err(), "cannot remove this device");
 }
 
-fn remove_and_wait(st: &mut State, target: &str) -> tokio::sync::oneshot::Receiver<Result<Vec<String>, String>> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    remove_device(st, target, &[], tx);
-    rx
-}
-
-/// ★ The author switches only when the relay accepts its rotation; a refusal changes nothing.
+/// ★ If the new key cannot be stored, nothing switches (a restart would come back on the old key).
 #[test]
-fn removal_waits_for_the_relay() {
-    let gk = [42u8; 32];
-    let (mut st, clip, history, dir, devs, _) = member_room(gk, &[0x0a, 0x0c]);
-    let c_id = devs[1].0.clone();
-    let mut rx = remove_and_wait(&mut st, &c_id);
-    assert!(st.rel.pending_ctl.iter().any(|(_, c)| c.kind == "rekey"), "the rotation is sent");
-    assert_eq!(st.epoch, 1, "but not adopted before the relay accepts it");
-    hs(&mut st, &clip, &history, r#"{"type":"ctl_result","kind":"rekey","ok":false,"epoch":2,"reason":"epoch"}"#);
-    assert!(rx.try_recv().unwrap().is_err());
+fn remove_device_without_a_stored_key_does_not_switch() {
+    let gk = [29u8; 32];
+    let mut st = test_state(gk, [2u8; 16]);
+    let before = st.keys.k_event_id;
+    let r = remove_device(&mut st, &sink_into(Arc::new(Mutex::new(Vec::new())), true), "bb", &[]);
+    assert!(r.unwrap_err().contains("keychain locked"));
     assert_eq!(st.epoch, 1);
-    let mut rx = remove_and_wait(&mut st, &c_id);
-    hs(&mut st, &clip, &history, r#"{"type":"ctl_result","kind":"rekey","ok":true,"epoch":2}"#);
-    assert!(rx.try_recv().unwrap().is_ok());
-    assert_eq!(st.epoch, 2);
-    assert_eq!(crate::membership::Membership::load(&dir.join("members.json")).epoch, 2);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(st.keys.k_event_id, before);
+    assert!(st.rel.key_switched.is_none());
 }
 
-/// ★ members.json first, then the key store; if the key store fails, nothing switches and
-/// members.json does not keep the rotation.
+/// ★ An event of a NEWER epoch means another device replaced the key: raise needs_repair. An
+/// older epoch (a device that has not paired again yet) does not.
 #[test]
-fn failed_key_store_write_leaves_no_half_rotation() {
-    let gk = [41u8; 32];
-    let (mut st, clip, history, dir, mut devs, _) = member_room(gk, &[0x0a, 0x0c]);
-    let c_id = devs[1].0.clone();
-    st.rel.member.as_mut().unwrap().sink = Some(Arc::new(|_: &[u8; 32], _: u32| Err("keychain locked".to_string())));
-    let mut rx = remove_and_wait(&mut st, &c_id);
-    hs(&mut st, &clip, &history, r#"{"type":"ctl_result","kind":"rekey","ok":true,"epoch":2}"#);
-    assert!(rx.try_recv().unwrap().is_err());
-    assert_eq!(st.epoch, 1);
-    let on_disk = crate::membership::Membership::load(&dir.join("members.json"));
-    assert!(on_disk.commit.is_none(), "members.json must not keep the rotation whose key was never stored");
-    // the same for a rotation received from another device
-    let (a_id, a_keys) = (devs[0].0.clone(), crate::membership::DeviceKeys::from_seed(&[0x0a; 32]));
-    let p = devs[0].2.prepare_removal(&c_id, &a_keys, &a_id, 1).unwrap();
-    hs(&mut st, &clip, &history, &ctl_frame(&p.ctl, 1));
-    assert_eq!(st.epoch, 1, "not persisted = not switched");
-    assert!(crate::membership::Membership::load(&dir.join("members.json")).commit.is_none());
-    let _ = &mut devs;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// ★ A device that paired again under a new identity (Android mints one on every pairing, the
-/// desktop when it was removed) does not inherit the old identity's removal.
-#[test]
-fn new_identity_does_not_inherit_a_removal() {
-    let dir = std::env::temp_dir().join(format!("clipsync-newid-{}", now_ms()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("members.json");
-    let old = crate::membership::Membership { removed_at: Some(4), me: Some("aa".repeat(16)), ..Default::default() };
-    old.save(&path).unwrap();
-    let ms = MemberState::new(&[1u8; 32], &"aa".repeat(16), path.clone(), [0u8; 32], None);
-    assert_eq!(ms.m.removed_at, Some(4), "same identity: still removed");
-    let ms = MemberState::new(&[1u8; 32], &"bb".repeat(16), path.clone(), [0u8; 32], None);
-    assert_eq!(ms.m.removed_at, None, "new identity: fresh state");
-    let _ = std::fs::remove_dir_all(&dir);
+fn newer_epoch_event_raises_needs_repair() {
+    let gk = [30u8; 32];
+    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, 0)));
+    let (mut st, clip, history) = reliable_recv(gk, 30);
+    st.epoch = 3;
+    let mut old = test_state(gk, [1u8; 16]);
+    old.epoch = 2;
+    handle_server(&ev_frame(31, &clip_event(&mut old, "older")), &mut st, &clip, &history, &None, &flags, &None).unwrap();
+    assert!(!flags.as_ref().unwrap().needs_repair.load(std::sync::atomic::Ordering::SeqCst));
+    let mut newer = test_state(gk, [4u8; 16]);
+    newer.epoch = 4;
+    handle_server(&ev_frame(32, &clip_event(&mut newer, "newer")), &mut st, &clip, &history, &None, &flags, &None).unwrap();
+    assert!(flags.as_ref().unwrap().needs_repair.load(std::sync::atomic::Ordering::SeqCst));
 }

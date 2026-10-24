@@ -74,11 +74,10 @@ pub(crate) fn import_pair_code(state: State<AppState>, code: String, device: Opt
     let dev = device
         .filter(|d| !d.trim().is_empty())
         .unwrap_or_else(config::hostname);
-    let mut patch = json!({
+    let patch = json!({
         "relay": relay, "account": account, "token": token,
         "group_key": group_key, "epoch": epoch, "device": dev,
     });
-    with_repair_identity(&state.cfg_path, &mut patch);
     config::merge_save(&state.cfg_path, &patch).map_err(|e| e.to_string())
 }
 
@@ -149,21 +148,11 @@ pub(crate) async fn pair_guest_join(
     let dev = device
         .filter(|d| !d.trim().is_empty())
         .unwrap_or_else(config::hostname);
-    let mut patch = json!({
+    let patch = json!({
         "relay": bundle.relay, "account": bundle.account, "token": bundle.token,
         "group_key": bundle.group_key, "epoch": bundle.epoch, "device": dev, "sync_enabled": true,
     });
-    with_repair_identity(&cfg_path, &mut patch);
     config::merge_save(&cfg_path, &patch).map_err(|e| e.to_string())
-}
-
-/// A device that was removed from the group joins again under a new identity.
-fn with_repair_identity(cfg_path: &std::path::Path, patch: &mut Value) {
-    if let Some(Value::Object(extra)) = clipsync_daemon::membership::identity_patch_for_repair(cfg_path) {
-        if let Value::Object(p) = patch {
-            p.extend(extra);
-        }
-    }
 }
 
 /// Relaunch the app so a freshly-imported config takes effect (the engine reads

@@ -115,7 +115,7 @@ function renderConn(status) {
   // when online, carry the online-peer count in the chip (Snapslate-style informative sub-chip);
   // falls back to the bare state word when the device roster isn't loaded yet.
   let text = s[1], title = "同步状态：" + s[1];
-  if (cfg.removed) { s[0] = "off"; text = "⚠ 已被移出"; title = "这台设备已被移出同步组，需要重新配对"; }
+  if (cfg.needs_repair) { s[0] = "off"; text = "⚠ 需要重新配对"; title = "另一台设备更换了密钥。这台设备需要重新配对"; }
   else if (status === 2 && cfg.roster_fresh) {   // never count peers from a stale roster
     const n = (cfg.devices || []).filter((d) => d.online && !d.is_self).length;
     if (n > 0) text += ` · ${n} 台设备`;
@@ -388,9 +388,9 @@ function applyConfigUI() {
   if (!cfg.has_token || !cfg.has_group_key) {
     warn.style.display = "block";
     warn.textContent = "尚未配置同步 — 到下方「配对」版块链接一台已有设备即可开始（密钥经加密握手传输，无需手改配置文件）。";
-  } else if (cfg.removed) {
+  } else if (cfg.needs_repair) {
     warn.style.display = "block";
-    warn.textContent = "这台设备已被另一台设备移出同步组，收不到新内容。要恢复同步，请到「配对」重新链接。";
+    warn.textContent = "另一台设备移除了一台设备，并更换了密钥。这台设备收不到新内容。要恢复同步，请到「配对」版块，用那台设备的短码重新链接。";
   } else warn.style.display = "none";
   { const b = document.getElementById("keyStoreBadge"), sub = document.getElementById("keyStoreSub");
     if (b && sub) {
@@ -500,19 +500,19 @@ function renderDevices() {
     if (await patchCfg({ hidden_devices: hid })) { renderDevices(); toast("已清理旧记录"); }
   };
 }
-// Device removal confirm. Devices on a pre-v1.0 build (proto < 2) cannot receive the new key,
-// so they are cut off too — the dialog names them before anything happens.
+// Device removal confirm. Only THIS device gets the new key (rekey.rs): the dialog names every
+// other device, because each one must pair again.
 function openRemoveDialog(id) {
   const all = cfg.devices || [];
   const t = all.find((d) => d.device_id === id);
   if (!t) return;
   const name = esc(t.label || "设备");
-  const old = all.filter((d) => !d.is_self && d.device_id !== id && (d.proto || 0) < 2).map((d) => esc(d.label || "设备"));
+  const others = all.filter((d) => !d.is_self && d.device_id !== id).map((d) => esc(d.label || "设备"));
   document.getElementById("rmTitle").textContent = `把「${t.label || "设备"}」移出同步组？`;
   document.getElementById("rmBody").innerHTML =
-    `<p>本机会生成新密钥，发给其余设备。${name} 之后读不到新的剪贴内容和收纳箱文件。</p>` +
-    (old.length ? `<p class="warn-list">这些设备还是旧版本，收不到新密钥，也会断开：${old.join("、")}。升级后需要重新配对。</p>` : "") +
-    `<p>它仍能连上中转服务器，但只能看到密文。要再加入，需要重新配对。</p>`;
+    `<p>本机会换用新密钥。${name} 之后读不到新的剪贴内容和收纳箱文件。</p>` +
+    (others.length ? `<p class="warn-list">其余设备也要重新配对，才能继续同步：${others.join("、")}。在每台设备上输入本机的配对短码。</p>` : "") +
+    `<p>${name} 仍能连上中转服务器，但只能看到密文。</p>`;
   const mask = document.getElementById("rmDialog");
   const ok = document.getElementById("rmOk");
   mask.classList.add("show");
@@ -521,9 +521,9 @@ function openRemoveDialog(id) {
     if (ok.dataset.busy) return;
     ok.dataset.busy = "1"; ok.textContent = "正在更换密钥…";
     try {
-      const cut = await invoke("remove_device", { deviceId: id });
+      const others = await invoke("remove_device", { deviceId: id });
       mask.classList.remove("show");
-      toast(cut.length ? `已移出 ${t.label || "设备"}。以下设备也已断开，需要重新配对：${cut.join("、")}` : `已移出 ${t.label || "设备"}，密钥已更换`);
+      toast(others.length ? `已移出 ${t.label || "设备"}。请在这些设备上重新配对：${others.join("、")}` : `已移出 ${t.label || "设备"}，密钥已更换`);
     } catch (err) {
       toast("移出失败：" + err);
     } finally { delete ok.dataset.busy; ok.textContent = "移出并更换密钥"; }
@@ -1184,7 +1184,7 @@ setInterval(async () => {
     // it. The first version of this fix forgot it here, so it froze at whatever value the window
     // opened with — the whole unknown-roster state was dead in practice (review finding #4).
     cfg.roster_fresh = c.roster_fresh;
-    cfg.removed = c.removed;
+    cfg.needs_repair = c.needs_repair;
     if (lastState) renderConn(lastState.engine_error ? 0 : lastState.sync_status); // update the pill count now
     if (sheet.classList.contains("show")) renderDevices();
   } catch (e) {}

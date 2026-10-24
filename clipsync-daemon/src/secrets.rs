@@ -1,4 +1,4 @@
-//! Where the group credentials and the device key live.
+//! Where the group credentials live.
 //!
 //! config.json used to hold the relay token and the group_key in plain text, protected only by
 //! 0600. On macOS and Windows they now move to the OS credential store (Keychain / Credential
@@ -6,12 +6,8 @@
 //! A copied config.json therefore carries no key: on another machine it finds nothing under
 //! that handle and the device must pair again — which is the point.
 //!
-//! The device seed (the root of this device's signing and envelope keys, see `membership`)
-//! is stored the same way, keyed by device_uuid, so a hardware fork of the identity also gets a
-//! fresh key without any extra logic.
-//!
 //! The mock CLI and Android use [`ConfigFileStore`]: the values sit in a `secrets` map inside
-//! config.json (Android encrypts that file with a Keystore key on the Kotlin side).
+//! config.json (on Android that file sits in the app-private directory).
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -115,9 +111,6 @@ fn token_key(r: &str) -> String {
 }
 fn gk_key(r: &str) -> String {
     format!("{r}:group_key")
-}
-pub fn seed_key(device_uuid_hex: &str) -> String {
-    format!("device:{device_uuid_hex}:seed")
 }
 
 /// The store the desktop app uses.
@@ -237,25 +230,21 @@ pub fn set_group_key(path: &Path, store: &dyn SecretStore, gk_hex: &str) -> Resu
     }
 }
 
-/// This device's 32-byte key seed: created on first use. A store failure is an error — the
-/// caller runs without a device key rather than with one that would change on every launch.
-pub fn device_seed(store: &dyn SecretStore, device_uuid_hex: &str) -> Result<[u8; 32], String> {
-    let k = seed_key(device_uuid_hex);
-    if let Some(v) = store.get(&k)? {
-        if let Ok(b) = crate::model::from_hex(&v) {
-            if let Ok(a) = <[u8; 32]>::try_from(b) {
-                return Ok(a);
+/// Store a replaced (group_key, epoch) pair (device removal). The key goes to the store first,
+/// then the epoch to config.json; if the epoch write fails the old key is put back, so a restart
+/// never pairs the new key with the old epoch.
+pub fn set_group_key_epoch(path: &Path, store: &dyn SecretStore, gk_hex: &str, epoch: u32) -> Result<(), String> {
+    let old = load_config(path, store).group_key;
+    set_group_key(path, store, gk_hex)?;
+    if let Err(e) = crate::config::merge_save(path, &serde_json::json!({ "epoch": epoch })) {
+        if let Some(old) = old {
+            if let Err(e2) = set_group_key(path, store, &old) {
+                return Err(format!("{e}; restoring the old key also failed: {e2}"));
             }
         }
-        return Err("device seed in the store is malformed".into());
+        return Err(e.to_string());
     }
-    let seed = crate::crypto::random_bytes::<32>();
-    let hex = crate::model::to_hex(&seed);
-    store.set(&k, &hex)?;
-    if store.get(&k)?.as_deref() != Some(hex.as_str()) {
-        return Err("device seed read-back failed".into());
-    }
-    Ok(seed)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -315,16 +304,6 @@ mod tests {
         let other_machine = MemStore::default();
         let f = load_config(&p, &other_machine);
         assert!(f.token.is_none() && f.group_key.is_none());
-    }
-
-    #[test]
-    fn device_seed_is_stable_and_per_identity() {
-        let s = MemStore::default();
-        let a = device_seed(&s, "aa").unwrap();
-        assert_eq!(device_seed(&s, "aa").unwrap(), a);
-        assert_ne!(device_seed(&s, "bb").unwrap(), a, "a forked identity gets its own key");
-        s.fail.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(device_seed(&s, "cc").is_err());
     }
 
     #[test]
@@ -391,5 +370,25 @@ mod tests {
         assert_eq!(crate::config::load(&p).secret_ref, r1);
         let raw = std::fs::read_to_string(&p).unwrap();
         assert!(raw.contains(&"ab".repeat(32)), "the key stays in the file until the store has it");
+    }
+
+    /// ★ A replaced key whose epoch could not be written is taken back: the store must not hold
+    /// the new key next to the old epoch after a restart.
+    #[cfg(unix)]
+    #[test]
+    fn key_and_epoch_are_stored_together_or_not_at_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp_cfg(serde_json::json!({"relay":"wss://r","account":"me","token":"tok","group_key":"ab".repeat(32),"epoch":1}));
+        let store = MemStore::default();
+        migrate_to_store(&p, &store).unwrap();
+        let dir = p.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let r = set_group_key_epoch(&p, &store, &"cd".repeat(32), 2);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(r.is_err());
+        assert_eq!(load_config(&p, &store).group_key, Some("ab".repeat(32)), "old key restored");
+        set_group_key_epoch(&p, &store, &"cd".repeat(32), 2).unwrap();
+        let f = load_config(&p, &store);
+        assert_eq!((f.group_key, f.epoch), (Some("cd".repeat(32)), Some(2)));
     }
 }

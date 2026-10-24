@@ -10,7 +10,7 @@ mod watermark;
 mod session;
 mod clipboard_io;
 mod reliable;
-mod members;
+mod rekey;
 #[cfg(test)]
 mod tests;
 
@@ -31,7 +31,7 @@ pub use clipboard_io::*;
 #[allow(unused_imports)]
 pub use reliable::*;
 #[allow(unused_imports)]
-pub use members::*;
+pub use rekey::*;
 
 use std::sync::{Arc, Mutex};
 
@@ -122,8 +122,8 @@ pub type Devices = Arc<Mutex<Vec<crate::model::DeviceInfo>>>;
 pub enum EngineCmd {
     AddStash { name: String, mime: String, bytes: Vec<u8> },
     DelStash { id: String },
-    /// Remove a device from the group by rotating the group key. Replies with the devices that
-    /// could not be given the new key (they must pair again), or why it failed.
+    /// Remove a device: this device switches to a fresh group key (see rekey.rs). Replies with
+    /// the other devices, which must pair again, or why it failed.
     RemoveDevice { device_id: String, reply: tokio::sync::oneshot::Sender<Result<Vec<String>, String>> },
 }
 
@@ -144,8 +144,9 @@ pub struct EngineFlags {
     /// every disconnect: our link dropping says nothing about the other devices, so the last
     /// known roster is kept but must be shown as unknown, not rewritten to "offline".
     pub roster_fresh: std::sync::atomic::AtomicBool,
-    /// Another device rotated the group key without us: this device has been removed.
-    pub removed: std::sync::atomic::AtomicBool,
+    /// An event of a newer epoch arrived: another device replaced the group key (a device
+    /// removal), so this one must pair again. Cleared when the engine starts.
+    pub needs_repair: std::sync::atomic::AtomicBool,
     /// What never syncs (ignored apps / patterns / credentials / Universal Clipboard items).
     pub filters: std::sync::RwLock<crate::filters::Filters>,
 }
@@ -160,7 +161,7 @@ impl EngineFlags {
             retention_days: AtomicU32::new(retention_days),
             conn_status: AtomicU32::new(0),
             roster_fresh: AtomicBool::new(false),
-            removed: AtomicBool::new(false),
+            needs_repair: AtomicBool::new(false),
             filters: std::sync::RwLock::new(crate::filters::Filters::default()),
         }
     }

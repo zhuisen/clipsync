@@ -27,9 +27,6 @@ pub struct EngineConfig {
     /// Durable anti-replay watermark file (fable A2): per-origin applied-order_key high
     /// water + LWW high-water + HLC ceiling. Next to config.json, written atomically (0600).
     pub watermark_path: std::path::PathBuf,
-    /// Root of this device's signing / envelope keys (secrets::device_seed). None = no device
-    /// key: the device still syncs, but takes no part in membership or key rotation.
-    pub device_seed: Option<[u8; 32]>,
     /// Persists a rotated (group_key, epoch) before the engine switches to it.
     pub key_sink: Option<KeySink>,
 }
@@ -348,25 +345,13 @@ pub async fn run(
     };
 
     st.rel.saved_cursor = st.last_cursor;
-    let mut reconciled_epoch = None;
-    if let Some(seed) = &config.device_seed {
-        let path = config.watermark_path.with_file_name("members.json");
-        let mut ms = MemberState::new(seed, &st.device_hex, path, config.group_key, config.key_sink.clone());
-        reconciled_epoch = ms.reconcile(config.epoch);
-        if ms.m.removed_at.is_some() {
-            if let Some(f) = &flags {
-                f.removed.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        st.rel.member = Some(ms);
+    let legacy_path = config.watermark_path.with_file_name("legacy_peers.json");
+    st.rel.legacy = load_legacy(&legacy_path);
+    st.rel.legacy_path = Some(legacy_path);
+    if let Some(f) = &flags {
+        f.needs_repair.store(false, std::sync::atomic::Ordering::SeqCst); // re-learned from events
     }
     let mut config = config;
-    if let Some(e) = reconciled_epoch {
-        // members.json proved the config lost the epoch of a rotation we did persist.
-        config.epoch = e;
-        st.epoch = e;
-        st.wm_dirty = true;
-    }
     let change_notifier = clipboard.change_notifier();
     let mut cmd_rx = cmd_rx;
     let wm_path = config.watermark_path.clone();
@@ -423,7 +408,6 @@ pub async fn run(
         // (docs/review_sync_health_20260923.md, problem 5). The barrier handlers own that.
         st.syncing = false; // clear any stuck catch-up flag from a session that dropped mid-barrier
         st.pending_barrier.clear(); // barrier-racing events from the dead session get re-delivered
-        st.rel.ctl_ready = false; // control messages wait for this session's barrier (members.rs)
 
         // Dedicated writer task owns the SplitSink; clip/ping/stash enqueue frames on a
         // BOUNDED channel (never unbounded -> no OOM under a burst of large uploads). A
@@ -700,7 +684,7 @@ pub async fn run(
                             let roster: Vec<String> = devices.as_ref()
                                 .and_then(|d| d.lock().ok().map(|v| v.iter().map(|x| x.device_id.clone()).collect()))
                                 .unwrap_or_default();
-                            remove_device(&mut st, &device_id, &roster, reply);
+                            let _ = reply.send(remove_device(&mut st, &config.key_sink, &device_id, &roster));
                         }
                         None => { cmd_rx = None; } // channel closed; stop polling it
                     }
@@ -865,8 +849,6 @@ pub(super) fn handle_server(
                 st.last_cursor = st.last_cursor.max(cursor);
             }
             on_sync_complete(st, cursor);
-            flush_ctl_batch(st, flags);
-            queue_announce(st);
         }
         ServerMsg::Ack { event_id, cursor } => {
             note_rx(st, cursor);
@@ -881,8 +863,6 @@ pub(super) fn handle_server(
         ServerMsg::ClipGone { id } => on_clip_gone(st, &id),
         ServerMsg::ClipBusy { id } => on_clip_busy(st, &id),
         ServerMsg::FetchDone { after, head, first } => on_fetch_done(st, after, head, first),
-        ServerMsg::Ctl { ctl, seq } => on_ctl(st, flags, &ctl, seq),
-        ServerMsg::CtlResult { kind, ok, epoch, reason } => on_ctl_result(st, flags, &kind, ok, epoch, &reason),
         ServerMsg::Error { message } => warn!("relay error: {message}"),
         ServerMsg::Event { cursor, event } => {
             note_rx(st, cursor);

@@ -243,6 +243,7 @@ pub(super) fn apply_event(
         return Ok(ApplyOutcome::Skipped);
     }
     if ev.epoch != st.epoch {
+        note_epoch(flags, ev.epoch, st.epoch);
         return Err(format!("epoch mismatch {} != {}", ev.epoch, st.epoch));
     }
     let eid = from_hex16(&ev.event_id)?;

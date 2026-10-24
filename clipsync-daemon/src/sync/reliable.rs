@@ -96,14 +96,9 @@ pub(super) struct Reliable {
     pub(super) clip_fetch_req: VecDeque<String>,
     /// The one clip_fetch outstanding: (id, sent_ms). The next waits for it.
     pub(super) clip_fetch_inflight: Option<(String, u64)>,
-    /// Device keys + membership (None when the device seed is unavailable).
-    pub(super) member: Option<MemberState>,
-    /// This session's barrier is done: control messages apply as they come (before that they
-    /// are batched and applied in the relay's arrival order).
-    pub(super) ctl_ready: bool,
-    /// Control messages (announce / rekey) waiting for the writer.
-    /// (repost?, message): a repost carries another device's statement.
-    pub(super) pending_ctl: VecDeque<(bool, crate::membership::Ctl)>,
+    /// Devices last seen on a pre-v1.0 protocol (see on_devices), persisted at `legacy_path`.
+    pub(super) legacy: std::collections::BTreeSet<String>,
+    pub(super) legacy_path: Option<std::path::PathBuf>,
     /// Set when the group key changed; the session loop updates its EngineConfig copy.
     pub(super) key_switched: Option<([u8; 32], u32)>,
 }
@@ -200,31 +195,38 @@ fn request_fetch(rel: &mut Reliable, after: u64) {
 
 /// ★ The relay's roster is memory-only: after a relay restart (every deploy) an offline
 /// pre-v1.0 device is simply absent, and would silently get image references it cannot read.
-/// So every device ever seen on an old protocol is remembered (members.json) until it shows up
+/// So every device ever seen on an old protocol is remembered (legacy_peers.json) until it shows up
 /// on protocol 2, and chunking stays off while any is left.
 pub(super) fn on_devices(st: &mut State, list: &[DeviceInfo]) {
     let me = st.device_hex.clone();
     let roster_ok = list.iter().filter(|d| d.device_id != me).all(|d| d.proto >= PROTO_RELIABLE);
-    let legacy_left = match st.rel.member.as_mut() {
-        Some(ms) => {
-            let before = ms.m.legacy.clone();
-            for d in list.iter().filter(|d| d.device_id != me) {
-                if d.proto >= PROTO_RELIABLE {
-                    ms.m.legacy.remove(&d.device_id);
-                } else {
-                    ms.m.legacy.insert(d.device_id.clone());
-                }
-            }
-            if ms.m.legacy != before {
-                if let Err(e) = ms.m.save(&ms.path) {
-                    warn!("members.json save failed: {e}");
-                }
-            }
-            !ms.m.legacy.is_empty()
+    let before = st.rel.legacy.clone();
+    for d in list.iter().filter(|d| d.device_id != me) {
+        if d.proto >= PROTO_RELIABLE {
+            st.rel.legacy.remove(&d.device_id);
+        } else {
+            st.rel.legacy.insert(d.device_id.clone());
         }
-        None => false,
-    };
-    st.rel.peers_reliable = roster_ok && !legacy_left;
+    }
+    if st.rel.legacy != before {
+        if let Some(p) = &st.rel.legacy_path {
+            if let Err(e) = save_legacy(p, &st.rel.legacy) {
+                warn!("legacy_peers.json save failed: {e}");
+            }
+        }
+    }
+    st.rel.peers_reliable = roster_ok && st.rel.legacy.is_empty();
+}
+
+/// The persisted legacy set. A missing or unreadable file is an empty set.
+pub(super) fn load_legacy(path: &std::path::Path) -> std::collections::BTreeSet<String> {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn save_legacy(path: &std::path::Path, set: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(set).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 /// Chunk-set ids we hold in full — the relay skips them in the join replay.
@@ -395,7 +397,6 @@ pub(super) fn on_clip_gone(st: &mut State, id: &str) {
 /// chunks. Returns true if the writer is gone.
 pub(super) fn pump_reliable(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<Message>) -> bool {
     let now = now_ms();
-    super::members::check_pending_rotation(st, now);
     if let Some((after, sent)) = st.rel.fetch_inflight {
         if now.saturating_sub(sent) >= FETCH_REPLY_TIMEOUT_MS {
             st.rel.fetch_inflight = None;
@@ -462,19 +463,6 @@ pub(super) fn pump_reliable(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<M
             }
             WriterSend::Closed => return true,
             WriterSend::Full | WriterSend::Refused => break,
-        }
-    }
-    if st.rel.relay_fetch {
-        while let Some((repost, c)) = st.rel.pending_ctl.front().cloned() {
-            let m = if repost { ClientMsg::CtlRepost { ctl: c } } else { ClientMsg::Ctl { ctl: c } };
-            let Ok(f) = serde_json::to_string(&m) else { break };
-            match writer_try_send(out_tx, Message::Text(f), &mut st.writer_stalled_since) {
-                WriterSend::Ok => {
-                    st.rel.pending_ctl.pop_front();
-                }
-                WriterSend::Closed => return true,
-                WriterSend::Full | WriterSend::Refused => break,
-            }
         }
     }
     let mut budget = CLIP_CHUNKS_PER_TICK;

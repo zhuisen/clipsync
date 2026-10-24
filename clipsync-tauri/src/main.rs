@@ -224,16 +224,10 @@ pub(crate) fn main() {
                 .parent()
                 .map(|p| p.join("watermark.json"))
                 .unwrap_or_else(|| PathBuf::from("watermark.json")),
-            // The device key lives in the OS credential store, keyed by device_uuid. Without it
-            // the device still syncs but cannot take part in membership / key rotation.
-            device_seed: secrets::device_seed(store.as_ref(), &model::to_hex(&device_uuid?))
-                .map_err(|e| tracing::warn!("no device key ({e}); membership disabled"))
-                .ok(),
             key_sink: Some({
                 let (store, path) = (store.clone(), cfg_path.clone());
                 Arc::new(move |gk: &[u8; 32], epoch: u32| {
-                    secrets::set_group_key(&path, store.as_ref(), &model::to_hex(gk))?;
-                    config::merge_save(&path, &serde_json::json!({ "epoch": epoch })).map_err(|e| e.to_string())
+                    secrets::set_group_key_epoch(&path, store.as_ref(), &model::to_hex(gk), epoch)
                 })
             }),
         };

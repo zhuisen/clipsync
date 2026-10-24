@@ -1165,7 +1165,7 @@ func TestAccountQuotasStayHostSized(t *testing.T) {
 		t.Fatalf("chunk budget %d MiB cannot hold two max-size (%d MiB) items; a single upload "+
 			"plus churn would evict itself", maxChunkBytesPerAccount>>20, clientMaxItemBytes>>20)
 	}
-	if worst := maxChunkBytesPerAccount + maxStashBytesPerAccount + max(ringMaxBytes, wsReadLimit) + maxClipBytesPerAccount + 3*maxCtlEntriesPerAccount*maxCtlFrameBytes; worst > hostBudgetBytes {
+	if worst := maxChunkBytesPerAccount + maxStashBytesPerAccount + max(ringMaxBytes, wsReadLimit) + maxClipBytesPerAccount; worst > hostBudgetBytes {
 		t.Fatalf("one account can pin %d MiB (chunks %d + legacy stash %d + event ring %d + clip sets %d), "+
 			"over the %d MiB host budget — the relay is in-memory and shares the box",
 			worst>>20, maxChunkBytesPerAccount>>20, maxStashBytesPerAccount>>20, ringMaxBytes>>20,

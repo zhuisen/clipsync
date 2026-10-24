@@ -6,7 +6,6 @@ pub mod history_db;
 pub mod model;
 pub mod pairing;
 pub mod pairing_ws;
-pub mod membership;
 pub mod platform;
 pub mod secrets;
 pub mod sync;

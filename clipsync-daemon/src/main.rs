@@ -103,15 +103,10 @@ async fn main() -> anyhow::Result<()> {
             .parent()
             .map(|p| p.join("watermark.json"))
             .unwrap_or_else(|| std::path::PathBuf::from("watermark.json")),
-        device_seed: None,
         key_sink: None,
     };
-    // The CLI keeps its secrets in config.json (ConfigFileStore); a rotated key is written there.
+    // The CLI keeps its secrets in config.json; a replaced key (device removal) is written there.
     let mut cfg = cfg;
-    let store = clipsync_daemon::secrets::ConfigFileStore { path: cfg_path.clone() };
-    cfg.device_seed = clipsync_daemon::secrets::device_seed(&store, &model::to_hex(&cfg.device_uuid))
-        .map_err(|e| tracing::warn!("no device key ({e}); membership disabled"))
-        .ok();
     let sink_path = cfg_path.clone();
     cfg.key_sink = Some(Arc::new(move |gk: &[u8; 32], epoch: u32| {
         config::merge_save(&sink_path, &serde_json::json!({ "group_key": model::to_hex(gk), "epoch": epoch }))

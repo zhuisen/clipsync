@@ -135,27 +135,38 @@ legacy_img(){ [ "$(ctl 7103 IMG)" = "$want" ]; }
 wait_for 20 legacy_img && ok "$LEGACY_TAG device got the large image (inline fallback)" || bad "C image: $(ctl 7103 IMG)"
 [ "$(grep -c 'clip_chunk account=acct' "$RELAY_LOG")" -eq "$chunks_before" ] && ok "no clip chunks while an old device is in the room" || bad "clip chunks sent despite an old peer"
 
-echo "== T5 remove a device (key rotation), with a member offline across a relay restart =="
+echo "== T5 remove a device: A switches to a fresh key; B pairs again; D is out =="
 stop_daemon C
 start_daemon D 7104
 wait_for 15 connected D 1 || abort "D 没连上" "$RELAY_LOG" "$WORK/D.log"
-sleep 2 # announces travel; everyone learns everyone's keys
-stop_daemon B
 D_ID=$(device_id D)
 [ "$(ctl 7101 "RMDEV $D_ID")" = "SENT" ] || abort "RMDEV 没被接受" "$WORK/A.log"
-wait_for 10 grep -q "device removed; group key rotated" "$WORK/A.log" && ok "A rotated the key to remove D" || bad "A did not rotate: $(grep -E 'RMDEV|removed' "$WORK/A.log" | tail -2)"
-wait_for 10 grep -q "this device was removed from the group" "$WORK/D.log" && ok "D learns it was removed" || bad "D was not told"
-kill "$RELAY_PID"; wait "$RELAY_PID" 2>/dev/null   # the relay forgets the stored rekey
-start_relay
-wait_for 30 connected A 3 || abort "A 没重连" "$RELAY_LOG"
+wait_for 10 grep -q "group key replaced; the other devices must pair again" "$WORK/A.log" && ok "A replaced the key to remove D" || bad "A did not replace the key: $(grep -E 'RMDEV' "$WORK/A.log" | tail -2)"
+a_epoch(){ python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('epoch',1))" "$WORK/A.json"; }
+[ "$(a_epoch)" = "2" ] && ok "A persisted epoch 2 before switching" || bad "A.json epoch is $(a_epoch)"
+ctl 7101 COPY "after-removal" >/dev/null
+wait_for 10 grep -q "another device replaced the group key" "$WORK/B.log" && ok "B (not paired again yet) is told to pair again" || bad "B was not told"
+wait_for 10 grep -q "another device replaced the group key" "$WORK/D.log" && ok "D is told too" || bad "D was not told"
+[ "$(ctl 7102 READ)" != "after-removal" ] && ok "B cannot read the new key's clips before pairing again" || bad "B read it without pairing"
+# B pairs again: what a short-code pairing writes (A's group_key + epoch).
+stop_daemon B
+B_CONNS=$(grep -c " connect account=acct device=$(device_id B)" "$RELAY_LOG")
+python3 - "$WORK/A.json" "$WORK/B.json" <<'PY'
+import json, sys
+a = json.load(open(sys.argv[1]))
+b = json.load(open(sys.argv[2]))
+b["group_key"], b["epoch"] = a["group_key"], a["epoch"]
+json.dump(b, open(sys.argv[2], "w"))
+PY
+OLD_GK=$GK; GK=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['group_key'])" "$WORK/A.json")
 start_daemon B 7102
-wait_for 20 grep -q "group key rotated; switched" "$WORK/B.log" && ok "B, offline during the rotation, got the key from the re-posted rotation" || bad "B never got the new key"
+GK=$OLD_GK
+wait_for 15 connected B $((B_CONNS + 1)) || abort "B 没重连" "$RELAY_LOG" "$WORK/B.log"
 sleep 1
-ctl 7104 COPY "d-before" >/dev/null; sleep 3.5
-ctl 7101 COPY "after-rotation" >/dev/null
-wait_for 10 reads 7102 "after-rotation" && ok "A -> B still syncs on the new key" || bad "B reads $(ctl 7102 READ)"
+ctl 7101 COPY "after-repair" >/dev/null
+wait_for 10 reads 7102 "after-repair" && ok "A -> B syncs again after B paired again" || bad "B reads $(ctl 7102 READ)"
 sleep 2
-[ "$(ctl 7104 READ)" != "after-rotation" ] && ok "D cannot read clips sent after its removal" || bad "D read the post-rotation clip"
+[ "$(ctl 7104 READ)" != "after-repair" ] && ok "D cannot read clips sent after its removal" || bad "D read the post-removal clip"
 grep -q "epoch mismatch" "$WORK/D.log" && ok "D rejects them (epoch mismatch)" || bad "no epoch rejection logged on D"
 
 echo "===== E2E reliable: $PASS passed, $FAIL failed ====="

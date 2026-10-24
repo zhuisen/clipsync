@@ -55,8 +55,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # cross-platform) and for the Windows CF_DIB <-> PNG conversion.
 image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
-x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

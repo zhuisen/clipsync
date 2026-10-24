@@ -74,7 +74,7 @@ pub(crate) fn get_config(state: State<AppState>) -> Value {
         "secrets_in_keychain": f.secret_ref.is_some() && state.secret_warning.is_none(),
         "secret_warning": state.secret_warning.clone(),
         // Another device rotated the group key without this one.
-        "removed": state.flags.removed.load(Ordering::SeqCst),
+        "needs_repair": state.flags.needs_repair.load(Ordering::SeqCst),
         "ignore_apps": f.ignore_apps.clone().unwrap_or_default(),
         "ignore_regex": f.ignore_regex.clone().unwrap_or_default(),
         "bad_patterns": bad_patterns,
@@ -253,9 +253,8 @@ pub(crate) fn suspend_hotkey(app: tauri::AppHandle) {
 
 // ---- device pairing (copy-paste short code) ----
 
-/// Remove a device from the group for real: the engine rotates the group key and hands the new
-/// one to every other member. Returns the labels of devices that could NOT get the new key (no
-/// v1.0 key seen yet) — they lose access too and must pair again.
+/// Remove a device from the group: this device switches to a fresh group key (rekey.rs).
+/// Returns the labels of the other devices — each must pair again to keep syncing.
 #[tauri::command]
 pub(crate) async fn remove_device(state: State<'_, AppState>, device_id: String) -> Result<Vec<String>, String> {
     let (reply, rx) = tokio::sync::oneshot::channel();

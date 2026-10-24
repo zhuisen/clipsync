@@ -7,7 +7,6 @@
 package main
 
 import (
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
@@ -20,7 +19,6 @@ import (
 	"net"
 	"net/http"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -135,68 +133,6 @@ const maxClipSetsPerAccount = 8
 const clipSetTTLMs = 24 * 60 * 60 * 1000
 
 var maxClipBytesPerAccount = 48 << 20
-
-// Control plane (membership: announce / rekey). Signed by the devices, opaque to the relay, and
-// small. The relay keeps the LATEST message per (kind, sender) and hands them to every protocol-2
-// joiner, so a device that was offline during a key rotation still finds its wrapped key. Lost on
-// a relay restart — the devices re-announce and re-wrap on their own (see membership.rs).
-const maxCtlEntriesPerAccount = 128 // new ids only; known ids add at most 3 each (announce, rekey, rewrap)
-const maxCtlFrameBytes = 32 << 10
-
-// ctlTTLMs: a stored control message expires after this long. A device offline for longer than
-// that misses the rotation from the store, and gets the key from a member's re-wrap when it
-// announces at its old epoch.
-const ctlTTLMs = 7 * 24 * 60 * 60 * 1000
-
-type ctlEntry struct {
-	frame []byte
-	raw   json.RawMessage // the device's message as sent (a re-post of the same one is a no-op)
-	ms    int64
-	seq   uint64 // relay arrival order: replays and live forwards follow it
-}
-
-// sweepCtlLocked drops expired control messages. Caller holds acc.mu.
-func (acc *account) sweepCtlLocked(now int64) {
-	for k, e := range acc.ctl {
-		if now-e.ms > ctlTTLMs {
-			delete(acc.ctl, k)
-		}
-	}
-	// An id stays bound only while it has a stored message: this keeps ctlKeys (and the 3 entries
-	// a known id may add past the quota) bounded by the quota itself.
-	live := map[string]bool{}
-	for k := range acc.ctl {
-		if i := strings.IndexByte(k, '/'); i >= 0 {
-			live[k[i+1:]] = true
-		}
-	}
-	for id := range acc.ctlKeys {
-		if !live[id] {
-			delete(acc.ctlKeys, id)
-		}
-	}
-}
-
-// ctlSigInput is the byte string devices sign (membership.rs sig_input): a domain tag, then
-// kind, from and body, each NUL-terminated.
-func ctlSigInput(kind, from, body string) []byte {
-	m := []byte("clipsync/ctl/v1\x00")
-	for _, part := range []string{kind, from, body} {
-		m = append(m, part...)
-		m = append(m, 0)
-	}
-	return m
-}
-
-// verifyCtl checks a control message's Ed25519 signature under pubHex.
-func verifyCtl(pubHex, kind, from, body, sigHex string) bool {
-	pub, err1 := hex.DecodeString(pubHex)
-	sig, err2 := hex.DecodeString(sigHex)
-	if err1 != nil || err2 != nil || len(pub) != ed25519.PublicKeySize || len(sig) != ed25519.SignatureSize {
-		return false
-	}
-	return ed25519.Verify(ed25519.PublicKey(pub), ctlSigInput(kind, from, body), sig)
-}
 
 // cursorBase is where a NEW room's cursor starts: wall-clock ms << 10 instead of 0. Cursors live
 // only in memory, so a relay restart (or the GC of an idle room) used to restart them at 0 while
@@ -407,7 +343,6 @@ type clientMsg struct {
 	Item  json.RawMessage `json:"item,omitempty"`
 	Id    string          `json:"id,omitempty"`
 	T     uint64          `json:"t,omitempty"`
-	Ctl   json.RawMessage `json:"ctl,omitempty"`
 	After uint64          `json:"after,omitempty"` // fetch: re-send ring events with cursor > After
 }
 
@@ -649,21 +584,13 @@ type chunkSet struct {
 }
 
 type account struct {
-	mu        sync.Mutex
-	cursor    uint64
-	ring      []ringEntry // accepted clip events, oldest first (see ringMaxEvents)
-	ringBytes int
-	clipSets  map[string]*chunkSet // clip_chunk sets (transient, see clipChunkBinVer)
-	clipBytes int
-	clipOwner map[string]string
-	ctl       map[string]ctlEntry // kind + "/" + sender -> the latest control message
-	ctlKeys   map[string]string   // device_id -> ed25519 public key (hex) from its first stored announce
-	ctlSeq    uint64              // last ctl sequence number handed out
-	// Rotation ordering (see handleCtl): the current epoch (0 = unknown, e.g. after a restart),
-	// its members (nil = unknown) and every device ever removed.
-	rotEpoch    uint32
-	rotMembers  map[string]bool
-	rotRemoved  map[string]bool
+	mu          sync.Mutex
+	cursor      uint64
+	ring        []ringEntry // accepted clip events, oldest first (see ringMaxEvents)
+	ringBytes   int
+	clipSets    map[string]*chunkSet // clip_chunk sets (transient, see clipChunkBinVer)
+	clipBytes   int
+	clipOwner   map[string]string
 	conns       map[*conn]bool
 	stash       map[string]json.RawMessage // id -> encrypted StashEnvelope (whole-item, legacy)
 	stashBytes  int                        // aggregate bytes of stash (quota accounting)
@@ -964,7 +891,7 @@ func (h *hub) account(name string) *account {
 		if len(h.accounts) >= maxAccounts {
 			return nil
 		}
-		a = &account{cursor: cursorBase(), conns: map[*conn]bool{}, stash: map[string]json.RawMessage{}, stashOrigin: map[string]string{}, chunkItems: map[string]*chunkSet{}, chunkOwner: map[string]string{}, devices: map[string]*deviceInfo{}, eventIds: map[string]uint64{}, clipSets: map[string]*chunkSet{}, clipOwner: map[string]string{}, ctl: map[string]ctlEntry{}, ctlKeys: map[string]string{}, rotRemoved: map[string]bool{}}
+		a = &account{cursor: cursorBase(), conns: map[*conn]bool{}, stash: map[string]json.RawMessage{}, stashOrigin: map[string]string{}, chunkItems: map[string]*chunkSet{}, chunkOwner: map[string]string{}, devices: map[string]*deviceInfo{}, eventIds: map[string]uint64{}, clipSets: map[string]*chunkSet{}, clipOwner: map[string]string{}}
 		h.accounts[name] = a
 	}
 	return a
@@ -976,7 +903,7 @@ func (h *hub) account(name string) *account {
 // double-check under both locks closes the race with a concurrent join (see hub.serve).
 func (h *hub) maybeGC(name string, acc *account) {
 	acc.mu.Lock()
-	empty := len(acc.conns) == 0 && len(acc.stash) == 0 && len(acc.chunkItems) == 0 && len(acc.ring) == 0 && len(acc.clipSets) == 0 && len(acc.ctl) == 0
+	empty := len(acc.conns) == 0 && len(acc.stash) == 0 && len(acc.chunkItems) == 0 && len(acc.ring) == 0 && len(acc.clipSets) == 0
 	if empty {
 		acc.dead = true // joiners holding acc.mu next will re-fetch and get a fresh account
 	}
@@ -1062,7 +989,6 @@ func (h *hub) sweepAll() {
 		evicted := r.acc.sweepChunkSetsLocked(now)
 		r.acc.sweepRingLocked(now)
 		r.acc.sweepClipSetsLocked(now)
-		r.acc.sweepCtlLocked(now)
 		r.acc.mu.Unlock()
 		h.notifyStashRemoved(r.acc, evicted)
 		h.maybeGC(r.name, r.acc)
@@ -1238,30 +1164,6 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	} else if n := len(acc.ring); n > 0 && acc.ring[n-1].cursor > hl.LastCursor {
 		ringReplay = [][]byte{acc.ring[n-1].frame} // legacy: the newest only, exactly what lastClip was
 	}
-	var ctlReplay [][]byte
-	if reliable {
-		// Announces first (a rekey is only accepted from a signer the device already trusts),
-		// then by key, so every joiner sees the same order.
-		acc.sweepCtlLocked(nowMs())
-		keys := make([]string, 0, len(acc.ctl))
-		for k := range acc.ctl {
-			keys = append(keys, k)
-		}
-		// Announces first (a rotation is only accepted from a signer the device already trusts),
-		// then in arrival order — the order every live device saw them in. A removed device can
-		// only react to its removal AFTER the rotation that removed it, so arrival order puts the
-		// legitimate rotation first for a device that missed both (review 2026-10-24).
-		sort.Slice(keys, func(i, j int) bool {
-			ai, aj := strings.HasPrefix(keys[i], "announce/"), strings.HasPrefix(keys[j], "announce/")
-			if ai != aj {
-				return ai
-			}
-			return acc.ctl[keys[i]].seq < acc.ctl[keys[j]].seq
-		})
-		for _, k := range keys {
-			ctlReplay = append(ctlReplay, acc.ctl[k].frame)
-		}
-	}
 	have := map[string]bool{}
 	for _, id := range hl.HaveSets {
 		have[id] = true
@@ -1378,7 +1280,7 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	if reliable {
 		begin["features"] = []string{"fetch", "clip_chunk"}
 	}
-	// barrier: sync_begin -> ctl -> ring -> sync_complete. ★ For protocol 2, sync_complete(base)
+	// barrier: sync_begin -> ring -> sync_complete. ★ For protocol 2, sync_complete(base)
 	// tells the client "you have everything up to base", and it persists that as its resume
 	// cursor. So a barrier frame that fails to queue must NOT be followed by sync_complete:
 	// the conn is torn down instead and the client resumes from its old cursor on reconnect.
@@ -1386,12 +1288,6 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 		if !deliver(c, mustJSON(begin)) {
 			log.Printf("sync_begin FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
 			return false
-		}
-		for _, f := range ctlReplay {
-			if !deliver(c, f) {
-				log.Printf("ctl replay FAILED to queue account=%s device=%s", hl.Account, hl.DeviceID)
-				return false
-			}
 		}
 		for _, f := range ringReplay {
 			if !deliver(c, f) {
@@ -1551,10 +1447,6 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 			h.handleFetch(acc, c, cm.After)
 		case "clip_fetch":
 			h.handleClipFetch(acc, c, cm.Id)
-		case "ctl", "ctl_repost":
-			if c.proto >= protoReliable {
-				h.handleCtl(acc, c, hl.Account, cm.Ctl, cm.Type == "ctl_repost")
-			}
 		case "event":
 			h.handleEvent(acc, c, hl.Account, cm.Event)
 		case "stash_add":
@@ -1674,132 +1566,6 @@ func (h *hub) serveFetches(acc *account, c *conn) {
 			return
 		}
 	}
-}
-
-// handleCtl stores and forwards control messages (devices' signed announce / rekey). The relay
-// cannot read the group key, but it checks signatures and it ORDERS rotations:
-//   - an id is bound to the key of its first stored announce; every later message from that id
-//     must verify under it (otherwise anyone holding the token could overwrite a device's
-//     announce or claim its rotations);
-//   - ★ one rotation per epoch per account, only from a current member, never from a removed
-//     device — the role of the delivery service in MLS (RFC 9420). Without an ordering point, a
-//     device that missed a rotation cannot tell the real one from one a removed device forged
-//     with the old key (three client-side designs failed review on exactly that, 2026-10-24);
-//   - anything a removed device sends is refused.
-//
-// repost = a device re-sends a message signed by ANOTHER device (the current rotation and its
-// author's announce), so a restarted relay gets its ordering state back from whoever connects.
-// The sender of a rekey (not a repost) gets ctl_result: the author adopts its rotation only on ok.
-func (h *hub) handleCtl(acc *account, c *conn, accName string, raw json.RawMessage, repost bool) {
-	var meta struct {
-		Kind string `json:"kind"`
-		From string `json:"from"`
-		Body string `json:"body"`
-		Sig  string `json:"sig"`
-	}
-	if len(raw) == 0 || len(raw) > maxCtlFrameBytes || json.Unmarshal(raw, &meta) != nil {
-		return
-	}
-	denied := func(why string) {
-		if meta.Kind == "rekey" && !repost {
-			deliver(c, mustJSON(map[string]any{"type": "ctl_result", "kind": meta.Kind, "ok": false, "reason": why}))
-			return
-		}
-		deliver(c, mustJSON(map[string]any{"type": "error", "message": "ctl denied: " + why}))
-	}
-	if meta.Kind != "announce" && meta.Kind != "rekey" {
-		denied("kind")
-		return
-	}
-	if !repost && !c.owns(meta.From) {
-		denied("sender")
-		return
-	}
-	var ann struct {
-		DeviceID string `json:"device_id"`
-		EdPub    string `json:"ed_pub"`
-	}
-	var rot struct {
-		EpochNew uint32   `json:"epoch_new"`
-		Members  []string `json:"members"`
-		Removed  []string `json:"removed"`
-	}
-	if meta.Kind == "announce" && (json.Unmarshal([]byte(meta.Body), &ann) != nil || ann.DeviceID != meta.From) {
-		denied("announce")
-		return
-	}
-	if meta.Kind == "rekey" && (json.Unmarshal([]byte(meta.Body), &rot) != nil || rot.EpochNew == 0) {
-		denied("rotation")
-		return
-	}
-	acc.mu.Lock()
-	defer acc.mu.Unlock()
-	if acc.rotRemoved[meta.From] || (!repost && acc.rotRemoved[c.deviceID]) {
-		denied("removed")
-		return
-	}
-	bound, known := acc.ctlKeys[meta.From]
-	switch {
-	case known && !verifyCtl(bound, meta.Kind, meta.From, meta.Body, meta.Sig):
-		denied("signature")
-		return
-	case !known && (meta.Kind != "announce" || !verifyCtl(ann.EdPub, meta.Kind, meta.From, meta.Body, meta.Sig)):
-		denied("unknown signer")
-		return
-	}
-	key := meta.Kind + "/" + meta.From
-	if meta.Kind == "rekey" {
-		key = "rekey" // the account's current rotation: exactly one
-		if cur, ok := acc.ctl[key]; ok && string(cur.raw) == string(raw) {
-			cur.ms = nowMs() // the same rotation re-posted: keep its place in the order
-			acc.ctl[key] = cur
-			if !repost {
-				deliver(c, mustJSON(map[string]any{"type": "ctl_result", "kind": "rekey", "ok": true, "epoch": rot.EpochNew}))
-			}
-			return
-		}
-		if acc.rotEpoch != 0 && rot.EpochNew != acc.rotEpoch+1 {
-			denied(fmt.Sprintf("epoch %d is not the next one (current %d)", rot.EpochNew, acc.rotEpoch))
-			return
-		}
-		if acc.rotMembers != nil && !acc.rotMembers[meta.From] {
-			denied("author is not a member")
-			return
-		}
-	} else if _, exists := acc.ctl[key]; !exists && !known && len(acc.ctl) >= maxCtlEntriesPerAccount {
-		// The quota limits NEW ids only: a known device can always replace its own announce.
-		deliver(c, mustJSON(map[string]any{"type": "error", "message": "ctl quota exceeded"}))
-		return
-	}
-	if !known {
-		acc.ctlKeys[meta.From] = ann.EdPub
-	}
-	if meta.Kind == "rekey" {
-		acc.rotEpoch = rot.EpochNew
-		acc.rotMembers = map[string]bool{}
-		for _, m := range rot.Members {
-			acc.rotMembers[m] = true
-		}
-		for _, r := range rot.Removed {
-			acc.rotRemoved[r] = true
-			delete(acc.ctl, "announce/"+r) // no longer replayed to anyone
-		}
-	}
-	acc.ctlSeq++
-	frame := mustJSON(map[string]any{"type": "ctl", "seq": acc.ctlSeq, "ctl": raw})
-	acc.ctl[key] = ctlEntry{frame: frame, raw: append(json.RawMessage(nil), raw...), ms: nowMs(), seq: acc.ctlSeq}
-	if meta.Kind == "rekey" && !repost {
-		deliver(c, mustJSON(map[string]any{"type": "ctl_result", "kind": "rekey", "ok": true, "epoch": rot.EpochNew}))
-	}
-	// Forward now, under acc.mu, without blocking: every peer gets control messages in arrival
-	// order. A peer whose queue is full is torn down; the stored message replays on reconnect.
-	for cc := range acc.conns {
-		if cc != c && cc.proto >= protoReliable && !cc.enqueue(outMsg{data: frame}, 0) {
-			log.Printf("ctl DROPPED kind=%s device=%s (conn torn down)", meta.Kind, cc.deviceID)
-			cc.teardown()
-		}
-	}
-	log.Printf("ctl account=%s kind=%s from=%s repost=%v len=%d", accName, meta.Kind, meta.From, repost, len(raw))
 }
 
 // handleClipChunk stores and forwards one clip_chunk frame. Forwarded lossily (a receiver that
