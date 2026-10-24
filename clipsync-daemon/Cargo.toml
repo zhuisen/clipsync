@@ -54,9 +54,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Image decode for the canonical pixel-level content fingerprint (loop guard,
 # cross-platform) and for the Windows CF_DIB <-> PNG conversion.
 image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2"
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = [
@@ -66,6 +71,7 @@ windows = { version = "0.58", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
 ] }
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
