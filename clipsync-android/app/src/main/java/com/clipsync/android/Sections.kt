@@ -292,6 +292,9 @@ object Sections {
             return
         }
         val devs = st.optJSONArray("devices")
+        // No roster from the relay this session (startup, or our own link is down): the list is
+        // the last one we saw, so "离线" would be a guess. Say "状态未知" instead, like the desktop.
+        val fresh = st.optBoolean("roster_fresh", false)
         val hidden = ConfigStore.hiddenDevices(act)
         val visible = ArrayList<JSONObject>()
         if (devs != null) for (i in 0 until devs.length()) {
@@ -300,6 +303,10 @@ object Sections {
         }
         if (visible.isEmpty()) {
             into.addView(Ui.text(act, "还没有其他设备", 13f, Ui.TEXT_DIM))
+        }
+        if (!fresh && visible.isNotEmpty()) {
+            into.addView(Ui.text(act, "未连上中转服务器，设备状态未知", 12f, Ui.TEXT_DIM)
+                .also { it.layoutParams = Ui.rowParams(act, 8) })
         }
         if (hidden.isNotEmpty()) {
             into.addView(Ui.text(act, "已隐藏 ${hidden.size} 台离线设备", 12f, Ui.TEXT_DIM))
@@ -323,9 +330,9 @@ object Sections {
             })
             row.addView(Ui.text(act, d.optString("label"), 14f, Ui.TEXT))
             row.addView(View(act).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
-            row.addView(Ui.text(act, if (online) "在线" else "离线", 12f,
+            row.addView(Ui.text(act, if (!fresh) "状态未知" else if (online) "在线" else "离线", 12f,
                 if (online) Ui.GREEN else Ui.TEXT_DIM))
-            if (!online) {
+            if (fresh && !online) {
                 // Offline entries accumulate: the relay roster keeps every device id that ever
                 // connected and only forgets on a relay restart, so re-pairing this phone (a new
                 // identity each time) leaves duplicates. Hiding is local, like the desktop's —
