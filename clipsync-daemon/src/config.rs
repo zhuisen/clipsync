@@ -42,6 +42,9 @@ pub struct FileConfig {
     // Identities this config held before a hardware fork (newest first, bounded). Sent as
     // hello prev_ids so items uploaded under the old identity stay deletable here.
     pub prev_device_uuids: Option<Vec<String>>,
+    // Handle of this config's token + group_key in the OS credential store (see secrets.rs).
+    // Once set, config.json no longer holds those two values.
+    pub secret_ref: Option<String>,
 }
 
 /// Load the raw config as a JSON object (for shallow-merge updates).
@@ -404,6 +407,7 @@ pub fn write_template(path: &Path) -> std::io::Result<()> {
         device_uuid: Some(crate::model::to_hex(&crate::crypto::random_bytes::<16>())),
         device_hw: hardware_fingerprint(), // bound to the machine that wrote the template
         prev_device_uuids: None,
+        secret_ref: None,
     };
     write_secure(path, serde_json::to_string_pretty(&tmpl).unwrap().as_bytes())
 }

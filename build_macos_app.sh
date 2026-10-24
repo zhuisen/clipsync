@@ -54,9 +54,15 @@ SIGN_IDENTITY="Clipsync Self-Signed"
 if security find-identity -p codesigning 2>/dev/null | grep -q "$SIGN_IDENTITY"; then
   echo "== codesign with stable identity '$SIGN_IDENTITY' (grants persist across updates) =="
   codesign --force --deep --sign "$SIGN_IDENTITY" "$APP" 2>&1 | tail -1
-else
-  echo "== ad-hoc codesign — run ./setup-signing.sh ONCE so grants survive updates =="
+elif [ "${ALLOW_ADHOC:-0}" = "1" ]; then
+  echo "== ad-hoc codesign (ALLOW_ADHOC=1: local experiment only, never ship this build) =="
   codesign --force --deep -s - "$APP" 2>&1 | tail -1
+else
+  # ★ Since v1.0 the group_key and the device key live in the Keychain, and Keychain access is
+  # granted to the app's code identity. An ad-hoc build has a NEW identity every time: every
+  # update would prompt for the Keychain and lose the Accessibility grant (auto-paste). Refuse.
+  echo "ABORT: signing identity '$SIGN_IDENTITY' not found. Run ./setup-signing.sh once (or ALLOW_ADHOC=1 for a throwaway local build)." >&2
+  exit 1
 fi
 
 echo "== build $DMG =="

@@ -7,7 +7,7 @@ use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 #[tauri::command]
 pub(crate) fn get_config(state: State<AppState>) -> Value {
-    let f = config::load(&state.cfg_path);
+    let f = clipsync_daemon::secrets::load_config(&state.cfg_path, state.store.as_ref());
     let has_token = f.token.as_deref().map(|t| !t.is_empty() && !t.starts_with('<')).unwrap_or(false);
     let has_gk = f.group_key.as_deref().map(|t| !t.is_empty() && !t.starts_with('<')).unwrap_or(false);
     // ★ Whether this session has received the relay's roster. When it has not (startup, or any
@@ -67,6 +67,8 @@ pub(crate) fn get_config(state: State<AppState>) -> Value {
         "auto_update_check": f.auto_update_check.unwrap_or(false),
         "hidden_devices": f.hidden_devices.clone().unwrap_or_default(),
         "cfg_path": state.cfg_path.display().to_string(),
+        "secrets_in_keychain": f.secret_ref.is_some() && state.secret_warning.is_none(),
+        "secret_warning": state.secret_warning.clone(),
     })
 }
 #[tauri::command]

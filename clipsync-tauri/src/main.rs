@@ -20,7 +20,7 @@ use pairing::*;
 
 use clipsync_daemon::platform::Clipboard;
 use clipsync_daemon::sync::{self, CmdTx, Devices, EngineFlags, Flags, History, Stash};
-use clipsync_daemon::{config, model};
+use clipsync_daemon::{config, secrets, model};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +68,10 @@ pub(crate) struct AppState {
     /// Why the engine isn't running despite a configured account (e.g. the device identity
     /// couldn't be persisted). Surfaced via StateDto.engine_error; None in the normal case.
     pub(crate) engine_error: Option<String>,
+    /// OS credential store holding token / group_key / the device key (secrets.rs).
+    pub(crate) store: Arc<dyn secrets::SecretStore>,
+    /// Why token + group_key are still in config.json (the credential store failed), for the UI.
+    pub(crate) secret_warning: Option<String>,
 }
 
 
@@ -126,7 +130,22 @@ pub(crate) fn main() {
     let _log_guard = cfg_path.parent().and_then(init_logging);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "clipsync starting");
 
-    let file = config::load(&cfg_path);
+    // Move token + group_key out of config.json into the OS credential store. On failure they
+    // stay in the file (sync keeps working) and the settings panel says why.
+    let store: Arc<dyn secrets::SecretStore> = Arc::from(secrets::platform_store(&cfg_path));
+    let secret_warning = match secrets::migrate_to_store(&cfg_path, store.as_ref()) {
+        Ok(m) => {
+            if m == secrets::Migration::Moved {
+                tracing::info!("token + group_key moved to the OS credential store");
+            }
+            None
+        }
+        Err(e) => {
+            tracing::warn!("credential store migration failed: {e}");
+            Some(format!("密钥仍保存在 config.json：系统钥匙串不可用（{e}）"))
+        }
+    };
+    let file = secrets::load_config(&cfg_path, store.as_ref());
     let history_path = cfg_path.with_file_name("history.json");
     // Harden existing files at startup, not only on write: a config.json created before this
     // version stays 0644 (group_key + token world-readable) until the user next changes a
@@ -246,6 +265,8 @@ pub(crate) fn main() {
         last_drop_at: last_drop_at.clone(),
         thumb_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         engine_error,
+        store: store.clone(),
+        secret_warning,
     };
 
     let exiting = Arc::new(AtomicBool::new(false));

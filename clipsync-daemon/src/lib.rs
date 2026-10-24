@@ -5,6 +5,7 @@ pub mod model;
 pub mod pairing;
 pub mod pairing_ws;
 pub mod platform;
+pub mod secrets;
 pub mod sync;
 
 /// Ensure the process-wide rustls CryptoProvider is `ring` before any wss connect. rustls 0.23

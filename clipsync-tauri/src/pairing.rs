@@ -9,7 +9,7 @@ use tauri::{Emitter, Manager, State};
 /// NOTE: this contains the E2EE secret — it's a transfer mechanism, not a public id.
 #[tauri::command]
 pub(crate) fn generate_pair_code(state: State<AppState>) -> Result<String, String> {
-    let f = config::load(&state.cfg_path);
+    let f = clipsync_daemon::secrets::load_config(&state.cfg_path, state.store.as_ref());
     let token = f
         .token
         .filter(|t| !t.is_empty() && !t.starts_with('<'))
@@ -95,7 +95,7 @@ pub(crate) const DEFAULT_PAIR_URL: &str = "wss://clip.doushutangmu.com/pair";
 /// display) then `pair-result` ({ok:true} linked / {ok:false,error}).
 #[tauri::command]
 pub(crate) fn pair_host_start(app: tauri::AppHandle, state: State<AppState>) -> Result<(), String> {
-    let f = config::load(&state.cfg_path);
+    let f = clipsync_daemon::secrets::load_config(&state.cfg_path, state.store.as_ref());
     let token = f
         .token
         .filter(|t| !t.is_empty() && !t.starts_with('<'))

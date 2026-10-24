@@ -1,0 +1,323 @@
+//! Where the group credentials and the device key live.
+//!
+//! config.json used to hold the relay token and the group_key in plain text, protected only by
+//! 0600. On macOS and Windows they now move to the OS credential store (Keychain / Credential
+//! Manager); config.json keeps only `secret_ref`, a random handle naming the keychain entries.
+//! A copied config.json therefore carries no key: on another machine it finds nothing under
+//! that handle and the device must pair again — which is the point.
+//!
+//! The device seed (the root of this device's signing and envelope keys, see `membership`)
+//! is stored the same way, keyed by device_uuid, so a hardware fork of the identity also gets a
+//! fresh key without any extra logic.
+//!
+//! The mock CLI and Android use [`ConfigFileStore`]: the values sit in a `secrets` map inside
+//! config.json (Android encrypts that file with a Keystore key on the Kotlin side).
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub trait SecretStore: Send + Sync {
+    fn get(&self, key: &str) -> Result<Option<String>, String>;
+    fn set(&self, key: &str, value: &str) -> Result<(), String>;
+    fn delete(&self, key: &str) -> Result<(), String>;
+}
+
+pub const KEYCHAIN_SERVICE: &str = "com.clipsync.app";
+
+/// The OS credential store (macOS Keychain / Windows Credential Manager).
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub struct KeyringStore;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl SecretStore for KeyringStore {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        let e = keyring::Entry::new(KEYCHAIN_SERVICE, key).map_err(|e| e.to_string())?;
+        match e.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        keyring::Entry::new(KEYCHAIN_SERVICE, key)
+            .and_then(|e| e.set_password(value))
+            .map_err(|e| e.to_string())
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        match keyring::Entry::new(KEYCHAIN_SERVICE, key).and_then(|e| e.delete_credential()) {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Values in a `secrets` object inside config.json (mock CLI, Android, tests).
+pub struct ConfigFileStore {
+    pub path: PathBuf,
+}
+
+impl ConfigFileStore {
+    fn map(&self) -> BTreeMap<String, String> {
+        crate::config::load_value(&self.path)
+            .get("secrets")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+    fn write(&self, m: BTreeMap<String, String>) -> Result<(), String> {
+        crate::config::merge_save(&self.path, &serde_json::json!({ "secrets": m })).map_err(|e| e.to_string())
+    }
+}
+
+impl SecretStore for ConfigFileStore {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        Ok(self.map().get(key).cloned())
+    }
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        let mut m = self.map();
+        m.insert(key.to_string(), value.to_string());
+        self.write(m)
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        let mut m = self.map();
+        m.remove(key);
+        self.write(m)
+    }
+}
+
+/// In-memory store for tests, with a switch that makes every call fail.
+#[derive(Default)]
+pub struct MemStore {
+    pub map: std::sync::Mutex<BTreeMap<String, String>>,
+    pub fail: std::sync::atomic::AtomicBool,
+}
+
+impl SecretStore for MemStore {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("store unavailable".into());
+        }
+        Ok(self.map.lock().unwrap().get(key).cloned())
+    }
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("store unavailable".into());
+        }
+        self.map.lock().unwrap().insert(key.into(), value.into());
+        Ok(())
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.map.lock().unwrap().remove(key);
+        Ok(())
+    }
+}
+
+fn token_key(r: &str) -> String {
+    format!("{r}:token")
+}
+fn gk_key(r: &str) -> String {
+    format!("{r}:group_key")
+}
+pub fn seed_key(device_uuid_hex: &str) -> String {
+    format!("device:{device_uuid_hex}:seed")
+}
+
+/// The store the desktop app uses.
+pub fn platform_store(cfg_path: &Path) -> Box<dyn SecretStore> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let _ = cfg_path;
+        Box::new(KeyringStore)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Box::new(ConfigFileStore { path: cfg_path.to_path_buf() })
+    }
+}
+
+/// config.json with token / group_key filled in from the store when the file holds a
+/// `secret_ref` instead of the values. A file that still holds them (not yet migrated, or a
+/// store that failed) is returned as is.
+pub fn load_config(path: &Path, store: &dyn SecretStore) -> crate::config::FileConfig {
+    let mut f = crate::config::load(path);
+    if let Some(r) = f.secret_ref.clone() {
+        if f.token.is_none() {
+            f.token = store.get(&token_key(&r)).ok().flatten();
+        }
+        if f.group_key.is_none() {
+            f.group_key = store.get(&gk_key(&r)).ok().flatten();
+        }
+    }
+    f
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Migration {
+    /// Nothing in the file to move.
+    NotNeeded,
+    /// Moved and verified; config.json no longer holds them.
+    Moved,
+}
+
+/// Move token + group_key out of config.json into the store. ★ Order matters, because a lost
+/// group_key means re-pairing every device: write to the store, READ BACK and compare, and only
+/// then remove the values from the file. Any failure leaves the file untouched (and returns the
+/// reason, for the UI). No plaintext backup is made — that would recreate the file we are
+/// trying to retire.
+pub fn migrate_to_store(path: &Path, store: &dyn SecretStore) -> Result<Migration, String> {
+    let f = crate::config::load(path);
+    let (token, gk) = (f.token.clone(), f.group_key.clone());
+    if token.is_none() && gk.is_none() {
+        return Ok(Migration::NotNeeded);
+    }
+    let r = f.secret_ref.clone().unwrap_or_else(|| crate::model::to_hex(&crate::crypto::random_bytes::<16>()));
+    let pairs: Vec<(String, String)> = [(token_key(&r), token), (gk_key(&r), gk)]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k, v)))
+        .collect();
+    for (k, v) in &pairs {
+        store.set(k, v)?;
+    }
+    for (k, v) in &pairs {
+        if store.get(k)?.as_deref() != Some(v.as_str()) {
+            return Err(format!("钥匙串读回校验失败（{k}）"));
+        }
+    }
+    let mut patch = serde_json::json!({ "secret_ref": r });
+    for (field, present) in [("token", f.token.is_some()), ("group_key", f.group_key.is_some())] {
+        if present {
+            patch[field] = serde_json::Value::Null;
+        }
+    }
+    crate::config::merge_save(path, &patch).map_err(|e| e.to_string())?;
+    Ok(Migration::Moved)
+}
+
+/// Store a new group_key for this config (key rotation). Same discipline: written and read
+/// back before the caller switches over to it.
+pub fn set_group_key(path: &Path, store: &dyn SecretStore, gk_hex: &str) -> Result<(), String> {
+    let f = crate::config::load(path);
+    match f.secret_ref {
+        Some(r) => {
+            store.set(&gk_key(&r), gk_hex)?;
+            if store.get(&gk_key(&r))?.as_deref() != Some(gk_hex) {
+                return Err("钥匙串读回校验失败（group_key）".into());
+            }
+            Ok(())
+        }
+        None => crate::config::merge_save(path, &serde_json::json!({ "group_key": gk_hex })).map_err(|e| e.to_string()),
+    }
+}
+
+/// This device's 32-byte key seed: created on first use. A store failure is an error — the
+/// caller runs without a device key rather than with one that would change on every launch.
+pub fn device_seed(store: &dyn SecretStore, device_uuid_hex: &str) -> Result<[u8; 32], String> {
+    let k = seed_key(device_uuid_hex);
+    if let Some(v) = store.get(&k)? {
+        if let Ok(b) = crate::model::from_hex(&v) {
+            if let Ok(a) = <[u8; 32]>::try_from(b) {
+                return Ok(a);
+            }
+        }
+        return Err("device seed in the store is malformed".into());
+    }
+    let seed = crate::crypto::random_bytes::<32>();
+    let hex = crate::model::to_hex(&seed);
+    store.set(&k, &hex)?;
+    if store.get(&k)?.as_deref() != Some(hex.as_str()) {
+        return Err("device seed read-back failed".into());
+    }
+    Ok(seed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_cfg(body: serde_json::Value) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("clipsync-secrets-{}", crate::model::to_hex(&crate::crypto::random_bytes::<8>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        std::fs::write(&p, serde_json::to_vec(&body).unwrap()).unwrap();
+        p
+    }
+
+    #[test]
+    fn migration_moves_secrets_and_strips_the_file() {
+        let p = tmp_cfg(serde_json::json!({"relay":"wss://r","account":"me","token":"tok","group_key":"ab".repeat(32)}));
+        let store = MemStore::default();
+        assert_eq!(migrate_to_store(&p, &store).unwrap(), Migration::Moved);
+        let raw = std::fs::read_to_string(&p).unwrap();
+        assert!(!raw.contains("\"tok\"") && !raw.contains(&"ab".repeat(32)), "secrets must leave config.json: {raw}");
+        let f = load_config(&p, &store);
+        assert_eq!(f.token.as_deref(), Some("tok"));
+        assert_eq!(f.group_key, Some("ab".repeat(32)));
+        assert_eq!(f.relay.as_deref(), Some("wss://r"), "the rest of the file is untouched");
+        assert_eq!(migrate_to_store(&p, &store).unwrap(), Migration::NotNeeded, "idempotent");
+    }
+
+    /// ★ A lost group_key means re-pairing every device: when the store fails, the file must keep
+    /// the secrets.
+    #[test]
+    fn keychain_migration_requires_readback() {
+        let p = tmp_cfg(serde_json::json!({"token":"tok","group_key":"cd".repeat(32)}));
+        let store = MemStore::default();
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(migrate_to_store(&p, &store).is_err());
+        let f = crate::config::load(&p);
+        assert_eq!(f.token.as_deref(), Some("tok"));
+        assert_eq!(f.group_key, Some("cd".repeat(32)));
+
+        // a store that accepts writes but returns something else must also stop the strip
+        struct Liar;
+        impl SecretStore for Liar {
+            fn get(&self, _: &str) -> Result<Option<String>, String> { Ok(Some("other".into())) }
+            fn set(&self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+            fn delete(&self, _: &str) -> Result<(), String> { Ok(()) }
+        }
+        assert!(migrate_to_store(&p, &Liar).is_err());
+        assert_eq!(crate::config::load(&p).group_key, Some("cd".repeat(32)));
+    }
+
+    /// ★ A config.json copied to another machine carries no key.
+    #[test]
+    fn copied_config_without_the_keychain_has_no_secrets() {
+        let p = tmp_cfg(serde_json::json!({"token":"tok","group_key":"ef".repeat(32)}));
+        assert_eq!(migrate_to_store(&p, &MemStore::default()).unwrap(), Migration::Moved);
+        let other_machine = MemStore::default();
+        let f = load_config(&p, &other_machine);
+        assert!(f.token.is_none() && f.group_key.is_none());
+    }
+
+    #[test]
+    fn device_seed_is_stable_and_per_identity() {
+        let s = MemStore::default();
+        let a = device_seed(&s, "aa").unwrap();
+        assert_eq!(device_seed(&s, "aa").unwrap(), a);
+        assert_ne!(device_seed(&s, "bb").unwrap(), a, "a forked identity gets its own key");
+        s.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(device_seed(&s, "cc").is_err());
+    }
+
+    #[test]
+    fn config_file_store_roundtrip() {
+        let p = tmp_cfg(serde_json::json!({"relay":"x"}));
+        let s = ConfigFileStore { path: p.clone() };
+        s.set("k", "v").unwrap();
+        assert_eq!(s.get("k").unwrap().as_deref(), Some("v"));
+        assert_eq!(crate::config::load(&p).relay.as_deref(), Some("x"));
+        s.delete("k").unwrap();
+        assert_eq!(s.get("k").unwrap(), None);
+    }
+
+    /// Real Keychain / Credential Manager round trip. Ignored by default: it touches the user's
+    /// keychain (and an unsigned test binary may trigger an access prompt).
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    #[ignore]
+    fn os_keychain_roundtrip() {
+        let k = format!("test:{}", crate::model::to_hex(&crate::crypto::random_bytes::<8>()));
+        KeyringStore.set(&k, "value").unwrap();
+        assert_eq!(KeyringStore.get(&k).unwrap().as_deref(), Some("value"));
+        KeyringStore.delete(&k).unwrap();
+        assert_eq!(KeyringStore.get(&k).unwrap(), None);
+    }
+}
