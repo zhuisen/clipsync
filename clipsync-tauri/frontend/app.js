@@ -787,6 +787,10 @@ function highlightSel() {
   if (selIndex >= 0 && cards[selIndex]) cards[selIndex].scrollIntoView({ block: "nearest" });
 }
 async function copyByKey(key, close, plain) {
+  if (close && cfg.auto_paste) {                 // auto-paste: the backend copies, hides and pastes
+    try { await invoke("paste_item", { key, plain: !!plain }); } catch (e) { toast(String(e)); }
+    return;
+  }
   try { await invoke(plain ? "copy_item_plain" : "copy_item", { key }); }
   catch (e) { toast("复制失败：" + e); return; } // 静默失败是整类 bug 的根：全部要有声
   if (close) { try { await T.window.getCurrentWindow().hide(); } catch (e) {} }   // window vanishing IS the confirmation

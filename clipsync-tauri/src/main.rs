@@ -18,7 +18,7 @@ use cmd_config::*;
 use update::*;
 use pairing::*;
 
-use clipsync_daemon::platform::Clipboard;
+use clipsync_daemon::platform::{paste, Clipboard};
 use clipsync_daemon::sync::{self, CmdTx, Devices, EngineFlags, Flags, History, Stash};
 use clipsync_daemon::{config, secrets, model};
 use serde_json::json;
@@ -378,6 +378,7 @@ pub(crate) fn main() {
             get_state,
             copy_item,
             copy_item_plain,
+            paste_item,
             clear_history,
             toggle_pin,
             add_stash,

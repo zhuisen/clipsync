@@ -4,6 +4,7 @@
 
 pub mod mock;
 pub mod ocr;
+pub mod paste;
 // Portable (not cfg-gated) so the byte-level DIB layout is unit-testable everywhere.
 pub mod dib;
 #[cfg(target_os = "macos")]

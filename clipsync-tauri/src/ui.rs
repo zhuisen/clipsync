@@ -42,6 +42,7 @@ pub(crate) fn apply_panel_mode(win: &tauri::WebviewWindow, popover: bool, saved:
 /// never persists as the landing view. NOT used by set_panel_mode's show (the config
 /// panel is open there while the user switches modes — resetting would close it).
 pub(crate) fn show_panel(w: &tauri::WebviewWindow) {
+    paste::remember_target(); // before we take focus: the app auto-paste goes back to
     let _ = w.show();
     let _ = w.set_focus();
     let _ = w.emit("reset-view", ());

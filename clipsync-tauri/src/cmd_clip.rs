@@ -274,6 +274,30 @@ pub(crate) fn copy_item_plain(state: State<AppState>, key: String) {
     }
 }
 
+/// Auto-paste (opt-in): copy the item, hide the panel, give focus back to the app the user was
+/// in and send ⌘V / Ctrl+V. Without permission (macOS Accessibility) the item is still copied,
+/// the system prompt is shown once and the error says what to do.
+#[tauri::command]
+pub(crate) async fn paste_item(app: tauri::AppHandle, state: State<'_, AppState>, key: String, plain: bool) -> Result<(), String> {
+    if plain {
+        copy_item_plain(state, key);
+    } else {
+        copy_item(state, key);
+    }
+    if !paste::can_paste(false) {
+        paste::can_paste(true);
+        return Err("已复制。自动粘贴需要「辅助功能」权限：请在系统设置中允许 Clipsync。".into());
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    let r = tauri::async_runtime::spawn_blocking(paste::paste_into_target).await.map_err(|e| e.to_string())?;
+    if let Err(e) = &r {
+        tracing::warn!("auto-paste failed: {e}");
+    }
+    r
+}
+
 #[tauri::command]
 pub(crate) fn clear_history(state: State<AppState>) {
     if let Ok(mut v) = state.history.lock() {

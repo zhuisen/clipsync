@@ -118,6 +118,9 @@ pub(crate) fn set_config(app: tauri::AppHandle, state: State<AppState>, patch: V
     if let Some(v) = patch.get("retention").and_then(|v| v.as_u64()) {
         state.flags.history_cap.store((v as usize).max(1), Ordering::Relaxed);
     }
+    if patch.get("auto_paste").and_then(|v| v.as_bool()) == Some(true) {
+        paste::can_paste(true); // macOS: ask for Accessibility now, not on the first paste
+    }
     if let Some(v) = patch.get("retention_days").and_then(|v| v.as_u64()) {
         state.flags.retention_days.store(v.min(3650) as u32, Ordering::Relaxed);
     }
