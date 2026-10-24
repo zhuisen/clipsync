@@ -337,6 +337,28 @@ pub(crate) fn main() {
         });
     }
 
+    // OCR worker: one image at a time, newest first, so screenshots become searchable by the
+    // words in them. Runs on-device only; the recognised text is never logged.
+    {
+        let path = history_path.clone();
+        let ex = exiting.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(20)); // let startup settle
+            while !ex.load(Ordering::SeqCst) {
+                let Some((key, png)) = clipsync_daemon::history_db::next_ocr(&path) else {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    continue;
+                };
+                let text = clipsync_daemon::platform::ocr::recognize(&png);
+                if let Err(e) = clipsync_daemon::history_db::set_ocr(&path, &key, text.as_deref(), clipsync_daemon::history_db::OCR_DONE) {
+                    tracing::warn!("ocr result not saved: {e}");
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2)); // stay a background task
+            }
+        });
+    }
+
     let app = tauri::Builder::default()
         // MUST be the first plugin registered. A second launch (e.g. a Windows update that
         // left the old build running, or double-launching the exe) would otherwise start a
