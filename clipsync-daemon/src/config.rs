@@ -18,7 +18,9 @@ pub struct FileConfig {
     pub sync_enabled: Option<bool>,
     pub image_sync: Option<bool>,
     pub retention: Option<usize>,
-    pub autoclean_7d: Option<bool>,
+    pub autoclean_7d: Option<bool>, // pre-v1.0; read once as retention_days = 7
+    // Days of unpinned history to keep (0 = no time limit): 0 / 1 / 7 / 30 / 90.
+    pub retention_days: Option<u32>,
     pub launch_at_login: Option<bool>,
     pub theme: Option<String>,
     pub hotkey: Option<String>,
@@ -147,6 +149,11 @@ pub fn default_path() -> PathBuf {
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home).join(".config/clipsync/config.json")
+}
+
+/// Days of history to keep, honouring the pre-v1.0 7-day toggle.
+pub fn retention_days(f: &FileConfig) -> u32 {
+    f.retention_days.unwrap_or(if f.autoclean_7d == Some(true) { 7 } else { 0 })
 }
 
 pub fn load(path: &Path) -> FileConfig {
@@ -395,7 +402,8 @@ pub fn write_template(path: &Path) -> std::io::Result<()> {
         sync_enabled: Some(true),
         image_sync: Some(true),
         retention: Some(200),
-        autoclean_7d: Some(false),
+        autoclean_7d: None,
+        retention_days: Some(0),
         launch_at_login: Some(false),
         theme: Some("dark".to_string()),
         hotkey: Some("CommandOrControl+Shift+V".to_string()),

@@ -36,7 +36,7 @@ pub fn clip_key_matches(h: &HistoryItem, key: &str) -> bool {
 }
 
 
-pub(super) fn push_history(hist: &Option<History>, mut item: HistoryItem, cap: usize, autoclean_7d: bool) {
+pub(super) fn push_history(hist: &Option<History>, mut item: HistoryItem, cap: usize, retention_days: u32) {
     if let Some(h) = hist {
         if let Ok(mut v) = h.lock() {
             // move-to-top dedup: drop any existing entry with identical content, then
@@ -61,12 +61,8 @@ pub(super) fn push_history(hist: &Option<History>, mut item: HistoryItem, cap: u
             }
             v.retain(|e| !same(e));
             v.push(item);
-            // auto-clean entries older than 7 days (config panel toggle) — never evict
-            // pinned items.
-            if autoclean_7d {
-                let cutoff = now_ms().saturating_sub(SEVEN_DAYS_MS);
-                v.retain(|e| e.pinned || e.ts_ms >= cutoff);
-            }
+            // time-based retention (config panel) — never evicts pinned items.
+            drop_expired(&mut v, retention_days, now_ms());
             // enforce the retention cap by dropping only the OLDEST UNPINNED entries.
             let cap = cap.max(1);
             while v.len() > cap {
@@ -103,12 +99,18 @@ pub(super) fn current_cap(flags: &Option<Flags>) -> usize {
         .unwrap_or(HISTORY_CAP)
 }
 
-pub(super) fn current_autoclean(flags: &Option<Flags>) -> bool {
+pub(super) fn current_retention_days(flags: &Option<Flags>) -> u32 {
     use std::sync::atomic::Ordering;
-    flags
-        .as_ref()
-        .map(|f| f.autoclean_7d.load(Ordering::Relaxed))
-        .unwrap_or(false)
+    flags.as_ref().map(|f| f.retention_days.load(Ordering::Relaxed)).unwrap_or(0)
+}
+
+/// Drop unpinned items older than `days` (0 = no time limit).
+pub fn drop_expired(v: &mut Vec<HistoryItem>, days: u32, now: u64) {
+    if days == 0 {
+        return;
+    }
+    let cutoff = now.saturating_sub(days as u64 * DAY_MS);
+    v.retain(|e| e.pinned || e.ts_ms >= cutoff);
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -128,7 +130,8 @@ pub(super) struct PersistedItem {
     pub(super) fp: Option<String>,
 }
 
-/// Load clipboard history from disk (empty Vec on any error — best-effort).
+/// Read a legacy history.json (empty Vec on any error — best-effort). Only `history_db::load`
+/// calls this, to import it once.
 pub fn load_history(path: &std::path::Path) -> Vec<HistoryItem> {
     let data = match std::fs::read(path) {
         Ok(d) => d,
@@ -153,8 +156,10 @@ pub fn load_history(path: &std::path::Path) -> Vec<HistoryItem> {
         .collect()
 }
 
-/// Persist clipboard history (images base64-encoded) via atomic temp-write + rename.
-pub fn save_history(path: &std::path::Path, items: &[HistoryItem]) {
+/// The legacy history.json writer — kept only so tests can build a pre-v1.0 file to import.
+/// History is persisted by `history_db` now.
+#[cfg(test)]
+pub fn save_history_json_for_tests(path: &std::path::Path, items: &[HistoryItem]) {
     let persisted: Vec<PersistedItem> = items
         .iter()
         .map(|h| PersistedItem {

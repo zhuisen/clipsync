@@ -146,7 +146,8 @@ pub(crate) fn main() {
         }
     };
     let file = secrets::load_config(&cfg_path, store.as_ref());
-    let history_path = cfg_path.with_file_name("history.json");
+    // SQLite since v1.0; the first load imports history.json and renames it to .bak.
+    let history_path = cfg_path.with_file_name("history.db");
     // Harden existing files at startup, not only on write: a config.json created before this
     // version stays 0644 (group_key + token world-readable) until the user next changes a
     // setting. Do it every launch so existing installs are closed without a config edit.
@@ -162,14 +163,14 @@ pub(crate) fn main() {
     let history: History = Arc::new(Mutex::new(Vec::new()));
     // restore persisted history (incl. pins) so a restart doesn't lose it
     if let Ok(mut v) = history.lock() {
-        *v = sync::load_history(&history_path);
+        *v = clipsync_daemon::history_db::load(&history_path);
     }
     let stash: Stash = Arc::new(Mutex::new(Vec::new()));
     let flags: Flags = Arc::new(EngineFlags::new(
         !file.sync_enabled.unwrap_or(true),
         file.image_sync.unwrap_or(true),
         file.retention.unwrap_or(200),
-        file.autoclean_7d.unwrap_or(false),
+        config::retention_days(&file),
     ));
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let devices: Devices = Arc::new(Mutex::new(Vec::new()));
@@ -259,6 +260,7 @@ pub(crate) fn main() {
     let cfg_path_exit = cfg_path.clone();
 
     let history_save = history.clone();
+    let flags_saver = flags.clone();
     let history_exit = history.clone();
     let state = AppState {
         history,
@@ -297,10 +299,19 @@ pub(crate) fn main() {
         let ex = exiting.clone();
         std::thread::spawn(move || {
             let mut last_sig = (usize::MAX, 0u64, 0usize);
+            let mut ticks: u32 = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(4));
                 if ex.load(Ordering::SeqCst) {
                     break;
+                }
+                // Time-based retention also needs to run when nothing new arrives (~hourly).
+                ticks = ticks.wrapping_add(1);
+                if ticks % 900 == 1 {
+                    let days = flags_saver.retention_days.load(Ordering::Relaxed);
+                    if let Ok(mut v) = h.lock() {
+                        sync::drop_expired(&mut v, days, model::now_ms());
+                    }
                 }
                 // Cheap path when idle: compute the signature under a brief lock and
                 // ONLY clone the (possibly image-heavy) history when it actually changed.
@@ -315,7 +326,10 @@ pub(crate) fn main() {
                     }
                     Err(_) => continue,
                 };
-                sync::save_history(&path, &snap);
+                if let Err(e) = clipsync_daemon::history_db::save(&path, &snap) {
+                    tracing::warn!("history save failed: {e}");
+                    last_sig = (usize::MAX, 0, 0); // retry next tick
+                }
             }
         });
     }
@@ -347,6 +361,7 @@ pub(crate) fn main() {
             download_stash,
             delete_stash,
             remove_device,
+            search_history,
             get_config,
             set_config,
             set_always_on_top,
@@ -636,7 +651,7 @@ pub(crate) fn main() {
         if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
             exiting.store(true, Ordering::SeqCst);
             if let Ok(v) = history_exit.lock() {
-                sync::save_history(&history_path, &v);
+                let _ = clipsync_daemon::history_db::save(&history_path, &v);
             }
             // persist the final window size on quit — only in large-window mode, so the
             // popover's fixed size never overwrites the remembered large-window size.

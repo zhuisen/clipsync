@@ -292,3 +292,18 @@ pub(crate) fn toggle_pin(state: State<AppState>, key: String) {
         }
     }
 }
+
+/// Full-text search over history text and OCR text (history.db). Returns the matching item keys,
+/// newest first. Flushes the in-memory history first (a delta write, normally a no-op) so a clip
+/// copied a moment ago is already searchable.
+#[tauri::command]
+pub(crate) async fn search_history(state: State<'_, AppState>, q: String) -> Result<Vec<String>, String> {
+    let db = state.cfg_path.with_file_name("history.db");
+    let snap = state.history.lock().map(|v| v.clone()).unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        clipsync_daemon::history_db::save(&db, &snap)?;
+        clipsync_daemon::history_db::search(&db, &q)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

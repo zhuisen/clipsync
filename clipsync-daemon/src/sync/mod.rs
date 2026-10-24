@@ -135,7 +135,8 @@ pub struct EngineFlags {
     pub paused: std::sync::atomic::AtomicBool,
     pub image_sync: std::sync::atomic::AtomicBool,
     pub history_cap: std::sync::atomic::AtomicUsize,
-    pub autoclean_7d: std::sync::atomic::AtomicBool,
+    /// Unpinned history older than this many days is dropped (0 = keep until the count cap).
+    pub retention_days: std::sync::atomic::AtomicU32,
     /// Engine connection state for the UI: a `Conn` as u32 (0 offline / 1 connecting / 2 synced).
     /// Written by the engine thread, read by the Tauri command thread (SeqCst).
     pub conn_status: std::sync::atomic::AtomicU32,
@@ -148,13 +149,13 @@ pub struct EngineFlags {
 }
 
 impl EngineFlags {
-    pub fn new(paused: bool, image_sync: bool, cap: usize, autoclean_7d: bool) -> Self {
+    pub fn new(paused: bool, image_sync: bool, cap: usize, retention_days: u32) -> Self {
         use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
         Self {
             paused: AtomicBool::new(paused),
             image_sync: AtomicBool::new(image_sync),
             history_cap: AtomicUsize::new(cap.max(1)),
-            autoclean_7d: AtomicBool::new(autoclean_7d),
+            retention_days: AtomicU32::new(retention_days),
             conn_status: AtomicU32::new(0),
             roster_fresh: AtomicBool::new(false),
             removed: AtomicBool::new(false),
@@ -162,7 +163,7 @@ impl EngineFlags {
     }
 }
 
-const SEVEN_DAYS_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub type Flags = Arc<EngineFlags>;
 

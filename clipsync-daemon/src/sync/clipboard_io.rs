@@ -208,7 +208,7 @@ pub(super) fn poll_clipboard(
     st.last_local_copy_at = now_ms(); // protect clipboard from remote overwrites for a grace window
     st.clipboard_local_unsynced = false; // successfully broadcast -> the local content is now synced
     st.set_current(&fp); // the clipboard now holds this; a bounce-back must not re-broadcast
-    push_history(history, hist, current_cap(flags), current_autoclean(flags));
+    push_history(history, hist, current_cap(flags), current_retention_days(flags));
     info!("broadcast local clip (seq={})", st.seq);
     Some(frame)
 }
@@ -339,7 +339,7 @@ pub(super) fn apply_event(
 
     if bundle.is_image() {
         if let Some(png) = bundle.image_png_bytes() {
-            push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: None, image: Some(png.clone()), pinned: false, rtf: None, fp: Some(fp.clone()) }, current_cap(flags), current_autoclean(flags));
+            push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: None, image: Some(png.clone()), pinned: false, rtf: None, fp: Some(fp.clone()) }, current_cap(flags), current_retention_days(flags));
             // respect the image-sync toggle on inbound too (was outbound-only): don't write
             // a remote image to the live clipboard when image sync is off.
             let img_off = !flag(flags, |f| f.image_sync.load(std::sync::atomic::Ordering::Relaxed), true);
@@ -382,7 +382,7 @@ pub(super) fn apply_event(
         // MAX_RTF_BYTES guards BOTH sinks: an oversized RTF is dropped before the OS
         // clipboard AND before history (was filtered for history only — codex S12 r1).
         let rtf = bundle.rtf().filter(|s| s.len() <= MAX_RTF_BYTES);
-        push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: Some(text.to_string()), image: None, pinned: false, rtf: rtf.map(|s| s.to_string()), fp: Some(fp.clone()) }, current_cap(flags), current_autoclean(flags));
+        push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: Some(text.to_string()), image: None, pinned: false, rtf: rtf.map(|s| s.to_string()), fp: Some(fp.clone()) }, current_cap(flags), current_retention_days(flags));
         if history_only {
             debug!(from = %ev.origin, bytes = text.len(), "remote text -> history only (grace/sync-barrier)");
         } else {

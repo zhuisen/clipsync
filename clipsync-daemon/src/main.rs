@@ -127,7 +127,7 @@ async fn main() -> anyhow::Result<()> {
         args.paused,
         !args.no_image_sync,
         args.retention,
-        false,
+        0,
     ));
     let clipboard: Arc<dyn Clipboard> = match clipboard.as_str() {
         "mock" => {

@@ -16,6 +16,7 @@ pub(crate) fn get_config(state: State<AppState>) -> Value {
     // says nothing about the other devices. `last_online` keeps the last-known state so the list
     // does not reshuffle or empty out on every reconnect (docs/review_sync_health_20260923.md,
     // problem 5: the panel read "已同步" with every device, this one included, offline).
+    let retention_days = config::retention_days(&f);
     let roster_fresh = state.flags.roster_fresh.load(Ordering::SeqCst);
     let devices: Vec<Value> = state
         .devices
@@ -59,7 +60,7 @@ pub(crate) fn get_config(state: State<AppState>) -> Value {
         "sync_enabled": f.sync_enabled.unwrap_or(true),
         "image_sync": f.image_sync.unwrap_or(true),
         "retention": f.retention.unwrap_or(200),
-        "autoclean_7d": f.autoclean_7d.unwrap_or(false),
+        "retention_days": retention_days,
         "launch_at_login": f.launch_at_login.unwrap_or(false),
         "theme": f.theme.unwrap_or_else(|| "dark".into()),
         "hotkey": f.hotkey.unwrap_or_else(|| DEFAULT_HOTKEY.into()),
@@ -102,8 +103,8 @@ pub(crate) fn set_config(app: tauri::AppHandle, state: State<AppState>, patch: V
     if let Some(v) = patch.get("retention").and_then(|v| v.as_u64()) {
         state.flags.history_cap.store((v as usize).max(1), Ordering::Relaxed);
     }
-    if let Some(v) = patch.get("autoclean_7d").and_then(|v| v.as_bool()) {
-        state.flags.autoclean_7d.store(v, Ordering::Relaxed);
+    if let Some(v) = patch.get("retention_days").and_then(|v| v.as_u64()) {
+        state.flags.retention_days.store(v.min(3650) as u32, Ordering::Relaxed);
     }
     // config now lives in a separate settings window — tell the main window to re-apply
     // theme / panel_mode (and refresh) live.

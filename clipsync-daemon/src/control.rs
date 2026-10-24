@@ -205,7 +205,7 @@ mod tests {
         let devices: Option<Devices> = Some(Arc::new(Mutex::new(vec![DeviceInfo {
             device_id: "pc".into(), label: "PC".into(), online: true, last_seen: 1, proto: 0,
         }])));
-        let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, false)));
+        let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, 0)));
         assert_eq!(handle("DEVS", &clip, &None, &None, &devices, &flags), "PC|unknown");
         flags.as_ref().unwrap().roster_fresh.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(handle("DEVS", &clip, &None, &None, &devices, &flags), "PC|online");

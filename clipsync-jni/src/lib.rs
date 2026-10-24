@@ -33,7 +33,7 @@ struct Engine {
     /// App-private cache dir: incoming images are spilled here because Android's clipboard takes
     /// a content:// URI, not bytes, and a multi-MB JNI byte array per clip is a bad trade.
     cache_dir: std::path::PathBuf,
-    /// Where history.json lives. Written on stop and on demand — see `nativeSaveHistory`.
+    /// Where history.db lives. Written on stop and on demand — see `nativeSaveHistory`.
     history_path: std::path::PathBuf,
     /// Commands into the running engine (add / delete stash). Unbounded, so a send from the JVM
     /// thread never blocks it.
@@ -181,9 +181,9 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStart(
     // in-memory-only history meant the list was wiped on every one of those. It also broke the
     // widget: its cache persists, so a tap referred to a fingerprint the fresh engine had never
     // seen ("engine has no entry for that clip").
-    let history_path = std::path::PathBuf::from(&dir).join("history.json");
+    let history_path = std::path::PathBuf::from(&dir).join("history.db");
     let history: sync::History =
-        Arc::new(std::sync::Mutex::new(sync::load_history(&history_path)));
+        Arc::new(std::sync::Mutex::new(clipsync_daemon::history_db::load(&history_path)));
     // Wire the stash: it was passed as None, which silently disabled the whole shared-files
     // feature on Android — items arrived at the relay and were dropped on the floor here.
     let stash: sync::Stash = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -191,7 +191,8 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStart(
         false,
         v.get("image_sync").and_then(|x| x.as_bool()).unwrap_or(false),
         v.get("retention").and_then(|x| x.as_u64()).unwrap_or(200) as usize,
-        v.get("autoclean_7d").and_then(|x| x.as_bool()).unwrap_or(false),
+        // Android keeps its 7-day toggle; the engine takes days.
+        if v.get("autoclean_7d").and_then(|x| x.as_bool()).unwrap_or(false) { 7 } else { 0 },
     ));
 
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
@@ -231,7 +232,7 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeStop(
         // Persist BEFORE tearing down: on Android this path runs every time the user leaves the
         // app with background sync off, so it is the normal way the engine ends, not an edge case.
         if let Ok(h) = e.history.lock() {
-            sync::save_history(&e.history_path, &h);
+            let _ = clipsync_daemon::history_db::save(&e.history_path, &h);
         }
         if let Some(rt) = e.runtime.take() {
             // Don't block the calling (often main) thread on in-flight tasks.
@@ -252,7 +253,7 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeSaveHistory(
 ) {
     with_engine(|e| {
         if let Ok(h) = e.history.lock() {
-            sync::save_history(&e.history_path, &h);
+            let _ = clipsync_daemon::history_db::save(&e.history_path, &h);
         }
     });
 }
@@ -807,7 +808,7 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeGetFlags(
             "paused": e.flags.paused.load(SeqCst),
             "image_sync": e.flags.image_sync.load(SeqCst),
             "retention": e.flags.history_cap.load(SeqCst),
-            "autoclean_7d": e.flags.autoclean_7d.load(SeqCst),
+            "autoclean_7d": e.flags.retention_days.load(SeqCst) > 0,
             "version": env!("CARGO_PKG_VERSION"),
         })
         .to_string()
@@ -834,7 +835,7 @@ pub extern "system" fn Java_com_clipsync_android_NativeBridge_nativeSetFlags(
             e.flags.image_sync.store(b, SeqCst);
         }
         if let Some(b) = v.get("autoclean_7d").and_then(|x| x.as_bool()) {
-            e.flags.autoclean_7d.store(b, SeqCst);
+            e.flags.retention_days.store(if b { 7 } else { 0 }, SeqCst);
         }
         if let Some(n) = v.get("retention").and_then(|x| x.as_u64()) {
             e.flags.history_cap.store(n as usize, SeqCst);

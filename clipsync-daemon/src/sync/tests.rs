@@ -774,17 +774,17 @@ fn hitem(fp: Option<&str>, text: Option<&str>, img: Option<Vec<u8>>) -> HistoryI
 #[test]
 fn push_history_dedups_by_fingerprint_not_bytes_or_ts() {
     let h: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
-    push_history(&h, hitem(Some("fp-a"), Some("hello"), None), 200, false);
+    push_history(&h, hitem(Some("fp-a"), Some("hello"), None), 200, 0);
     // same fp, different byte representation -> dedup (move to top, not duplicate)
-    push_history(&h, hitem(Some("fp-a"), Some("hello again"), None), 200, false);
+    push_history(&h, hitem(Some("fp-a"), Some("hello again"), None), 200, 0);
     assert_eq!(h.as_ref().unwrap().lock().unwrap().len(), 1, "same fp must dedup regardless of bytes");
     // different fp but identical ts_ms -> both kept (ts collision must not merge items)
-    push_history(&h, hitem(Some("fp-b"), Some("other"), None), 200, false);
+    push_history(&h, hitem(Some("fp-b"), Some("other"), None), 200, 0);
     assert_eq!(h.as_ref().unwrap().lock().unwrap().len(), 2, "same ts_ms but different fp must NOT merge");
     // pre-fp legacy row + new fp row with identical text -> byte-path still dedups
     // (the legacy row is replaced by the new fp row; total stays 3: fp-a, fp-b, fp-c)
-    push_history(&h, hitem(None, Some("legacy"), None), 200, false);
-    push_history(&h, hitem(Some("fp-c"), Some("legacy"), None), 200, false);
+    push_history(&h, hitem(None, Some("legacy"), None), 200, 0);
+    push_history(&h, hitem(Some("fp-c"), Some("legacy"), None), 200, 0);
     let v = h.as_ref().unwrap().lock().unwrap().clone();
     assert_eq!(v.len(), 3, "legacy byte-path dedup replaces (not appends)");
     assert!(!v.iter().any(|i| i.fp.is_none()), "the pre-fp legacy row must be replaced by the fp row");
@@ -797,7 +797,7 @@ fn push_history_dedups_by_fingerprint_not_bytes_or_ts() {
 fn history_fp_survives_persist_roundtrip() {
     let p = std::env::temp_dir().join(format!("clipsync_hist_{}.json", std::process::id()));
     let _ = std::fs::remove_file(&p);
-    save_history(&p, &[hitem(Some("fp-x"), Some("t"), None), hitem(None, Some("old"), None)]);
+    save_history_json_for_tests(&p, &[hitem(Some("fp-x"), Some("t"), None), hitem(None, Some("old"), None)]);
     let items = load_history(&p);
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].fp.as_deref(), Some("fp-x"));
@@ -1085,7 +1085,7 @@ fn paused_copy_gets_sticky_protection() {
     let mut st = test_state(gk, [2u8; 16]);
     let clip = MockClipboard::new();
     let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
-    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(true /*paused*/, true, 200, false)));
+    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(true /*paused*/, true, 200, 0)));
     clip.user_copy("copied during pause", false, false);
     assert!(poll_clipboard(&mut st, &clip, &history, &flags).is_none(), "paused: no broadcast");
     assert!(st.clipboard_local_unsynced, "a pause-era copy must be protected");
@@ -1221,11 +1221,11 @@ fn history_byte_budget_evicts_oldest_unpinned_only() {
     let h: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
     let big = || vec![0u8; 1024];
     set_history_bytes_cap(2048);
-    push_history(&h, hitem(Some("fp-1"), None, Some(big())), 200, false); // 1024 total
+    push_history(&h, hitem(Some("fp-1"), None, Some(big())), 200, 0); // 1024 total
     let mut pinned = hitem(Some("fp-2"), None, Some(big()));
     pinned.pinned = true;
-    push_history(&h, pinned, 200, false); // 2048 total — at the cap, nothing evicted
-    push_history(&h, hitem(Some("fp-3"), None, Some(big())), 200, false); // 3072 > 2048 -> evict fp-1
+    push_history(&h, pinned, 200, 0); // 2048 total — at the cap, nothing evicted
+    push_history(&h, hitem(Some("fp-3"), None, Some(big())), 200, 0); // 3072 > 2048 -> evict fp-1
     // restore BEFORE asserting so a failed assert can't shrink the budget for other tests
     set_history_bytes_cap(512 * 1024 * 1024);
     let v = h.as_ref().unwrap().lock().unwrap();
@@ -1458,7 +1458,7 @@ fn fresh_of(f: &Option<Flags>) -> bool {
 #[test]
 fn connection_reads_synced_only_once_the_replay_is_done() {
     let mut st = test_state([9u8; 32], [1u8; 16]);
-    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, false)));
+    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, 0)));
     let clip = crate::platform::mock::MockClipboard::new();
 
     set_conn(&flags, Conn::Connecting); // what the reconnect loop sets for a new session
@@ -1474,7 +1474,7 @@ fn connection_reads_synced_only_once_the_replay_is_done() {
 #[test]
 fn an_older_relay_is_synced_at_the_barrier() {
     let mut st = test_state([9u8; 32], [1u8; 16]);
-    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, false)));
+    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, 0)));
     let clip = crate::platform::mock::MockClipboard::new();
     set_conn(&flags, Conn::Connecting);
     handle_server(r#"{"type":"sync_complete","cursor":0}"#, &mut st, &clip, &None, &None, &flags, &None).unwrap();
@@ -1507,7 +1507,7 @@ fn only_the_sync_barrier_marks_the_connection_synced() {
 #[test]
 fn a_disconnect_makes_the_roster_unknown_not_offline() {
     let mut st = test_state([9u8; 32], [1u8; 16]);
-    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, false)));
+    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, 0)));
     let devices: Option<Devices> = Some(Arc::new(Mutex::new(Vec::new())));
     let clip = crate::platform::mock::MockClipboard::new();
 
@@ -1905,4 +1905,21 @@ fn cursor_persists_with_the_watermark() {
     assert_eq!(load_cursor(&p, &cfg), 1_234_567);
     assert_eq!(load_cursor(&p, &test_cfg("me", 2, gk)), 0, "another epoch is another domain");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Time-based retention drops old unpinned items only; 0 days keeps everything.
+#[test]
+fn pinned_survives_retention() {
+    let day = 24 * 60 * 60 * 1000u64;
+    let now = 100 * day;
+    let mut v = vec![
+        HistoryItem { ts_ms: now - 10 * day, pinned: true, ..hitem(Some("old-pinned"), Some("a"), None) },
+        HistoryItem { ts_ms: now - 10 * day, ..hitem(Some("old"), Some("b"), None) },
+        HistoryItem { ts_ms: now - day / 2, ..hitem(Some("fresh"), Some("c"), None) },
+    ];
+    drop_expired(&mut v, 0, now);
+    assert_eq!(v.len(), 3, "0 days = no time limit");
+    drop_expired(&mut v, 7, now);
+    let keys: Vec<_> = v.iter().map(|h| h.fp.clone().unwrap()).collect();
+    assert_eq!(keys, vec!["old-pinned", "fresh"]);
 }

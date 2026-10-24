@@ -1,6 +1,7 @@
 pub mod config;
 pub mod control;
 pub mod crypto;
+pub mod history_db;
 pub mod model;
 pub mod pairing;
 pub mod pairing_ws;
