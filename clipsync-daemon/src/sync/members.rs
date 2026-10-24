@@ -15,6 +15,9 @@ pub type KeySink = Arc<dyn Fn(&[u8; 32], u32) -> Result<(), String> + Send + Syn
 
 /// A re-wrap for the same member at most this often (its announce repeats on every connect).
 const REWRAP_EVERY_MS: u64 = 60_000;
+/// Rekeys held until their signer's announce arrives (the relay replays announces first, but a
+/// live rotation can still overtake one).
+const MAX_PENDING_REKEYS: usize = 8;
 
 pub(super) struct MemberState {
     pub(super) keys: DeviceKeys,
@@ -23,11 +26,12 @@ pub(super) struct MemberState {
     pub(super) gk: [u8; 32],
     pub(super) sink: Option<KeySink>,
     pub(super) rewrapped: HashMap<String, u64>,
+    pub(super) pending_rekeys: Vec<Ctl>,
 }
 
 impl MemberState {
     pub(super) fn new(seed: &[u8; 32], path: PathBuf, gk: [u8; 32], sink: Option<KeySink>) -> Self {
-        Self { keys: DeviceKeys::from_seed(seed), m: Membership::load(&path), path, gk, sink, rewrapped: HashMap::new() }
+        Self { keys: DeviceKeys::from_seed(seed), m: Membership::load(&path), path, gk, sink, rewrapped: HashMap::new(), pending_rekeys: Vec::new() }
     }
 }
 
@@ -49,13 +53,31 @@ pub(super) fn queue_announce(st: &mut State) {
 pub(super) fn on_ctl(st: &mut State, flags: &Option<Flags>, ctl: &Ctl) {
     let (id, epoch) = (st.device_hex.clone(), st.epoch);
     let Some(ms) = st.rel.member.as_mut() else { return };
+    if ctl.kind == crate::membership::KIND_REKEY && ctl.from != id && !ms.m.trusted.contains_key(&ctl.from) {
+        // Not dropped: retried once the signer's announce makes it known.
+        ms.pending_rekeys.retain(|c| c.from != ctl.from);
+        if ms.pending_rekeys.len() >= MAX_PENDING_REKEYS {
+            ms.pending_rekeys.remove(0);
+        }
+        ms.pending_rekeys.push(ctl.clone());
+        return;
+    }
     let gk = ms.gk;
+    let trusted_before = ms.m.trusted.len();
     let before = ms.m.clone();
     match ms.m.handle(ctl, &ms.keys, &id, epoch, &gk) {
         CtlOutcome::Nothing => {
             if ms.m != before {
                 if let Err(e) = ms.m.save(&ms.path) {
                     warn!("members.json save failed: {e}");
+                }
+            }
+            if ms.m.trusted.len() > trusted_before && !ms.pending_rekeys.is_empty() {
+                let (ready, wait): (Vec<Ctl>, Vec<Ctl>) =
+                    std::mem::take(&mut ms.pending_rekeys).into_iter().partition(|c| ms.m.trusted.contains_key(&c.from));
+                ms.pending_rekeys = wait;
+                for c in ready {
+                    on_ctl(st, flags, &c);
                 }
             }
         }

@@ -2115,3 +2115,37 @@ fn legacy_peer_is_remembered_across_relay_restart() {
     assert!(want_clip_chunks(&st, big));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// ★ A rotation that overtakes its signer's announce is held and applied once the announce
+/// arrives — not dropped (the device would sit on the old key until some member re-wraps).
+#[test]
+fn rekey_before_its_signers_announce_is_retried() {
+    use crate::membership::{DeviceKeys, Membership};
+    let gk = [27u8; 32];
+    let (mut st, clip, history) = reliable_recv(gk, 1);
+    st.epoch = 1;
+    let dir = std::env::temp_dir().join(format!("clipsync-pending-{}", now_ms()));
+    std::fs::create_dir_all(&dir).unwrap();
+    st.rel.member = Some(MemberState::new(&[1u8; 32], dir.join("members.json"), gk, None));
+    let my_id = st.device_hex.clone();
+    let my_ann = {
+        let ms = st.rel.member.as_mut().unwrap();
+        ms.m.announce(&ms.keys, &my_id, 1, &gk)
+    };
+    // X (the rotator) and T (the device it removes) know us; we do not know X yet.
+    let (x_keys, t_keys) = (DeviceKeys::from_seed(&[2u8; 32]), DeviceKeys::from_seed(&[3u8; 32]));
+    let (x_id, t_id) = (to_hex(&[0x22u8; 16]), to_hex(&[0x33u8; 16]));
+    let mut mx = Membership::default();
+    let x_ann = mx.announce(&x_keys, &x_id, 1, &gk);
+    let t_ann = Membership::default().announce(&t_keys, &t_id, 1, &gk);
+    mx.handle(&my_ann, &x_keys, &x_id, 1, &gk);
+    mx.handle(&t_ann, &x_keys, &x_id, 1, &gk);
+    let (rekey, new_gk, _, _) = mx.remove(&t_id, &x_keys, &x_id, 1).unwrap();
+
+    handle_server(&serde_json::json!({"type":"ctl","ctl":rekey}).to_string(), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.epoch, 1, "unknown signer: not applied yet");
+    handle_server(&serde_json::json!({"type":"ctl","ctl":x_ann}).to_string(), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.epoch, 2, "applied once the signer is known");
+    assert_eq!(st.rel.member.as_ref().unwrap().gk, new_gk);
+    let _ = std::fs::remove_dir_all(&dir);
+}

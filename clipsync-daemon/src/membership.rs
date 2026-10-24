@@ -256,7 +256,7 @@ impl Membership {
         }
         match ctl.kind.as_str() {
             KIND_ANNOUNCE => self.handle_announce(ctl, my_id, my_epoch, gk),
-            KIND_REKEY => self.handle_rekey(ctl, keys, my_id, my_epoch),
+            KIND_REKEY => self.handle_rekey(ctl, keys, my_id, my_epoch, gk),
             _ => CtlOutcome::Nothing,
         }
     }
@@ -296,7 +296,7 @@ impl Membership {
         CtlOutcome::Nothing
     }
 
-    fn handle_rekey(&mut self, ctl: &Ctl, keys: &DeviceKeys, my_id: &str, my_epoch: u32) -> CtlOutcome {
+    fn handle_rekey(&mut self, ctl: &Ctl, keys: &DeviceKeys, my_id: &str, my_epoch: u32, cur_gk: &[u8; 32]) -> CtlOutcome {
         let Some(signer) = self.trusted.get(&ctl.from) else { return CtlOutcome::Nothing };
         if !verify(&signer.ed_pub.clone(), ctl) || !self.is_member(&ctl.from) {
             return CtlOutcome::Nothing;
@@ -314,6 +314,9 @@ impl Membership {
         let Some(gk) = r.envelopes.iter().filter(|e| e.to == my_id).find_map(|e| unwrap(e, r.epoch_new, my_id, keys)) else {
             return CtlOutcome::Nothing; // a rewrap addressed to someone else
         };
+        if r.epoch_new == my_epoch && gk == *cur_gk {
+            return CtlOutcome::Nothing; // a re-wrap of the key we already hold: nothing to switch
+        }
         self.members = Some(r.members);
         self.epoch = r.epoch_new;
         self.rekey_signer = Some(ctl.from.clone());
@@ -352,10 +355,22 @@ impl Membership {
         Ok((ctl, gk, epoch, unreachable))
     }
 
-    /// Wrap our current key for one member that is still on an older epoch.
+    /// Re-send our current key to the members, for one (`to`) that is still on an older epoch.
+    /// ★ It carries an envelope for EVERY current member, not just `to`: the relay keeps only
+    /// the latest rekey per sender, so a single-envelope re-wrap would replace this device's
+    /// full rotation message and strand the other members that have not fetched it yet.
     pub fn rewrap(&self, to: &str, gk: &[u8; 32], epoch: u32, keys: &DeviceKeys, my_id: &str) -> Option<Ctl> {
-        let env = wrap(gk, epoch, to, &self.trusted.get(to)?.x_pub)?;
-        let body = serde_json::to_string(&Rekey { epoch_new: epoch, members: self.current_members(my_id), envelopes: vec![env], ts: crate::model::now_ms() }).ok()?;
+        self.trusted.get(to)?;
+        let members = self.current_members(my_id);
+        let envelopes: Vec<Envelope> = members
+            .iter()
+            .filter(|m| *m != my_id)
+            .filter_map(|m| wrap(gk, epoch, m, &self.trusted.get(m)?.x_pub))
+            .collect();
+        if !envelopes.iter().any(|e| e.to == to) {
+            return None;
+        }
+        let body = serde_json::to_string(&Rekey { epoch_new: epoch, members, envelopes, ts: crate::model::now_ms() }).ok()?;
         Some(sign(keys, KIND_REKEY, my_id, body))
     }
 }
@@ -545,5 +560,54 @@ mod tests {
     fn device_keys_are_deterministic_per_seed() {
         assert_eq!(DeviceKeys::from_seed(&[1; 32]).ed_pub, DeviceKeys::from_seed(&[1; 32]).ed_pub);
         assert_ne!(DeviceKeys::from_seed(&[1; 32]).x_pub, DeviceKeys::from_seed(&[2; 32]).x_pub);
+    }
+
+    /// ★ The relay keeps only the latest rekey per sender, so a re-wrap replaces the original
+    /// rotation in its store: it must carry an envelope for EVERY member, or a second member that
+    /// missed the rotation is stranded. A member already on the key ignores it (no switch).
+    #[test]
+    fn rewrap_carries_every_member_and_is_a_noop_for_current_ones() {
+        let gk = [8u8; 32];
+        let mut d = vec![dev(1, gk), dev(2, gk), dev(3, gk), dev(4, gk)];
+        meet(&mut d);
+        let (a_id, d_id) = (d[0].id.clone(), d[3].id.clone());
+        let (_ctl, new_gk, _, _) = d[0].remove(&d_id);
+        d[0].gk = new_gk;
+        d[0].epoch = 2;
+        // B and C both missed the rotation; only B's announce reaches A.
+        let b_id = d[1].id.clone();
+        let ann = d[1].ann(1, &gk);
+        assert_eq!(deliver(&mut d[0], &ann), CtlOutcome::Rewrap { to: b_id.clone() });
+        let rw = d[0].m.rewrap(&b_id, &new_gk, 2, &d[0].keys, &a_id).unwrap();
+        assert_eq!(deliver(&mut d[1], &rw), CtlOutcome::Rekeyed { group_key: new_gk, epoch: 2 });
+        assert_eq!(deliver(&mut d[2], &rw), CtlOutcome::Rekeyed { group_key: new_gk, epoch: 2 }, "C is unlocked by the same message");
+        assert_eq!(deliver(&mut d[3], &rw), CtlOutcome::Removed { epoch: 2 }, "the removed device still gets nothing");
+        // B is on the key now: the same message again changes nothing (no outbox-clearing switch)
+        assert_eq!(deliver(&mut d[1], &rw), CtlOutcome::Nothing);
+    }
+
+    /// ★ A re-wrap of the key a device already holds never makes it switch — even when its
+    /// signer would win the tie-break against the rotation's original signer. A switch clears
+    /// the outbox: re-wraps arrive on every reconnect, so that would drop outgoing clips.
+    #[test]
+    fn rewrap_of_the_held_key_never_switches() {
+        let gk = [9u8; 32];
+        let mut d = vec![dev(1, gk), dev(2, gk), dev(3, gk), dev(4, gk)];
+        meet(&mut d);
+        // the rotator R loses the tie-break against the re-wrapper W
+        let (mut r, mut w) = (0usize, 1usize);
+        if tie_rank(&d[w].id) > tie_rank(&d[r].id) {
+            std::mem::swap(&mut r, &mut w);
+        }
+        let (c, x) = (2usize, 3usize);
+        let x_id = d[x].id.clone();
+        let (ctl, k, _, _) = d[r].remove(&x_id);
+        d[r].gk = k;
+        d[r].epoch = 2;
+        assert_eq!(deliver(&mut d[w], &ctl), CtlOutcome::Rekeyed { group_key: k, epoch: 2 });
+        assert_eq!(deliver(&mut d[c], &ctl), CtlOutcome::Rekeyed { group_key: k, epoch: 2 });
+        let (w_id, c_id) = (d[w].id.clone(), d[c].id.clone());
+        let rw = d[w].m.rewrap(&c_id, &k, 2, &d[w].keys, &w_id).unwrap();
+        assert_eq!(deliver(&mut d[c], &rw), CtlOutcome::Nothing, "same key, same epoch: nothing to switch");
     }
 }
