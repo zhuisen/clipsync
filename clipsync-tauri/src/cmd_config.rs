@@ -33,6 +33,8 @@ pub(crate) fn get_config(state: State<AppState>) -> Value {
                         "last_seen": d.last_seen,
                         "is_self": d.device_id == state.own_device,
                         "device_id": d.device_id.clone(),
+                        // < 2 = a pre-v1.0 build: it cannot receive a rotated key.
+                        "proto": d.proto,
                     })
                 })
                 .collect();

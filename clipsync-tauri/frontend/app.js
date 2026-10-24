@@ -25,6 +25,29 @@ try { IS_SETTINGS = T.window.getCurrentWindow().label === "settings"; } catch (e
 
 let tab = "clip";
 let search = "";
+// Full-text search runs in history.db (text + OCR of images); until its answer arrives the
+// list filters by title, so typing never shows a blank list.
+let searchKeys = null, searchSeq = 0, searchTimer = null;
+function clipMatches(key, title, kind) {
+  const q = search.trim().toLowerCase();
+  if (!q) return true;
+  if (searchKeys) return searchKeys.has(key);
+  return kind !== "img" && (title || "").toLowerCase().includes(q);
+}
+function setSearch(v, rerender) {
+  search = v; searchKeys = null;
+  if (searchTimer) clearTimeout(searchTimer);
+  rerender();
+  const q = v.trim();
+  if (!q) return;
+  const seq = ++searchSeq;
+  searchTimer = setTimeout(async () => {
+    try {
+      const keys = await invoke("search_history", { q });
+      if (seq === searchSeq) { searchKeys = new Set(keys); rerender(); }
+    } catch (e) { /* keep the title filter */ }
+  }, 150);
+}
 let cfg = {};
 let lastState = { history: [], stash: [], device: "" };
 let pinned = false;
@@ -91,8 +114,9 @@ function renderConn(status) {
   const s = map[status] || map[0];
   // when online, carry the online-peer count in the chip (Snapslate-style informative sub-chip);
   // falls back to the bare state word when the device roster isn't loaded yet.
-  let text = s[1];
-  if (status === 2 && cfg.roster_fresh) {   // never count peers from a stale roster
+  let text = s[1], title = "同步状态：" + s[1];
+  if (cfg.removed) { s[0] = "off"; text = "⚠ 已被移出"; title = "这台设备已被移出同步组，需要重新配对"; }
+  else if (status === 2 && cfg.roster_fresh) {   // never count peers from a stale roster
     const n = (cfg.devices || []).filter((d) => d.online && !d.is_self).length;
     if (n > 0) text += ` · ${n} 台设备`;
   }
@@ -101,7 +125,7 @@ function renderConn(status) {
     if (!el) continue;
     el.className = "sync-pill " + s[0];
     el.textContent = text;
-    el.title = "同步状态：" + s[1];
+    el.title = title;
   }
 }
 
@@ -137,8 +161,7 @@ function renderList(st) {
   if (appEl) appEl.classList.remove("aurora");
   if (tab === "clip") {
     let items = st.history.slice().reverse();
-    const q = search.trim().toLowerCase();
-    if (q) items = items.filter((i) => i.kind !== "img" && i.title.toLowerCase().includes(q));
+    items = items.filter((i) => clipMatches(i.key, i.title, i.kind));
     items.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)); // pinned first (stable sort keeps recency within each group)
     if (items.length === 0) {
       const unconfigured = !cfg.has_token || !cfg.has_group_key;
@@ -298,7 +321,7 @@ function resetToMain() {
   cancelHotkeyCapture();
   sheet.classList.remove("show");
   document.body.classList.remove("qs-open");   // dismiss in-place quick settings (popover)
-  search = "";
+  search = ""; searchKeys = null; searchSeq++;
   selIndex = -1;
   if (tab !== "clip") {
     tab = "clip";
@@ -339,7 +362,18 @@ function setToggle(id, on) { document.getElementById(id).classList.toggle("on", 
 function applyConfigUI() {
   setToggle("t-sync", cfg.sync_enabled);
   setToggle("t-image", cfg.image_sync);
-  setToggle("t-autoclean", cfg.autoclean_7d);
+  const days = cfg.retention_days ?? 0;
+  document.querySelectorAll("#daysSeg .seg-opt").forEach((o) => o.classList.toggle("active", Number(o.dataset.days) === days));
+  setToggle("t-secrets", cfg.detect_secrets);
+  setToggle("t-uc", cfg.forward_universal_clipboard);
+  setToggle("t-autopaste", cfg.auto_paste);
+  for (const [id, key] of [["ignoreApps", "ignore_apps"], ["ignoreRegex", "ignore_regex"]]) {
+    const ta = document.getElementById(id);
+    if (ta && document.activeElement !== ta) ta.value = (cfg[key] || []).join("\n"); // never clobber typing
+  }
+  { const is = document.getElementById("ignoreStatus");
+    if (is) { const bad = cfg.bad_patterns || []; is.className = "pair-status" + (bad.length ? " bad" : "");
+      is.textContent = bad.length ? "这些规则无效，已忽略：" + bad.join("、") : ""; } }
   setToggle("t-launch", cfg.launch_at_login);
   document.getElementById("retention").value = cfg.retention || 200;
   document.getElementById("retentionVal").textContent = cfg.retention || 200;
@@ -354,7 +388,20 @@ function applyConfigUI() {
   if (!cfg.has_token || !cfg.has_group_key) {
     warn.style.display = "block";
     warn.textContent = "尚未配置同步 — 到下方「配对」版块链接一台已有设备即可开始（密钥经加密握手传输，无需手改配置文件）。";
+  } else if (cfg.removed) {
+    warn.style.display = "block";
+    warn.textContent = "这台设备已被另一台设备移出同步组，收不到新内容。要恢复同步，请到「配对」重新链接。";
   } else warn.style.display = "none";
+  { const b = document.getElementById("keyStoreBadge"), sub = document.getElementById("keyStoreSub");
+    if (b && sub) {
+      if (cfg.secrets_in_keychain) {
+        b.textContent = "系统钥匙串"; b.className = "pill-status green";
+        sub.textContent = document.documentElement.classList.contains("win") ? "令牌和密钥存放在 Windows 凭据管理器" : "令牌和密钥存放在 macOS 钥匙串";
+      } else {
+        b.textContent = "配置文件"; b.className = "pill-status amber";
+        sub.textContent = cfg.secret_warning || "令牌和密钥存放在本机配置文件里";
+      }
+    } }
   const e2ee = document.getElementById("e2eeBadge");
   const e2eeSub = document.getElementById("e2eeSub");
   if (e2ee && e2eeSub) {
@@ -424,7 +471,9 @@ function renderDevices() {
     // device whose state is unknown must not be offered for removal as if it were offline
     const del = (known && !d.online && !d.is_self && d.device_id)
       ? `<div class="dev-del" data-del-dev="${esc(d.device_id)}" title="从列表移除（该设备再次上线会重新出现）">✕</div>` : "";
-    return `<div class="dev-row${d.online ? "" : " offline"}"><div class="dev-box"><span class="dev-ic"></span></div><div class="dev-name"><span class="nm">${name}</span>${self}</div>${stat}${del}</div>`;
+    // 移出 = a real removal: the group key is rotated and the device can no longer read new clips
+    const rm = (known && !d.is_self && d.device_id) ? `<div class="dev-rm" data-rm-dev="${esc(d.device_id)}" title="移出同步组并更换密钥">移出</div>` : "";
+    return `<div class="dev-row${d.online ? "" : " offline"}"><div class="dev-box"><span class="dev-ic"></span></div><div class="dev-name"><span class="nm">${name}</span>${self}</div>${stat}${rm}${del}</div>`;
   };
   let html = `<div class="group">${primary.map(rowHtml).join("")}</div>`;
   if (stale.length) {
@@ -443,11 +492,41 @@ function renderDevices() {
       toast("已从列表移除");
     } // 失败时 patchCfg 已回滚并提示——不再叠加「已移除」的假成功提示
   });
+  el.querySelectorAll("[data-rm-dev]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); openRemoveDialog(b.dataset.rmDev); });
   const sc = document.getElementById("devStaleClear");
   if (sc) sc.onclick = async () => {
     const hid = (cfg.hidden_devices || []).slice();
     stale.forEach((d) => { if (d.device_id && !hid.includes(d.device_id)) hid.push(d.device_id); });
     if (await patchCfg({ hidden_devices: hid })) { renderDevices(); toast("已清理旧记录"); }
+  };
+}
+// Device removal confirm. Devices on a pre-v1.0 build (proto < 2) cannot receive the new key,
+// so they are cut off too — the dialog names them before anything happens.
+function openRemoveDialog(id) {
+  const all = cfg.devices || [];
+  const t = all.find((d) => d.device_id === id);
+  if (!t) return;
+  const name = esc(t.label || "设备");
+  const old = all.filter((d) => !d.is_self && d.device_id !== id && (d.proto || 0) < 2).map((d) => esc(d.label || "设备"));
+  document.getElementById("rmTitle").textContent = `把「${t.label || "设备"}」移出同步组？`;
+  document.getElementById("rmBody").innerHTML =
+    `<p>本机会生成新密钥，发给其余设备。${name} 之后读不到新的剪贴内容和收纳箱文件。</p>` +
+    (old.length ? `<p class="warn-list">这些设备还是旧版本，收不到新密钥，也会断开：${old.join("、")}。升级后需要重新配对。</p>` : "") +
+    `<p>它仍能连上中转服务器，但只能看到密文。要再加入，需要重新配对。</p>`;
+  const mask = document.getElementById("rmDialog");
+  const ok = document.getElementById("rmOk");
+  mask.classList.add("show");
+  document.getElementById("rmCancel").onclick = () => mask.classList.remove("show");
+  ok.onclick = async () => {
+    if (ok.dataset.busy) return;
+    ok.dataset.busy = "1"; ok.textContent = "正在更换密钥…";
+    try {
+      const cut = await invoke("remove_device", { deviceId: id });
+      mask.classList.remove("show");
+      toast(cut.length ? `已移出 ${t.label || "设备"}。以下设备也已断开，需要重新配对：${cut.join("、")}` : `已移出 ${t.label || "设备"}，密钥已更换`);
+    } catch (err) {
+      toast("移出失败：" + err);
+    } finally { delete ok.dataset.busy; ok.textContent = "移出并更换密钥"; }
   };
 }
 async function patchCfg(p) {
@@ -472,7 +551,26 @@ function bindToggle(id, key) {
 }
 bindToggle("t-sync", "sync_enabled");
 bindToggle("t-image", "image_sync");
-bindToggle("t-autoclean", "autoclean_7d");
+bindToggle("t-secrets", "detect_secrets");
+bindToggle("t-uc", "forward_universal_clipboard");
+bindToggle("t-autopaste", "auto_paste");
+document.querySelectorAll("#daysSeg .seg-opt").forEach((o) => o.onclick = async () => {
+  const d = Number(o.dataset.days);
+  document.querySelectorAll("#daysSeg .seg-opt").forEach((x) => x.classList.toggle("active", x === o));
+  if (!(await patchCfg({ retention_days: d }))) applyConfigUI();
+});
+for (const [id, key] of [["ignoreApps", "ignore_apps"], ["ignoreRegex", "ignore_regex"]]) {
+  const ta = document.getElementById(id);
+  if (ta) ta.onchange = async () => {
+    const list = ta.value.split("\n").map((x) => x.trim()).filter(Boolean);
+    const st = document.getElementById("ignoreStatus");
+    if (await patchCfg({ [key]: list })) {
+      try { Object.assign(cfg, await invoke("get_config")); } catch (_) {}
+      applyConfigUI();
+      if (st && !(cfg.bad_patterns || []).length) { st.className = "pair-status"; st.textContent = "已保存"; }
+    }
+  };
+}
 bindToggle("t-launch", "launch_at_login");
 
 const ret = document.getElementById("retention");
@@ -881,7 +979,7 @@ function nvRows() {
     default:       rows = clip.concat(stsh); break;   // all
   }
   const q = search.trim().toLowerCase();
-  if (q) rows = rows.filter((r) => r.kind !== "img" && (r.title || "").toLowerCase().includes(q));
+  if (q) rows = rows.filter((r) => r.type === "clip" ? clipMatches(r.key, r.title, r.kind) : (r.title || "").toLowerCase().includes(q));
   return rows;
 }
 
@@ -1001,10 +1099,10 @@ function renderNotes() {
     renderNotes();
   });
   const nvs = document.getElementById("nvSearch");
-  if (nvs) nvs.oninput = (e) => { search = e.target.value; renderNotes(); };
+  if (nvs) nvs.oninput = (e) => setSearch(e.target.value, renderNotes);
   // persistent popover search (design 03 header — search-first, not remounted per tab)
   const si = document.getElementById("searchInput");
-  if (si) si.oninput = (e) => { search = e.target.value; selIndex = -1; renderList(lastState); };
+  if (si) si.oninput = (e) => { selIndex = -1; setSearch(e.target.value, () => renderList(lastState)); };
 })();
 
 // revision-gated polling: cheap get_revision each tick; only re-render on change.
@@ -1086,6 +1184,7 @@ setInterval(async () => {
     // it. The first version of this fix forgot it here, so it froze at whatever value the window
     // opened with — the whole unknown-roster state was dead in practice (review finding #4).
     cfg.roster_fresh = c.roster_fresh;
+    cfg.removed = c.removed;
     if (lastState) renderConn(lastState.engine_error ? 0 : lastState.sync_status); // update the pill count now
     if (sheet.classList.contains("show")) renderDevices();
   } catch (e) {}

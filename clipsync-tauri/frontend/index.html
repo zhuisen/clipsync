@@ -103,6 +103,7 @@
             <div class="cfg-tab active" data-sec="sync">同步</div>
             <div class="cfg-tab" data-sec="devices">设备</div>
             <div class="cfg-tab" data-sec="storage">存储</div>
+            <div class="cfg-tab" data-sec="privacy">隐私</div>
             <div class="cfg-tab" data-sec="appearance">外观</div>
             <div class="cfg-tab" data-sec="pair">配对</div>
             <div class="cfg-tab" data-sec="about">关于</div>
@@ -139,6 +140,10 @@
                   <div class="pill-status green" id="e2eeBadge"><span class="lock-ico"></span>已启用</div>
                 </div>
                 <div class="row">
+                  <div class="row-main"><div class="row-label">密钥存放</div><div class="row-sub" id="keyStoreSub"></div></div>
+                  <div class="pill-status green" id="keyStoreBadge">系统钥匙串</div>
+                </div>
+                <div class="row">
                   <div class="row-main"><div class="row-label"><span class="mac-only">登录时启动</span><span class="win-only">开机自启动</span></div><div class="row-sub">开机登录后自动运行并连接同步</div></div>
                   <button class="toggle" id="t-launch"><span class="knob"></span></button>
                 </div>
@@ -161,8 +166,14 @@
                   </div>
                 </div>
                 <div class="row">
-                  <div class="row-main"><div class="row-label">自动清理 7 天前条目</div></div>
-                  <button class="toggle" id="t-autoclean"><span class="knob"></span></button>
+                  <div class="row-main"><div class="row-label">保留时长</div><div class="row-sub">超过时长的条目自动删除；置顶条目不删</div></div>
+                  <div class="segmented" id="daysSeg">
+                    <div class="seg-opt" data-days="1">1 天</div>
+                    <div class="seg-opt" data-days="7">7 天</div>
+                    <div class="seg-opt" data-days="30">30 天</div>
+                    <div class="seg-opt" data-days="90">90 天</div>
+                    <div class="seg-opt" data-days="0">不限</div>
+                  </div>
                 </div>
               </div>
               <div class="danger-block">
@@ -171,6 +182,35 @@
                   <div class="row-main"><div class="row-label">清空剪贴板历史</div><div class="row-sub">删除全部历史条目（含置顶）；收纳箱不受影响</div></div>
                   <div class="btn danger-confirm" id="clearHistoryBtn">清空</div>
                 </div>
+              </div>
+            </div>
+
+            <!-- ---- 隐私 ---- -->
+            <div class="cfg-sec" data-sec="privacy">
+              <div class="group">
+                <div class="row">
+                  <div class="row-main"><div class="row-label">识别密钥与令牌</div><div class="row-sub">复制的内容像密码、私钥或 API 令牌时，不同步也不记入历史</div></div>
+                  <button class="toggle" id="t-secrets"><span class="knob"></span></button>
+                </div>
+                <div class="row mac-only">
+                  <div class="row-main"><div class="row-label">同步来自 iPhone/iPad 的复制</div><div class="row-sub">Apple 通用剪贴板传来的内容默认只留在这台 Mac</div></div>
+                  <button class="toggle" id="t-uc"><span class="knob"></span></button>
+                </div>
+              </div>
+              <div class="pair-block" style="margin-top:16px;">
+              <div class="section-label">忽略的应用</div>
+              <div class="group pad">
+                <div class="pair-desc">在这些应用里复制的内容不同步、不记入历史。每行一个<span class="mac-only">应用 ID，例如 com.1password.1password</span><span class="win-only">程序名，例如 KeePass.exe</span>。</div>
+                <textarea class="pair-input cfg-list" id="ignoreApps" placeholder="每行一个" rows="3" spellcheck="false"></textarea>
+              </div>
+              </div>
+              <div class="pair-block">
+              <div class="section-label">忽略的内容</div>
+              <div class="group pad">
+                <div class="pair-desc">匹配任一规则（正则表达式）的文本不同步、不记入历史。每行一条。</div>
+                <textarea class="pair-input cfg-list" id="ignoreRegex" rows="3" spellcheck="false"></textarea>
+                <div class="pair-status" id="ignoreStatus"></div>
+              </div>
               </div>
             </div>
 
@@ -195,6 +235,10 @@
                 <div class="row">
                   <div class="row-main"><div class="row-label">唤起面板</div><div class="row-sub"><span class="mac-only">点击按键区按下新组合（需含 ⌘/Ctrl/⌥/⇧）</span><span class="win-only">点击按键区按下新组合（需含 Ctrl/Alt/Shift/Win）</span></div></div>
                   <div class="keycaps" id="hotkeyCap" title="点击录制快捷键"></div>
+                </div>
+                <div class="row">
+                  <div class="row-main"><div class="row-label">选中后自动粘贴</div><div class="row-sub"><span class="mac-only">用回车选中条目后，面板收起并粘贴到原来的应用。需要「辅助功能」权限</span><span class="win-only">用回车选中条目后，面板收起并粘贴到原来的窗口</span></div></div>
+                  <button class="toggle" id="t-autopaste"><span class="knob"></span></button>
                 </div>
               </div>
             </div>
@@ -268,6 +312,18 @@
                 </div>
               </div>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- device removal confirm (settings window): rotates the group key -->
+      <div class="modal-mask" id="rmDialog">
+        <div class="modal">
+          <div class="modal-title" id="rmTitle">移出同步组</div>
+          <div class="modal-body" id="rmBody"></div>
+          <div class="modal-actions">
+            <div class="btn ghost" id="rmCancel">取消</div>
+            <div class="btn danger-confirm" id="rmOk">移出并更换密钥</div>
           </div>
         </div>
       </div>
