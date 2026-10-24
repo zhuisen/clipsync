@@ -1,0 +1,294 @@
+use crate::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use clipsync_daemon::sync::StashStatus;
+use clipsync_daemon::crypto;
+use serde::Serialize;
+use std::sync::atomic::Ordering;
+use tauri::State;
+
+#[derive(Serialize)]
+pub(crate) struct ItemDto {
+    /// UI identity: the item's CONTENT fingerprint (ts_ms is only millisecond-resolution
+    /// and collides across devices — a collision used to copy/pin the WRONG item).
+    pub(crate) key: String,
+    pub(crate) kind: String,
+    pub(crate) from_self: bool,
+    pub(crate) device: String, // resolved originating-device name (label), not "本机/远端"
+    pub(crate) ts: u64,
+    pub(crate) title: String,
+    pub(crate) image: Option<String>,
+    pub(crate) pinned: bool,
+}
+
+/// Find a history item by UI key via the daemon's single identity resolver
+/// (`clipsync_daemon::sync::clip_key_matches`): content fingerprint first (the modern
+/// identity), with a ts_ms-string fallback for pre-fp legacy rows.
+pub(crate) fn find_clip<'a>(history: &'a [clipsync_daemon::sync::HistoryItem], key: &str) -> Option<&'a clipsync_daemon::sync::HistoryItem> {
+    history
+        .iter()
+        .find(|h| clipsync_daemon::sync::clip_key_matches(h, key))
+}
+
+#[derive(Serialize)]
+pub(crate) struct StashDto {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) mime: String,
+    pub(crate) size: usize,
+    pub(crate) ts: u64,
+    pub(crate) image: Option<String>,
+    pub(crate) status: String, // "synced" | "uploading" | "failed"
+    pub(crate) from_self: bool,
+    pub(crate) device: String, // resolved originating-device name (which device uploaded it)
+}
+
+#[derive(Serialize)]
+pub(crate) struct StateDto {
+    pub(crate) configured: bool,
+    pub(crate) device: String,
+    pub(crate) history: Vec<ItemDto>,
+    pub(crate) stash: Vec<StashDto>,
+    /// 0=offline, 1=connecting, 2=online (engine connection state).
+    pub(crate) sync_status: u32,
+    /// Why the engine is NOT running despite a configured account (e.g. the device-identity
+    /// couldn't be persisted). Surfaced in the UI so "engine off" is never mistaken for a
+    /// network outage. None in the normal case.
+    pub(crate) engine_error: Option<String>,
+}
+
+pub(crate) fn data_url(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{};base64,{}", mime, STANDARD.encode(bytes))
+}
+
+/// Thumbnail for a list payload: cached ~96px data URL for `key`, generating on first use.
+/// A PNG that fails the guard/decode yields NO image in the list payload (the card falls
+/// back to its badge) — never a full-size fallback, or the pixel-bomb protection and the
+/// whole point of the pipeline (no MBs through IPC) would both be defeated. Non-PNG
+/// images (a JPEG stash) keep the full data URL for now (correctness over size).
+pub(crate) fn thumb_for(cache: &std::sync::Mutex<std::collections::HashMap<String, String>>, key: &str, png: &[u8], mime: &str) -> Option<String> {
+    if let Ok(m) = cache.lock() {
+        if let Some(u) = m.get(key) {
+            return Some(u.clone());
+        }
+    }
+    let url = if mime == "image/png" {
+        clipsync_daemon::model::thumbnail_data_url(png, 96)?
+    } else {
+        data_url(mime, png)
+    };
+    let mut m = cache.lock().ok()?;
+    if m.len() >= 400 {
+        m.clear(); // thumbnails are tiny and cheap to rebuild — the simplest bound
+    }
+    m.insert(key.to_string(), url.clone());
+    Some(url)
+}
+
+pub(crate) fn classify(text: &str) -> &'static str {
+    let t = text.trim();
+    if t.starts_with("http://") || t.starts_with("https://") {
+        "url"
+    } else {
+        "txt"
+    }
+}
+
+pub(crate) fn guess_mime(name: &str) -> String {
+    let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        "txt" | "md" => "text/plain",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+#[tauri::command]
+pub(crate) async fn get_state(state: State<'_, AppState>) -> Result<StateDto, String> {
+    // Thumbnail pipeline: list payloads carry cached ~96px thumbnails, never full images,
+    // and nothing is full-cloned per refresh — history/stash are read UNDER the lock into
+    // DTOs directly, so a 200-item history of MB-scale screenshots no longer re-encodes
+    // + ships hundreds of MB through IPC on every poll (I-15/C1). Async command, so the
+    // (cache-miss) decode work stays off the UI thread.
+    let devices = state.devices.lock().map(|v| v.clone()).unwrap_or_default();
+    let own_device = state.own_device.clone();
+    let own_name = if state.device.is_empty() { "本机".to_string() } else { state.device.clone() };
+    let name_of = |origin: &str| -> String {
+        if origin == own_device {
+            own_name.clone()
+        } else {
+            devices
+                .iter()
+                .find(|d| d.device_id == origin)
+                .map(|d| if d.label.is_empty() { "设备".to_string() } else { d.label.clone() })
+                .unwrap_or_else(|| "其它设备".to_string())
+        }
+    };
+    let items = {
+        let history = state.history.lock().map_err(|_| "history lock")?;
+        history
+            .iter()
+            .map(|h| {
+                if let Some(img) = &h.image {
+                    // UI + thumbnail-cache identity = content fingerprint (unique across
+                    // devices); pre-fp legacy items fall back to their ts_ms string.
+                    let key = h.fp.clone().unwrap_or_else(|| h.ts_ms.to_string());
+                    ItemDto {
+                        key: key.clone(),
+                        kind: "img".into(),
+                        from_self: h.from_self,
+                        device: name_of(&h.origin),
+                        ts: h.ts_ms,
+                        title: format!("图片 · {} KB", img.len() / 1024),
+                        image: thumb_for(&state.thumb_cache, &key, img, "image/png"),
+                        pinned: h.pinned,
+                    }
+                } else {
+                    let t = h.text.clone().unwrap_or_default();
+                    ItemDto {
+                        key: h.fp.clone().unwrap_or_else(|| h.ts_ms.to_string()),
+                        kind: classify(&t).into(),
+                        from_self: h.from_self,
+                        device: name_of(&h.origin),
+                        ts: h.ts_ms,
+                        title: t,
+                        image: None,
+                        pinned: h.pinned,
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let stash_items = {
+        let stash = state.stash.lock().map_err(|_| "stash lock")?;
+        stash
+            .iter()
+            .map(|s| StashDto {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                mime: s.mime.clone(),
+                size: s.bytes.len(),
+                ts: s.ts_ms,
+                image: if s.mime.starts_with("image/") {
+                    thumb_for(&state.thumb_cache, &s.id, &s.bytes, &s.mime)
+                } else {
+                    None
+                },
+                status: match s.status {
+                    StashStatus::Synced => "synced",
+                    StashStatus::Uploading => "uploading",
+                    StashStatus::Failed => "failed",
+                }
+                .to_string(),
+                from_self: s.origin == own_device,
+                device: name_of(&s.origin),
+            })
+            .collect::<Vec<_>>()
+    };
+    Ok(StateDto {
+        configured: state.configured,
+        device: state.device.clone(),
+        history: items,
+        stash: stash_items,
+        sync_status: if state.configured {
+            state.flags.conn_status.load(Ordering::SeqCst)
+        } else {
+            0
+        },
+        engine_error: state.engine_error.clone(),
+    })
+}
+
+/// Full-resolution image for one history item, ON DEMAND (never shipped in list payloads).
+/// Keyed by the item's CONTENT fingerprint (same identity as the thumbnail cache; a bare
+/// millisecond ts is not unique across devices). Reserved for a future "view full image"
+/// affordance; thumbnails cover the list views.
+#[tauri::command]
+pub(crate) fn get_clip_image(state: State<AppState>, key: String) -> Option<String> {
+    let history = state.history.lock().ok()?;
+    history
+        .iter()
+        .find(|h| clipsync_daemon::sync::clip_key_matches(h, &key))
+        .and_then(|h| h.image.as_ref().map(|img| data_url("image/png", img)))
+}
+
+/// Cheap revision string (no image encoding) so the UI only re-renders on change.
+#[tauri::command]
+pub(crate) fn get_revision(state: State<AppState>) -> String {
+    let h = state
+        .history
+        .lock()
+        .map(|v| (v.len(), v.last().map(|x| x.ts_ms).unwrap_or(0)))
+        .unwrap_or((0, 0));
+    // include a count of not-yet-synced stash items so an in-place status flip
+    // (uploading -> synced/failed) bumps the revision and the UI re-renders.
+    let s = state
+        .stash
+        .lock()
+        .map(|v| {
+            let pending = v.iter().filter(|e| e.status != StashStatus::Synced).count();
+            (v.len(), v.last().map(|x| x.ts_ms).unwrap_or(0), pending)
+        })
+        .unwrap_or((0, 0, 0));
+    format!("{}-{}-{}-{}-{}-{}", h.0, h.1, s.0, s.1, s.2, state.flags.conn_status.load(Ordering::SeqCst))
+}
+
+#[tauri::command]
+pub(crate) fn copy_item(state: State<AppState>, key: String) {
+    let item = state
+        .history
+        .lock()
+        .ok()
+        .and_then(|v| find_clip(&v, &key).cloned());
+    if let Some(item) = item {
+        let token = crypto::random_bytes::<16>();
+        // user explicitly picked this item -> write unconditionally (pass the current
+        // change_count so the write-side CAS always passes).
+        let exp = state.clipboard.change_count();
+        if let Some(t) = &item.text {
+            state.clipboard.write_rich(t, item.rtf.as_deref(), token, exp);
+        } else if let Some(img) = &item.image {
+            state.clipboard.write_image(img, token, exp);
+        }
+    }
+}
+
+/// Copy a history item as PLAIN text only (strip any RTF/formatting).
+#[tauri::command]
+pub(crate) fn copy_item_plain(state: State<AppState>, key: String) {
+    let item = state
+        .history
+        .lock()
+        .ok()
+        .and_then(|v| find_clip(&v, &key).cloned());
+    if let Some(item) = item {
+        let token = crypto::random_bytes::<16>();
+        let exp = state.clipboard.change_count();
+        if let Some(t) = &item.text {
+            state.clipboard.write_text(t, token, exp);
+        } else if let Some(img) = &item.image {
+            state.clipboard.write_image(img, token, exp);
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) fn clear_history(state: State<AppState>) {
+    if let Ok(mut v) = state.history.lock() {
+        v.clear();
+    }
+}
+
+/// Toggle the pinned flag on a history item (keyed by its UI key — the single identity
+/// resolver in the daemon). Pinned items stay on top and survive the retention cap +
+/// autoclean.
+#[tauri::command]
+pub(crate) fn toggle_pin(state: State<AppState>, key: String) {
+    if let Ok(mut v) = state.history.lock() {
+        if let Some(h) = v.iter_mut().find(|h| clipsync_daemon::sync::clip_key_matches(h, &key)) {
+            h.pinned = !h.pinned;
+        }
+    }
+}
