@@ -1,0 +1,388 @@
+use super::*;
+use crate::crypto::{self};
+use crate::model::*;
+use crate::platform::{Clipboard, WriteOutcome};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use tracing::{debug, error, info, warn};
+
+/// Build a clip-event from a Bundle and update engine state. Returns the wire frame.
+pub(super) fn make_event(st: &mut State, bundle: &Bundle) -> Option<String> {
+    st.seq += 1;
+    let hlc = st.hlc.tick();
+    let eid = crypto::event_id(&st.keys.k_event_id, st.epoch, &st.device_id, st.seq);
+    let aad = aad_bytes(1, MSG_TYPE_CLIP, st.epoch, &st.device_id, st.seq, &hlc, &eid);
+    let nonce = crypto::random_bytes::<24>();
+    let ct = crypto::encrypt(&st.keys.k_clip, &nonce, &aad, &bundle.to_plaintext_bytes()).ok()?;
+    let ev = ClipEvent {
+        v: 1,
+        epoch: st.epoch,
+        origin: st.device_hex.clone(),
+        seq: st.seq,
+        hlc,
+        event_id: to_hex(&eid),
+        nonce: STANDARD.encode(nonce),
+        ct: STANDARD.encode(ct),
+    };
+    st.last_applied = Some((hlc.order_key(), st.device_id));
+    // A LOCAL winner also advances the cross-origin high-water: it must reach disk before
+    // the memory state is lost, or a restarted device would let a relay replay the event
+    // that LOST to this one straight back onto the live clipboard (the A2 hole codex
+    // proved: make_event used to leave wm_dirty unset, so nothing was ever saved).
+    st.wm_dirty = true;
+    st.mark_seen(eid);
+    let event_id_hex = ev.event_id.clone();
+    let frame = serde_json::to_string(&ClientMsg::Event { event: ev }).ok()?;
+    // Track the frame until the relay ACKs it (I-02): the local state above already reflects
+    // the clip as APPLIED for LWW purposes — the outbox is purely a relay-delivery
+    // confirmation journal, resent on the next session if no Ack arrives.
+    if st.outbox.len() >= OUTBOX_CAP {
+        if let Some((dropped, _, _)) = st.outbox.pop_front() {
+            warn!(event_id = %dropped, "outbox full: dropping oldest unacked event (content kept in history)");
+        }
+    }
+    st.outbox.push_back((event_id_hex, frame.clone(), false));
+    Some(frame)
+}
+
+pub(super) fn poll_clipboard(
+    st: &mut State,
+    clip: &dyn Clipboard,
+    history: &Option<History>,
+    flags: &Option<Flags>,
+) -> Option<String> {
+    use std::sync::atomic::Ordering;
+    // Cheap gate first: change_count() is a bare GetClipboardSequenceNumber /
+    // NSPasteboard.changeCount — no OpenClipboard. Only take the full snapshot (which
+    // on Windows opens the global clipboard and can back off for ~200ms under
+    // contention) when something actually changed. Previously the full snapshot ran
+    // every 250ms tick, opening the Windows clipboard 4x/sec; under contention its
+    // backoff sleeps stalled this select loop and delayed incoming stash/clip frames.
+    if clip.change_count() == st.last_change {
+        return None;
+    }
+    let snap = clip.snapshot();
+    if !snap.read_ok {
+        // Transient read failure (couldn't open the OS clipboard — lock contention). Leave
+        // last_change UNTOUCHED so the cheap gate lets us retry on the next tick, and do NOT
+        // set clipboard_local_unsynced (which would send remote clips to history-only and stall
+        // sync). The real content is read once the clipboard lock frees. This is the fix for a
+        // transient OpenClipboard failure being mistaken for "read ok but unsyncable".
+        return None;
+    }
+    if snap.change_count == st.last_change {
+        return None;
+    }
+    st.last_change = snap.change_count;
+    if flag(flags, |f| f.paused.load(Ordering::Relaxed), false) {
+        // Content copied WHILE paused must also be protected after unpause (I-12b): mark
+        // it unsynced-local so the next remote event goes history-only instead of
+        // clobbering what the user copied during the pause.
+        st.clipboard_local_unsynced = true;
+        st.unsynced_from_unknown_since = 0; // we can see the clipboard now - this is real content
+        debug!(change = snap.change_count, "clipboard change ignored: sync paused");
+        return None; // sync paused
+    }
+    // Any user clipboard change is provisionally "unsynced local content" that remote clips
+    // must NOT overwrite — cleared below only when we successfully broadcast it or recognize
+    // it as our own write. This sticky flag outlives the 3s grace and covers every early-
+    // return path (sensitive / oversized / un-canonicalizable / unreadable) that the grace
+    // window missed, which is what let the hijack through.
+    st.clipboard_local_unsynced = true;
+    if snap.concealed || snap.transient {
+        debug!("skip sensitive clipboard content");
+        return None;
+    }
+
+    let allow_image = flag(flags, |f| f.image_sync.load(Ordering::Relaxed), true);
+    // Captured before the bundle build consumes the snapshot. Only the guard-miss diagnostic
+    // reads it: RTF rides along with text we write ourselves, so "did this snapshot carry RTF"
+    // is one of the few content-shaped differences that could explain an origin-dependent echo
+    // rate. Cheap enough to take unconditionally; a bool is not worth a second read path.
+    let had_rtf = snap.rtf.is_some();
+    // image takes precedence (a copied image often also carries a tiny text rep)
+    let (bundle, fp, hist) = if let (true, Some(png)) = (allow_image, snap.image) {
+        if png.len() > MAX_IMAGE_BYTES {
+            warn!("skip oversized image ({} bytes)", png.len());
+            return None;
+        }
+        // Canonical PIXEL fingerprint, not the raw-PNG-byte hash: a remote image we
+        // wrote comes back re-encoded (CF_DIB -> PNG) with different bytes, so a byte
+        // hash never matches and the clip is re-broadcast forever. See image_fp.
+        let h = image_fp(&png).unwrap_or_else(|| bundle_hash_bytes(&png));
+        (
+            Bundle::image_png(&png, now_ms()),
+            h.clone(),
+            HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: None, image: Some(png), pinned: false, rtf: None, fp: Some(h) },
+        )
+    } else if let Some(text) = snap.text {
+        let lf = match canonicalize_text(&text) {
+            Ok(s) => s,
+            Err(e) => { warn!("skip non-canonical text: {e}"); return None; }
+        };
+        if lf.is_empty() || lf.len() > MAX_TEXT_BYTES {
+            debug!(len = lf.len(), max = MAX_TEXT_BYTES, "clipboard change ignored: empty or oversized text");
+            return None;
+        }
+        let h = bundle_hash(&lf);
+        let mut bundle = Bundle::text(&lf, now_ms());
+        if let Some(r) = &snap.rtf {
+            // Drop oversized RTF (Word/Excel embed images as base64 -> tens of MB): the
+            // frame would trip the relay's 16MB read limit and kill the connection, losing
+            // the whole clip. Plain text still syncs; embedded images sync via the image path.
+            if r.len() <= 1024 * 1024 {
+                bundle.formats.insert("text/rtf".to_string(), r.clone());
+            }
+        }
+        let item = HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: Some(lf.clone()), image: None, pinned: false, rtf: snap.rtf.filter(|r| r.len() <= MAX_RTF_BYTES), fp: Some(h.clone()) };
+        (bundle, h, item)
+    } else {
+        // A clipboard change whose sequence we saw but that yielded no syncable Bundle: image
+        // sync off, an unsupported format, or a decode failure (both platforms DO read PNG/CF_DIB
+        // now; a transient read failure is caught earlier by the read_ok check and never reaches
+        // here). Usually user-originated, so protect it from remote overwrite via the grace window
+        // rather than letting the next remote clip silently replace it.
+        st.last_local_copy_at = now_ms();
+        // ★ The path that made a real incident undiagnosable: the change is CONSUMED
+        // (last_change already advanced) and nothing is emitted, with no trace at all. Whatever
+        // the clipboard actually held has to be visible here, or the next occurrence is another
+        // week of guessing.
+        debug!(
+            change = snap.change_count,
+            image_sync = allow_image,
+            had_text = snap.text.is_some(),
+            "clipboard change ignored: nothing syncable in this snapshot"
+        );
+        return None;
+    };
+
+    if st.is_own_write(snap.our_marker, &fp) {
+        st.clipboard_local_unsynced = false; // our own write = synced remote content, not unsynced local
+        st.set_current(&fp); // the clipboard shows a clip we already handled
+        debug!("loop-guard: own write / bounce-back, not broadcasting");
+        return None;
+    }
+
+    // We are about to broadcast. If we touched this clipboard moments ago, this is an echo the
+    // guard should have caught, not a user copy — say so loudly, with the fields that tell the
+    // remaining hypotheses apart. See `diagnose_guard_miss` for the measured evidence and for the
+    // three explanations already ruled out. `warn!` and not `debug!` deliberately: at the measured
+    // 5.2% this is ~3 lines a day, and the whole point is that it must be visible without anyone
+    // having to know to go looking for it.
+    if st.ms_since_we_wrote_clipboard().is_some_and(|ms| ms <= GUARD_MISS_SUSPECT_MS) {
+        let m = st.diagnose_guard_miss(snap.our_marker, &fp);
+        warn!(
+            marker_present = m.marker_present,
+            marker_known = m.marker_known,
+            fp_matches_current = m.fp_matches_current,
+            current_fp_age_ms = m.current_fp_age_ms,
+            ms_since_write = m.ms_since_write,
+            had_rtf,
+            is_image = bundle.is_image(),
+            change = snap.change_count,
+            fp = &fp[..fp.len().min(16)],
+            current_fp = st.current_content_fp.as_ref().map(|(h, _)| &h[..h.len().min(16)]),
+            "loop-guard miss CANDIDATE: broadcasting a change seen shortly after our own write \
+             -- an echo, or a fast user copy. Triage with the fields; do not read it as a verdict."
+        );
+    }
+
+    let frame = match make_event(st, &bundle) {
+        Some(f) => f,
+        None => {
+            // encrypt / serialize failure. Vanishingly rare, but as a silent `?` it would look
+            // exactly like this incident: every copy consumed, nothing ever sent, no log.
+            error!("clipboard change dropped: could not build event frame");
+            return None;
+        }
+    };
+    st.last_local_copy_at = now_ms(); // protect clipboard from remote overwrites for a grace window
+    st.clipboard_local_unsynced = false; // successfully broadcast -> the local content is now synced
+    st.set_current(&fp); // the clipboard now holds this; a bounce-back must not re-broadcast
+    push_history(history, hist, current_cap(flags), current_autoclean(flags));
+    info!("broadcast local clip (seq={})", st.seq);
+    Some(frame)
+}
+/// Whether apply_event actually AEAD-authenticated the event. Cursor/dedup bookkeeping may
+/// advance ONLY on Authenticated — the early-skip paths (paused / self-origin / duplicate)
+/// return Ok WITHOUT decrypting, so a bare `Ok` is not proof of authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ApplyOutcome {
+    /// AEAD-verified and consumed (applied to the live clipboard, or recorded history-only).
+    Authenticated,
+    /// Skipped BEFORE decryption (paused / self-origin / already-seen duplicate).
+    Skipped,
+}
+
+pub(super) fn apply_event(
+    st: &mut State,
+    clip: &dyn Clipboard,
+    history: &Option<History>,
+    flags: &Option<Flags>,
+    ev: ClipEvent,
+) -> Result<ApplyOutcome, String> {
+    if flag(flags, |f| f.paused.load(std::sync::atomic::Ordering::Relaxed), false) {
+        return Ok(ApplyOutcome::Skipped); // sync paused: don't apply remote clips
+    }
+    let origin = from_hex16(&ev.origin)?;
+    if origin == st.device_id {
+        return Ok(ApplyOutcome::Skipped);
+    }
+    if ev.epoch != st.epoch {
+        return Err(format!("epoch mismatch {} != {}", ev.epoch, st.epoch));
+    }
+    let eid = from_hex16(&ev.event_id)?;
+    if st.seen_set.contains(&eid) {
+        return Ok(ApplyOutcome::Skipped);
+    }
+    // Dedup state commits ONLY after the event authenticates (I-03): a corrupt/spoofed frame
+    // must not burn an event_id, or the legit original would be dropped as a duplicate.
+    let nonce_v = STANDARD.decode(&ev.nonce).map_err(|e| e.to_string())?;
+    let nonce: [u8; 24] = nonce_v.try_into().map_err(|_| "bad nonce len".to_string())?;
+    let ct = STANDARD.decode(&ev.ct).map_err(|e| e.to_string())?;
+    let aad = aad_bytes(ev.v, MSG_TYPE_CLIP, ev.epoch, &origin, ev.seq, &ev.hlc, &eid);
+    let pt = crypto::decrypt(&st.keys.k_clip, &nonce, &aad, &ct)?;
+    let bundle = Bundle::from_plaintext_bytes(&pt)?;
+    st.mark_seen(eid);
+
+    let incoming = (ev.hlc.order_key(), origin);
+    // HLC skew hardening (fable B2): a far-future wall from a fast/malicious clock would
+    // drag every device's max_known_wall_ms forward (ordering degrades to logical-only).
+    // Clamp it OUT of both the merge and the LWW race: such an event is history-only and
+    // never raises our HLC ceiling. The content is real (AEAD passed), so it still lands
+    // in history — it just can't poison the clock.
+    let skewed = ev.hlc.wall_ms > now_ms().saturating_add(HLC_MAX_SKEW_MS);
+    if skewed {
+        warn!(from = %ev.origin, wall_ms = ev.hlc.wall_ms, "remote event's HLC wall is far in the future — history only, not merged");
+    }
+    // Durable anti-replay (fable A2): an event at/below the persisted per-origin watermark
+    // is history-only FOREVER — even with last_applied wiped by a restart, a relay replaying
+    // an old clip must never reach the live clipboard.
+    let wm_loser = skewed || st.hlc_watermark.get(&origin).is_some_and(|&wm| incoming.0 <= wm);
+    // LWW loser = an event that is not newer than what we last applied (stale, or the
+    // losing side of two near-simultaneous copies). It must NOT touch the live clipboard,
+    // but it IS real content from another device — record it in history (forced history_only
+    // below) instead of dropping it, so a near-tie doesn't make the loser's clip vanish
+    // entirely on the receiver. It does not advance the HLC / last_applied (the winner stays).
+    let lww_loser = wm_loser || matches!(st.last_applied, Some(last) if incoming <= last);
+    if lww_loser {
+        debug!("LWW: loser -> history only (not applied to clipboard)");
+    } else {
+        st.hlc.merge(ev.hlc);
+        st.last_applied = Some(incoming);
+        st.hlc_watermark.insert(origin, incoming.0);
+        st.wm_dirty = true;
+    }
+
+    // Canonical fingerprint of this remote content (pixel-level for images).
+    let fp = bundle.content_fp();
+    // Receiver no-op: if the live clipboard already holds exactly this content, writing
+    // it again is pointless and race-prone (it bumps the sequence number and invites a
+    // re-detect). Compared against the OLD current_content_fp (before we update it below),
+    // so X→Y→X still re-applies X (current is Y, not X) — this only skips true duplicates.
+    let already_current = st.is_current(&fp);
+
+    // Grace-window: if the user copied something locally within the last
+    // LOCAL_COPY_PROTECT_MS milliseconds, don't overwrite their clipboard with
+    // remote content. The event is still recorded in history so they can paste
+    // it via the history panel. This prevents "clipboard theft" where a remote
+    // device's HLC-newer event silently replaces what the user just copied.
+    const LOCAL_COPY_PROTECT_MS: u64 = 3_000;
+    let in_grace = st.last_local_copy_at > 0
+        && now_ms().saturating_sub(st.last_local_copy_at) < LOCAL_COPY_PROTECT_MS;
+    // history-only (don't touch the live clipboard) when the user just copied (grace),
+    // we're replaying a reconnect snapshot (syncing), we hold unbroadcast local content,
+    // or the clipboard already shows this exact content (already_current).
+    // An unknown-clipboard protection that has outlived its usefulness is worse than none: it
+    // cannot be resolved (we still cannot read) and it blocks every remote clip. After the window
+    // a remote clip is allowed to land, which is what a clipboard sync app is for. Protection
+    // from content we DID observe is untouched by this.
+    const STARTUP_UNKNOWN_PROTECT_MS: u64 = 20_000;
+    if st.clipboard_local_unsynced
+        && st.unsynced_from_unknown_since > 0
+        && now_ms().saturating_sub(st.unsynced_from_unknown_since) > STARTUP_UNKNOWN_PROTECT_MS
+    {
+        info!("startup clipboard-unknown protection expired; remote clips may apply again");
+        st.clipboard_local_unsynced = false;
+        st.unsynced_from_unknown_since = 0;
+    }
+    let history_only = in_grace || st.syncing || st.clipboard_local_unsynced || already_current || lww_loser;
+    if history_only {
+        // Name the reason: five different conditions produce the same visible outcome ("the clip
+        // never reached my clipboard"), and telling them apart from the outside is guesswork.
+        debug!(
+            in_grace, syncing = st.syncing, unsynced = st.clipboard_local_unsynced,
+            already_current, lww_loser, "history_only because"
+        );
+    }
+
+    if bundle.is_image() {
+        if let Some(png) = bundle.image_png_bytes() {
+            push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: None, image: Some(png.clone()), pinned: false, rtf: None, fp: Some(fp.clone()) }, current_cap(flags), current_autoclean(flags));
+            // respect the image-sync toggle on inbound too (was outbound-only): don't write
+            // a remote image to the live clipboard when image sync is off.
+            let img_off = !flag(flags, |f| f.image_sync.load(std::sync::atomic::Ordering::Relaxed), true);
+            if history_only || img_off {
+                debug!(from = %ev.origin, "remote image -> history only (grace/sync-barrier/image-off)");
+            } else {
+                let token = crypto::random_bytes::<16>();
+                match clip.write_image(&png, token, st.last_change) {
+                    WriteOutcome::Written(seq) => {
+                        st.record_write(token, fp.clone()); // marker fast-path
+                        st.last_change = seq; // exact post-write seq (no racy re-read TOCTOU)
+                        st.clipboard_local_unsynced = false;
+                        st.set_current(&fp);
+                        info!(from = %ev.origin, "applied remote image clip");
+                    }
+                    WriteOutcome::Abandoned => {
+                        // A user copy, or a second instance sharing this OS clipboard applying
+                        // the same clip, changed it under us. Track this content as current so
+                        // its bounce-back is not re-broadcast — the cross-instance fix — while
+                        // the next poll re-derives the actual clipboard state if it was a user copy.
+                        st.set_current(&fp);
+                        debug!(from = %ev.origin, "image write abandoned (clipboard changed under us); kept in history");
+                    }
+                    WriteOutcome::Failed => {
+                        // The clipboard was NOT updated — do NOT claim this as current, or a later
+                        // legitimate re-apply of the same content would be wrongly skipped.
+                        debug!(from = %ev.origin, "image write failed; kept in history");
+                    }
+                }
+            }
+        }
+    } else if let Some(text) = bundle.text_plain() {
+        // Validate inbound text at the boundary (a peer with the same group_key could be a
+        // buggy/old build): an embedded NUL panics macOS's CString write path, and an
+        // oversized clip is a memory hazard. Outbound already canonicalizes; be symmetric.
+        if text.contains('\u{0}') || text.len() > MAX_TEXT_BYTES {
+            debug!(from = %ev.origin, "skip malformed/oversized inbound text");
+            return Ok(ApplyOutcome::Authenticated); // authenticated, deliberately dropped
+        }
+        // MAX_RTF_BYTES guards BOTH sinks: an oversized RTF is dropped before the OS
+        // clipboard AND before history (was filtered for history only — codex S12 r1).
+        let rtf = bundle.rtf().filter(|s| s.len() <= MAX_RTF_BYTES);
+        push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: Some(text.to_string()), image: None, pinned: false, rtf: rtf.map(|s| s.to_string()), fp: Some(fp.clone()) }, current_cap(flags), current_autoclean(flags));
+        if history_only {
+            debug!(from = %ev.origin, bytes = text.len(), "remote text -> history only (grace/sync-barrier)");
+        } else {
+            let token = crypto::random_bytes::<16>();
+            match clip.write_rich(text, rtf, token, st.last_change) {
+                WriteOutcome::Written(seq) => {
+                    st.record_write(token, fp.clone()); // marker fast-path
+                    st.last_change = seq; // exact post-write seq (no racy re-read TOCTOU)
+                    st.clipboard_local_unsynced = false;
+                    st.set_current(&fp);
+                    info!(from = %ev.origin, bytes = text.len(), "applied remote text clip");
+                }
+                WriteOutcome::Abandoned => {
+                    st.set_current(&fp); // see the image branch (cross-instance fix)
+                    debug!(from = %ev.origin, "text write abandoned (clipboard changed under us); kept in history");
+                }
+                WriteOutcome::Failed => {
+                    debug!(from = %ev.origin, "text write failed; kept in history");
+                }
+            }
+        }
+    }
+    Ok(ApplyOutcome::Authenticated)
+}
