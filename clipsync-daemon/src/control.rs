@@ -185,7 +185,7 @@ mod tests {
     fn devs_reports_unknown_while_the_roster_is_stale() {
         let clip = MockClipboard::new();
         let devices: Option<Devices> = Some(Arc::new(Mutex::new(vec![DeviceInfo {
-            device_id: "pc".into(), label: "PC".into(), online: true, last_seen: 1,
+            device_id: "pc".into(), label: "PC".into(), online: true, last_seen: 1, proto: 0,
         }])));
         let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, false)));
         assert_eq!(handle("DEVS", &clip, &None, &None, &devices, &flags), "PC|unknown");

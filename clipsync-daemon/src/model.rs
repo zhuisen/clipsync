@@ -269,6 +269,19 @@ impl Bundle {
         }
     }
 
+    /// A large image sent as clip_chunk frames: the event carries only this reference, and the
+    /// receiver resolves it to the bytes once every chunk is in. Older peers see an unknown
+    /// format and ignore the clip (no text, no image) instead of failing on it.
+    pub fn image_ref(r: &ImageRef, created_ms: u64) -> Self {
+        let mut formats = BTreeMap::new();
+        formats.insert(IMAGE_REF_FORMAT.to_string(), serde_json::to_string(r).unwrap_or_default());
+        Self { formats, bundle_hash: r.b3.clone(), created_ms }
+    }
+
+    pub fn image_ref_of(&self) -> Option<ImageRef> {
+        self.formats.get(IMAGE_REF_FORMAT).and_then(|s| serde_json::from_str(s).ok())
+    }
+
     pub fn text_plain(&self) -> Option<&str> {
         self.formats.get("text/plain").map(|s| s.as_str())
     }
@@ -382,6 +395,18 @@ impl Bundle {
         }
         Ok(Self { formats, bundle_hash, created_ms })
     }
+}
+
+pub const IMAGE_REF_FORMAT: &str = "image/png-ref";
+
+/// Where a chunked image's bytes live and how to check them once reassembled.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ImageRef {
+    pub id: String, // hex16 clip_chunk set id
+    pub total: u32,
+    pub len: u64,
+    /// bundle_hash_bytes(png): the same hash an inline image bundle carries.
+    pub b3: String,
 }
 
 /// First byte of the binary bundle plaintext (JSON bundles start with '{', no collision).
@@ -511,10 +536,28 @@ pub struct ChunkHeader<'a> {
     pub ct: &'a [u8],
 }
 
+/// clip_chunk frame version byte: same layout as the v2 stash chunk, but a transient chunk of a
+/// large clipboard IMAGE (never a stash item). Its AAD uses [`MSG_TYPE_CLIP_CHUNK`], so a chunk
+/// can't be replayed across the two kinds.
+pub const CLIP_CHUNK_BIN_VER: u8 = 3;
+pub const MSG_TYPE_CLIP_CHUNK: u8 = 0x04;
+
+/// AAD for one clip chunk: same shape as [`stash_chunk_aad`] with its own type byte.
+pub fn clip_chunk_aad(origin: &[u8; 16], id: &[u8; 16], seq: u32, total: u32) -> Vec<u8> {
+    let mut b = stash_chunk_aad(CLIP_CHUNK_BIN_VER, origin, id, seq, total);
+    b[1] = MSG_TYPE_CLIP_CHUNK;
+    b
+}
+
 /// Build a v2 binary stash-chunk frame: header || nonce || ct.
 pub fn build_chunk_frame(id: &[u8; 16], seq: u32, total: u32, origin: &[u8; 16], nonce: &[u8; 24], ct: &[u8]) -> Vec<u8> {
+    build_chunk_frame_v(STASH_CHUNK_BIN_VER, id, seq, total, origin, nonce, ct)
+}
+
+/// [`build_chunk_frame`] with an explicit version byte (stash v2 or clip v3).
+pub fn build_chunk_frame_v(ver: u8, id: &[u8; 16], seq: u32, total: u32, origin: &[u8; 16], nonce: &[u8; 24], ct: &[u8]) -> Vec<u8> {
     let mut f = Vec::with_capacity(STASH_CHUNK_HDR_LEN + ct.len());
-    f.push(STASH_CHUNK_BIN_VER);
+    f.push(ver);
     f.extend_from_slice(id);
     f.extend_from_slice(&seq.to_be_bytes());
     f.extend_from_slice(&total.to_be_bytes());
@@ -526,7 +569,12 @@ pub fn build_chunk_frame(id: &[u8; 16], seq: u32, total: u32, origin: &[u8; 16],
 
 /// Parse a v2 binary stash-chunk frame's header (bounds-checked). None if not a v2 frame.
 pub fn parse_chunk_frame(frame: &[u8]) -> Option<ChunkHeader<'_>> {
-    if frame.len() < STASH_CHUNK_HDR_LEN || frame[0] != STASH_CHUNK_BIN_VER {
+    parse_chunk_frame_v(frame, STASH_CHUNK_BIN_VER)
+}
+
+/// [`parse_chunk_frame`] for an explicit version byte (stash v2 or clip v3).
+pub fn parse_chunk_frame_v(frame: &[u8], ver: u8) -> Option<ChunkHeader<'_>> {
+    if frame.len() < STASH_CHUNK_HDR_LEN || frame[0] != ver {
         return None;
     }
     Some(ChunkHeader {
@@ -609,9 +657,21 @@ pub enum ClientMsg {
         /// undeletable after the identity switch to the random UUID.
         #[serde(default)]
         prev_ids: Vec<String>,
+        /// Protocol level ([`PROTO_RELIABLE`]); older relays ignore it.
+        #[serde(default)]
+        proto: u8,
+        /// Chunk-set ids this device already holds in full: the relay skips them in its replay.
+        #[serde(default)]
+        have_sets: Vec<String>,
     },
     #[serde(rename = "event")]
     Event { event: ClipEvent },
+    /// Ask the relay to re-send every ring event with cursor > `after` (protocol 2).
+    #[serde(rename = "fetch")]
+    Fetch { after: u64 },
+    /// Ask the relay for every chunk it holds of one clip_chunk set (protocol 2).
+    #[serde(rename = "clip_fetch")]
+    ClipFetch { id: String },
     #[serde(rename = "stash_add")]
     StashAdd { item: StashEnvelope },
     #[serde(rename = "stash_chunk")]
@@ -626,7 +686,12 @@ pub enum ClientMsg {
 #[serde(tag = "type")]
 pub enum ServerMsg {
     #[serde(rename = "sync_begin")]
-    SyncBegin { base_cursor: u64 },
+    SyncBegin {
+        base_cursor: u64,
+        /// Protocol-2 relays list what they support ("fetch", "clip_chunk"); empty on older ones.
+        #[serde(default)]
+        features: Vec<String>,
+    },
     #[serde(rename = "event")]
     Event { cursor: u64, event: ClipEvent },
     #[serde(rename = "sync_complete")]
@@ -643,7 +708,15 @@ pub enum ServerMsg {
     #[serde(rename = "ack")]
     Ack { event_id: String, cursor: u64 },
     #[serde(rename = "pong")]
-    Pong { t: u64 },
+    Pong {
+        t: u64,
+        /// The room's newest cursor (protocol-2 relays): reveals a missed LAST event.
+        #[serde(default)]
+        head: u64,
+    },
+    /// The relay no longer holds this clip_chunk set: stop waiting for it.
+    #[serde(rename = "clip_gone")]
+    ClipGone { id: String },
     #[serde(rename = "error")]
     Error { message: String },
     #[serde(rename = "stash_item")]
@@ -666,7 +739,13 @@ pub struct DeviceInfo {
     pub label: String,
     pub online: bool,
     pub last_seen: i64,
+    /// The device's protocol level from its latest hello (0 = older than v1.0).
+    #[serde(default)]
+    pub proto: u8,
 }
+
+/// Protocol level of this build: event ring + fetch + clip_chunk + have_sets.
+pub const PROTO_RELIABLE: u8 = 2;
 
 #[cfg(test)]
 mod tests {

@@ -170,6 +170,7 @@ fn test_state(gk: [u8; 32], id: [u8; 16]) -> State {
         wm_ticks: 0,
         outbox: VecDeque::new(),
         pending_stash_del: VecDeque::new(),
+        rel: Reliable::default(),
         writer_stalled_since: None,
         barrier_base_cursor: 0,
         barrier_had_rejections: false,
@@ -1718,4 +1719,188 @@ fn outbound_progress_alone_does_not_keep_liveness_alive() {
         liveness_expired(stale, std::time::Instant::now()),
         "outbound drain must not postpone half-open detection"
     );
+}
+
+// ---------- protocol 2: gap detection / fetch / clip chunks ----------
+
+fn ev_frame(cursor: u64, ev: &ClipEvent) -> String {
+    format!(r#"{{"type":"event","cursor":{cursor},"event":{}}}"#, serde_json::to_string(ev).unwrap())
+}
+
+/// A receiver past a clean barrier at cursor `base` on a protocol-2 relay.
+fn reliable_recv(gk: [u8; 32], base: u64) -> (State, crate::platform::mock::MockClipboard, Option<History>) {
+    let mut st = test_state(gk, [2u8; 16]);
+    let clip = crate::platform::mock::MockClipboard::new();
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    let begin = format!(r#"{{"type":"sync_begin","base_cursor":{base},"features":["fetch","clip_chunk"]}}"#);
+    handle_server(&begin, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(&format!(r#"{{"type":"sync_complete","cursor":{base}}}"#), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    (st, clip, history)
+}
+
+/// ★ The lossy fanout is only safe because a jump in cursors is noticed and fetched.
+#[test]
+fn gap_triggers_fetch() {
+    let gk = [11u8; 32];
+    let mut sender = test_state(gk, [1u8; 16]);
+    let (mut st, clip, history) = reliable_recv(gk, 10);
+    handle_server(&ev_frame(11, &clip_event(&mut sender, "a")), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.rel.fetch_after, None, "consecutive cursors are no gap");
+    handle_server(&ev_frame(14, &clip_event(&mut sender, "d")), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.rel.fetch_after, Some(11), "12 and 13 were dropped: fetch everything after 11");
+
+    // an older relay without `fetch` gets no fetch frames it cannot parse
+    let mut old = test_state(gk, [3u8; 16]);
+    handle_server(r#"{"type":"sync_begin","base_cursor":10}"#, &mut old, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(r#"{"type":"sync_complete","cursor":10}"#, &mut old, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(&ev_frame(14, &clip_event(&mut sender, "e")), &mut old, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(old.rel.fetch_after, None);
+}
+
+/// A pong whose head is past what we have = the LAST event was dropped (no later cursor shows it).
+#[test]
+fn pong_head_past_rx_high_fetches() {
+    let (mut st, clip, history) = reliable_recv([12u8; 32], 20);
+    handle_server(r#"{"type":"pong","t":1,"head":20}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.rel.fetch_after, None);
+    handle_server(r#"{"type":"pong","t":2,"head":21}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.rel.fetch_after, Some(20));
+}
+
+/// ★ An event rejected for its epoch (after a key rotation) is still a cursor we have SEEN; if it
+/// did not count, the client would fetch it again forever.
+#[test]
+fn epoch_mismatch_advances_rx_high() {
+    let gk = [13u8; 32];
+    let mut sender = test_state(gk, [1u8; 16]);
+    sender.epoch = 7;
+    let (mut st, clip, history) = reliable_recv(gk, 30);
+    handle_server(&ev_frame(31, &clip_event(&mut sender, "other epoch")), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.rel.rx_high, 31);
+    assert_eq!(st.last_cursor, 30, "a rejected event still does not commit the cursor (I-03)");
+    let mut good = test_state(gk, [4u8; 16]);
+    handle_server(&ev_frame(32, &clip_event(&mut good, "next")), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.rel.fetch_after, None, "31 was seen: no gap, no fetch");
+}
+
+fn chunked_image(sender: &mut State, png: &[u8]) -> (ClipEvent, Vec<Vec<u8>>) {
+    let r = queue_clip_chunks(sender, png).unwrap();
+    let frames: Vec<Vec<u8>> = sender.rel.clip_out.drain(..).collect();
+    let json = make_event(sender, &Bundle::image_ref(&r, 1)).unwrap();
+    match serde_json::from_str::<ClientMsg>(&json).unwrap() {
+        ClientMsg::Event { event } => (event, frames),
+        _ => panic!("expected ClientMsg::Event"),
+    }
+}
+
+fn noisy_png(w: u32, h: u32) -> Vec<u8> {
+    let mut img = image::RgbImage::new(w, h);
+    let mut x: u32 = 12345;
+    for p in img.pixels_mut() {
+        x = x.wrapping_mul(1103515245).wrapping_add(12345);
+        *p = image::Rgb([(x >> 16) as u8, (x >> 8) as u8, x as u8]);
+    }
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    out
+}
+
+/// A reference event waits for its chunks, in either arrival order, then applies like any image.
+#[test]
+fn ref_event_waits_for_chunks() {
+    let gk = [14u8; 32];
+    let mut sender = test_state(gk, [1u8; 16]);
+    let png = noisy_png(400, 300);
+    assert!(png.len() > CLIP_CHUNK_THRESHOLD, "fixture must be big enough to chunk ({} bytes)", png.len());
+    let (ev, frames) = chunked_image(&mut sender, &png);
+    assert!(frames.len() >= 2);
+
+    let (mut st, clip, history) = reliable_recv(gk, 1);
+    handle_server(&ev_frame(2, &ev), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.last_cursor, 2, "the reference authenticated: its cursor commits");
+    assert!(history.as_ref().unwrap().lock().unwrap().is_empty(), "nothing to show before the bytes arrive");
+    assert_eq!(st.rel.parked.len(), 1);
+    for f in &frames {
+        accept_clip_chunk(&mut st, &clip, &history, &None, f);
+    }
+    assert!(st.rel.parked.is_empty());
+    assert_eq!(clip.current_image().as_deref(), Some(png.as_slice()), "the completed image reaches the clipboard");
+    assert_eq!(history.as_ref().unwrap().lock().unwrap().len(), 1);
+
+    // chunks first, reference second
+    let png2 = noisy_png(420, 300);
+    let (ev2, frames2) = chunked_image(&mut sender, &png2);
+    for f in &frames2 {
+        accept_clip_chunk(&mut st, &clip, &history, &None, f);
+    }
+    handle_server(&ev_frame(3, &ev2), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(clip.current_image().as_deref(), Some(png2.as_slice()));
+}
+
+/// A reference replayed inside the join barrier stays history-only when its chunks complete
+/// later (I-08), and asks the relay for them at once (they are never pushed on join).
+#[test]
+fn ref_in_barrier_completes_history_only() {
+    let gk = [15u8; 32];
+    let mut sender = test_state(gk, [1u8; 16]);
+    let png = noisy_png(400, 300);
+    let (ev, frames) = chunked_image(&mut sender, &png);
+    let mut st = test_state(gk, [2u8; 16]);
+    let clip = crate::platform::mock::MockClipboard::new();
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    handle_server(r#"{"type":"sync_begin","base_cursor":5,"features":["fetch","clip_chunk"]}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(&ev_frame(5, &ev), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(r#"{"type":"sync_complete","cursor":5}"#, &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(st.rel.parked.values().next().map(|p| p.since), Some(0), "parked in a barrier: clip_fetch on the next tick");
+    for f in &frames {
+        accept_clip_chunk(&mut st, &clip, &history, &None, f);
+    }
+    assert_eq!(clip.current_image(), None, "a snapshot image never reaches the live clipboard");
+    assert_eq!(history.as_ref().unwrap().lock().unwrap().len(), 1, "but it lands in history");
+}
+
+/// A room with any pre-v1.0 device keeps sending images inline: that device could not resolve
+/// a reference. So does a relay without clip_chunk.
+#[test]
+fn legacy_peer_forces_single_frame_image() {
+    let (mut st, _clip, _h) = reliable_recv([16u8; 32], 1);
+    let big = CLIP_CHUNK_THRESHOLD + 1;
+    let peer = |id: &str, proto: u8| DeviceInfo { device_id: id.into(), label: id.into(), online: true, last_seen: 1, proto };
+    let me = st.device_hex.clone();
+    on_devices(&mut st, &[peer(&me, 0), peer("new", 2)]);
+    assert!(want_clip_chunks(&st, big));
+    assert!(!want_clip_chunks(&st, CLIP_CHUNK_THRESHOLD), "small images stay inline");
+    on_devices(&mut st, &[peer("new", 2), peer("old", 0)]);
+    assert!(!want_clip_chunks(&st, big), "an old peer in the roster forces inline images");
+    on_devices(&mut st, &[peer("new", 2)]);
+    st.rel.relay_clip_chunk = false;
+    assert!(!want_clip_chunks(&st, big), "an old relay forces inline images");
+}
+
+/// A tampered or mismatched reassembly is rejected, never applied.
+#[test]
+fn ref_hash_mismatch_is_rejected() {
+    let gk = [17u8; 32];
+    let mut sender = test_state(gk, [1u8; 16]);
+    let png = noisy_png(400, 300);
+    let r = queue_clip_chunks(&mut sender, &png).unwrap();
+    let mut st = test_state(gk, [2u8; 16]);
+    st.rel.clip_ready.insert(r.id.clone(), (b"not the image".to_vec(), now_ms()));
+    assert!(take_ready(&mut st, &r).is_err());
+}
+
+/// The relay cursor survives a restart, so the next hello asks only for what was missed.
+#[test]
+fn cursor_persists_with_the_watermark() {
+    let dir = std::env::temp_dir().join(format!("clipsync-cursor-{}", now_ms()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("watermark.json");
+    let gk = [18u8; 32];
+    let cfg = test_cfg("me", 1, gk);
+    let mut st = test_state(gk, [2u8; 16]);
+    st.last_cursor = 1_234_567;
+    assert!(save_watermark(&p, &st, &cfg));
+    assert_eq!(load_cursor(&p, &cfg), 1_234_567);
+    assert_eq!(load_cursor(&p, &test_cfg("me", 2, gk)), 0, "another epoch is another domain");
+    let _ = std::fs::remove_dir_all(&dir);
 }

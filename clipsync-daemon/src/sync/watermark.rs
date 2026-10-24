@@ -29,6 +29,10 @@ pub(super) struct WatermarkFile {
     /// HLC wall ceiling at save time (ordering stability across restarts; clamped on load).
     #[serde(default)]
     pub(super) hlc_wall: u64,
+    /// The relay cursor this device last committed (protocol 2): sent in hello so the relay
+    /// replays exactly the events missed while the app was closed, not just the newest one.
+    #[serde(default)]
+    pub(super) cursor: u64,
 }
 
 /// Irreversible group-key fingerprint for the watermark's domain binding (hex of the first
@@ -49,6 +53,7 @@ pub(super) fn save_watermark(path: &std::path::Path, st: &State, cfg: &EngineCon
         wm: st.hlc_watermark.iter().map(|(k, v)| (to_hex(k), *v)).collect(),
         last_applied: st.last_applied.map(|(ok, o)| (ok, to_hex(&o))),
         hlc_wall: st.hlc.max_known_wall_ms,
+        cursor: st.last_cursor,
     };
     match serde_json::to_vec(&f) {
         Ok(json) => match crate::config::write_secure(path, &json) {
@@ -150,6 +155,17 @@ pub(super) fn load_watermark(
     // corrected state is written back (otherwise the poisoned values keep re-clamping to
     // a new now+SKEW on every restart, sliding forward forever).
     Ok((wm, la, wall, clamped))
+}
+
+/// The persisted relay cursor, or 0 (first run, another security domain, or any read problem —
+/// load_watermark is the fail-closed gate; a lost cursor only costs a fuller ring replay).
+pub(super) fn load_cursor(path: &std::path::Path, cfg: &EngineConfig) -> u64 {
+    let Ok(data) = std::fs::read(path) else { return 0 };
+    let Ok(f) = serde_json::from_slice::<WatermarkFile>(&data) else { return 0 };
+    if f.account != cfg.account || f.epoch != cfg.epoch || f.gk_fp != gk_fingerprint(&cfg.group_key) {
+        return 0;
+    }
+    f.cursor
 }
 
 /// Move a corrupt/unreadable checkpoint aside (best effort) so the user's recovery path

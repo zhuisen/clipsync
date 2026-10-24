@@ -107,6 +107,8 @@ pub(super) struct State {
     /// socket can die between queue and write — so retirement happens on the echo; the
     /// resend tick retries in between (give up after MAX_DEL_ATTEMPTS with a warn).
     pub(super) pending_stash_del: VecDeque<(String, u8)>,
+    /// Protocol-2 state: gap detection / fetch and clip-chunk images (see reliable.rs).
+    pub(super) rel: Reliable,
     /// First moment the bounded writer queue was seen FULL without draining. A Full queue
     /// can be LEGIT backpressure (a 50 MiB stash upload is ~200 chunks) — it only counts as
     /// a dead link after WRITER_STALL_TIMEOUT of continuous stall.
@@ -306,7 +308,7 @@ pub async fn run(
         seen: VecDeque::new(),
         seen_set: HashSet::new(),
         last_applied: la_loaded,
-        last_cursor: 0,
+        last_cursor: load_cursor(&config.watermark_path, &config),
         last_change: clipboard.change_count(),
         producer_ticks: 0,
         // I-12 startup gap: whatever the user ALREADY had on the clipboard before clipsync
@@ -331,6 +333,7 @@ pub async fn run(
         wm_ticks: 0,
         outbox: VecDeque::new(),
         pending_stash_del: VecDeque::new(),
+        rel: Reliable::default(),
         writer_stalled_since: None,
         barrier_base_cursor: 0,
         barrier_had_rejections: false,
@@ -339,6 +342,7 @@ pub async fn run(
         uploads: Vec::new(),
     };
 
+    st.rel.saved_cursor = st.last_cursor;
     let mut cmd_rx = cmd_rx;
     let wm_path = config.watermark_path.clone();
     // Outer reconnect loop. A clipboard daemon MUST survive transient WS drops
@@ -372,6 +376,8 @@ pub async fn run(
             token: config.token.clone(),
             epoch: st.epoch,
             last_cursor: st.last_cursor,
+            proto: PROTO_RELIABLE,
+            have_sets: have_sets(&st, &stash),
             // The legacy blake3(label) identity from before device_uuid existed: the relay
             // accepts it as an equivalent owner, so items uploaded pre-upgrade stay
             // deletable after the switch to the random UUID.
@@ -472,6 +478,9 @@ pub async fn run(
                                 warn!("server msg error: {e}");
                             }
                         }
+                        Some(Ok(Message::Binary(b))) if b.first() == Some(&CLIP_CHUNK_BIN_VER) => {
+                            accept_clip_chunk(&mut st, clipboard.as_ref(), &history, &flags, &b)
+                        }
                         Some(Ok(Message::Binary(b))) => accept_chunk_bin(&mut st, &stash, &b), // v2 stash chunk
                         Some(Ok(Message::Close(_))) | None => { warn!("relay closed connection"); break; }
                         Some(Ok(_)) => {}
@@ -492,11 +501,19 @@ pub async fn run(
                         warn!("writer gone during upload; reconnecting");
                         break;
                     }
-                    // Persist the anti-replay watermark (~4s cadence, only when advanced).
+                    if pump_reliable(&mut st, &out_tx) {
+                        warn!("writer gone; reconnecting");
+                        break;
+                    }
+                    // Persist the anti-replay watermark and the cursor (~4s cadence, only when
+                    // either advanced).
                     st.wm_ticks = st.wm_ticks.wrapping_add(1);
-                    if st.wm_ticks >= 16 && st.wm_dirty {
+                    if st.wm_ticks >= 16 && (st.wm_dirty || st.last_cursor != st.rel.saved_cursor) {
                         // The dirty flag clears ONLY on a confirmed write (failures retry).
                         st.wm_dirty = !save_watermark(&wm_path, &st, &config);
+                        if !st.wm_dirty {
+                            st.rel.saved_cursor = st.last_cursor;
+                        }
                         st.wm_ticks = 0;
                     }
                     // Producer heartbeat. The one number that would have settled this incident in
@@ -663,8 +680,11 @@ pub async fn run(
         // Flush the anti-replay watermark before the link churns — a crash between the 4s
         // cadence and the next session is exactly the replay window we're closing. The
         // dirty flag clears ONLY on a confirmed write.
-        if st.wm_dirty {
+        if st.wm_dirty || st.last_cursor != st.rel.saved_cursor {
             st.wm_dirty = !save_watermark(&wm_path, &st, &config);
+            if !st.wm_dirty {
+                st.rel.saved_cursor = st.last_cursor;
+            }
         }
 
         // link dropped — the roster becomes unknown (not "all offline": that is a claim about
@@ -729,6 +749,7 @@ pub(super) fn handle_server(
     let msg: ServerMsg = serde_json::from_str(text).map_err(|e| e.to_string())?;
     match msg {
         ServerMsg::Devices { devices: list } => {
+            on_devices(st, &list);
             if let Some(d) = devices {
                 if let Ok(mut v) = d.lock() {
                     *v = list;
@@ -738,7 +759,8 @@ pub(super) fn handle_server(
                 f.roster_fresh.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        ServerMsg::SyncBegin { base_cursor } => {
+        ServerMsg::SyncBegin { base_cursor, features } => {
+            on_sync_begin(st, &features);
             st.syncing = true;
             st.barrier_base_cursor = base_cursor; // snapshot vs live-racing boundary (I-08)
             st.barrier_had_rejections = false;
@@ -772,8 +794,10 @@ pub(super) fn handle_server(
             if !st.barrier_had_rejections {
                 st.last_cursor = st.last_cursor.max(cursor);
             }
+            on_sync_complete(st, cursor);
         }
         ServerMsg::Ack { event_id, cursor } => {
+            note_rx(st, cursor);
             st.last_cursor = st.last_cursor.max(cursor);
             // Relay confirmed delivery: retire the event from the resend journal (I-02).
             if let Some(pos) = st.outbox.iter().position(|(id, _, _)| *id == event_id) {
@@ -781,9 +805,11 @@ pub(super) fn handle_server(
             }
         }
         ServerMsg::ReplayComplete => set_conn(flags, Conn::Synced),
-        ServerMsg::Pong { .. } => {}
+        ServerMsg::Pong { head, .. } => note_head(st, head),
+        ServerMsg::ClipGone { id } => on_clip_gone(st, &id),
         ServerMsg::Error { message } => warn!("relay error: {message}"),
         ServerMsg::Event { cursor, event } => {
+            note_rx(st, cursor);
             // One line per inbound event, because "did the frame even arrive" was otherwise
             // unanswerable: a clip that never shows up looks identical whether the relay never
             // forwarded it, the link is half-open, or we are parked in the join barrier applying

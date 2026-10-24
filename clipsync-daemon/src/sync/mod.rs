@@ -9,6 +9,7 @@ mod upload;
 mod watermark;
 mod session;
 mod clipboard_io;
+mod reliable;
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +27,8 @@ pub use watermark::*;
 pub use session::*;
 #[allow(unused_imports)]
 pub use clipboard_io::*;
+#[allow(unused_imports)]
+pub use reliable::*;
 
 use std::sync::{Arc, Mutex};
 

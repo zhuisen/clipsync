@@ -110,8 +110,17 @@ pub(super) fn poll_clipboard(
         // wrote comes back re-encoded (CF_DIB -> PNG) with different bytes, so a byte
         // hash never matches and the clip is re-broadcast forever. See image_fp.
         let h = image_fp(&png).unwrap_or_else(|| bundle_hash_bytes(&png));
+        // Large image + a protocol-2 room: stream it as clip chunks and send a reference, so no
+        // single frame can outlast the relay's ping period on a slow link (P4).
+        let bundle = match want_clip_chunks(st, png.len()).then(|| queue_clip_chunks(st, &png)).flatten() {
+            Some(r) => {
+                info!(id = %r.id, chunks = r.total, bytes = png.len(), "image queued as clip chunks");
+                Bundle::image_ref(&r, now_ms())
+            }
+            None => Bundle::image_png(&png, now_ms()),
+        };
         (
-            Bundle::image_png(&png, now_ms()),
+            bundle,
             h.clone(),
             HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: None, image: Some(png), pinned: false, rtf: None, fp: Some(h) },
         )
@@ -242,7 +251,19 @@ pub(super) fn apply_event(
     let ct = STANDARD.decode(&ev.ct).map_err(|e| e.to_string())?;
     let aad = aad_bytes(ev.v, MSG_TYPE_CLIP, ev.epoch, &origin, ev.seq, &ev.hlc, &eid);
     let pt = crypto::decrypt(&st.keys.k_clip, &nonce, &aad, &ct)?;
-    let bundle = Bundle::from_plaintext_bytes(&pt)?;
+    let mut bundle = Bundle::from_plaintext_bytes(&pt)?;
+    // A chunked image: the event carries a reference, the bytes arrive as clip chunks. Until
+    // they are all in, park the event — authenticated (the cursor commits) but NOT yet seen, so
+    // completing it later runs this whole path, LWW included, on the real image.
+    if let Some(r) = bundle.image_ref_of() {
+        match take_ready(st, &r)? {
+            Some(png) => bundle = Bundle::image_png(&png, bundle.created_ms),
+            None => {
+                park(st, &r, ev.clone());
+                return Ok(ApplyOutcome::Authenticated);
+            }
+        }
+    }
     st.mark_seen(eid);
 
     let incoming = (ev.hlc.order_key(), origin);
