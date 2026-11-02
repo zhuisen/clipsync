@@ -1,6 +1,6 @@
 # Clipsync 架构
 
-> 当前状态文档（v0.10.0）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
+> 当前状态文档（v0.10.1）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
 > 设计/研究的历史记录见 `docs/` 下其它时点性文件（`architecture_decision_3way_*` 等）。
 
 ## 总体形态
@@ -48,7 +48,7 @@ workspace 成员：`["clipsync-daemon", "clipsync-tauri", "clipsync-jni"]`（`cl
 | `sync/`（v0.10 由单文件 `sync.rs` 拆成 `mod` / `transport` / `session` / `clipboard_io` / `stash` / `upload` / `history` / `watermark` / `reliable` / `rekey`） | 状态机：连 relay、`hello`、收发 event、HLC LWW 全序、防回环（**像素级 `image_fp` + `current_content_fp` 5s 窗 + `WriteOutcome` 三态**，v0.2.9）、断线重连、`Devices` 名册（relay 广播驱动，`EngineFlags.roster_fresh` 标记本会话是否已收到）、`EngineFlags.conn_status`（类型化 `Conn`：0 离线 / 1 连接中 / 2 已同步，**只由屏障处理器置 2**）|
 | `crypto.rs` | GroupKey→HKDF 子密钥（`K_clip` / `K_event_id`）；XChaCha20-Poly1305 内容加密；`event_id = HMAC(K_event_id, …)`（不含明文哈希）；定长二进制 AAD 绑进 AEAD；**SPAKE2 平衡 PAKE 配对握手**（`spake2` crate，v0.3.0 起接 relay `/pair` 线，取代早期裸 ephemeral X25519） |
 | `model.rs` | `Bundle`（多格式：text/plain · image/png · text/rtf）、`DeviceInfo`、WS 消息类型、HLC |
-| `platform/` | `Clipboard` trait + 4 后端：`macos`(NSPasteboard/objc；读**优先 `public.png`、回落 `public.tiff` 经 `NSBitmapImageRep` 重编码**——`writeObjects([NSImage])` 只产 TIFF，v0.9.2 前这类复制被静默丢弃)、`windows`(Win32；读优先 PNG 格式，回落 `CF_DIBV5`→`CF_DIB`；写 **`CF_DIBV5`（定义 alpha 通道）+ 不透明 `CF_DIB` 兜底 + PNG**，v0.3.1 修透明图粘贴成空白)、**`android`**(**邮箱式**：引擎不直接碰剪贴板，只往 mailbox 投递「待写入」、从 mailbox 取「已观察到」，由 Kotlin 侧在有焦点时搬运，v0.8.0)、`mock`(内存，测试) |
+| `platform/` | `Clipboard` trait + 4 后端：`macos`(NSPasteboard/objc；读**优先 `public.png`、回落 `public.tiff` 经 `NSBitmapImageRep` 重编码**——`writeObjects([NSImage])` 只产 TIFF，v0.9.2 前这类复制被静默丢弃。★ v0.10.1：先只扫 `types`；concealed / transient / 通用剪贴板（转发关闭时）**只报标志、不读数据**——对通用剪贴板条目调 `stringForType:`/`dataForType:` 会让 macOS 立刻从另一台 Apple 设备拉取并弹出阻塞的 Connecting 窗口；数据一律从当时取到的 `NSPasteboardItem` 读（换板后旧 item 读不到东西），读前读后各复查一次 `changeCount`，变了就报 `read_ok:false` 下轮重读)、`windows`(Win32；读优先 PNG 格式，回落 `CF_DIBV5`→`CF_DIB`；写 **`CF_DIBV5`（定义 alpha 通道）+ 不透明 `CF_DIB` 兜底 + PNG**，v0.3.1 修透明图粘贴成空白)、**`android`**(**邮箱式**：引擎不直接碰剪贴板，只往 mailbox 投递「待写入」、从 mailbox 取「已观察到」，由 Kotlin 侧在有焦点时搬运，v0.8.0)、`mock`(内存，测试) |
 | `config.rs` | `~/.config/clipsync/config.json` 的读写/模板 |
 | `secrets.rs`（v0.10） | `SecretStore`：桌面端 token / group_key 存进系统钥匙串（macOS Keychain / Windows 凭据管理器，service `com.clipsync.app`），config.json 只留句柄 `secret_ref`；CLI 与 Android 用 `ConfigFileStore`（config.json 里的 `secrets` 表）。迁移顺序：写入 → 读回比对 → 才删明文 |
 | `history_db.rs`（v0.10） | `history.db`（SQLite，0600，WAL）：差量保存、FTS5 trigram 全文索引（含图片 OCR 文本）、从 `history.json` 一次性迁移 |
@@ -75,6 +75,8 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
   - **`current_content_fp`（5s 窗）**：一份"剪贴板当前逻辑内容"的指纹+时间戳；新观测内容若在窗内等于它即判为 bounce-back 不再广播；单值非集合故 X→Y→X 仍广播，时间窗非永久故过窗再复制同内容仍同步（spec 要求）。在 apply 时无条件登记（不管写成败），覆盖同机第二实例。
   - **`WriteOutcome` 三态**（`Written(seq)` / `Abandoned` / `Failed`）：写剪贴板返回真实成败 + 写后序列号（持锁期读，收紧 TOCTOU）；写成或被抢先（`Abandoned`）都登记 `current_content_fp`（覆盖同机第二实例），`Failed` 不登记、绝不谎报 current。
   - app-private write-token marker 保留为快路提示；远端事件落地仍有 **3s 本地复制 grace**，避免覆盖用户刚复制的内容。
+- ★ **本机内容保护有时限（v0.10.1，定稿 2026-11-02）**：本机看见但没广播出去的内容（启动时的剪贴板、密码、被过滤的、不支持的格式）置 `clipboard_local_unsynced`，期间远端剪贴只进历史；这个保护 **60 秒后自动解除**（`LOCAL_UNSYNCED_PROTECT_MS`），剪贴板读不到时 20 秒；**暂停期间复制的内容一直保护**直到下一次本机复制。之前是粘性的，实测把远端剪贴挡了 44 分钟。启动时剪贴板里的内容先存进历史（密码和被过滤的不存）。concealed / transient / 通用剪贴板条目只有标志没有数据，启动保护同样按「有内容」处理。
+- ★ **重连补写最新一条（v0.10.1，定稿 2026-11-02）**：屏障内的快照事件仍然先只进历史；`SyncComplete` 时，只因屏障而没落剪贴板的最新一条会补写进剪贴板，前提是：它仍是 LWW 胜者（本机自己的广播也参与比较）、剪贴板自上次看过后没变、没有受保护的本机内容、不在 3 秒保护窗、没暂停。否则留在历史——「快照劫持剪贴板」防的正是这些情况。
 - **设备名册**：relay **权威**。relay 在 `Devices` 消息里广播某 account 的设备在线状态，客户端**整体替换**本地名册；离线设备保留（带 `last_seen`）直到 relay 进程重启。
   - ★ **join 时名册最先发**（v0.9.4）：`devices → sync_begin → lastClip → sync_complete → 收纳箱/分片重放 → replay_complete`。之前名册排在重放之后且走 lossy 投递，大件重放期间本机名册为空、其它设备看本机一直离线。
   - ★ **名册定期补发**（v0.9.5，relay 侧）：名册广播走可丢队列，丢了以前永不补发，于是出现「A 看得到 B、B 看不到 A」。现在账号名册带版本号，每个连接的 writer 每 5s 核对自己写出的版本，落后就绕过队列直接补发最新名册。
@@ -126,9 +128,9 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 
 ### 前台服务与两个耗电开关
 
-前台服务（`foregroundServiceType=dataSync`）托管引擎线程；两个开关都默认开：
+前台服务（`foregroundServiceType=specialUse`）托管引擎线程。★ 不能用 `dataSync`：Android 15+（targetSdk ≥ 35）里它每 24 小时只能跑 6 小时，到点系统调 `onTimeout`，不停就让 app 崩溃，之后每次重启都在 `startForeground` 被拒再崩（v0.10.0 在 Pixel 10a 上每天 3 连崩，v0.10.1 修）。`startForeground` 只经 `goForeground()`：系统拒绝（`IllegalStateException`）时停服务、发「后台同步被系统停止」通知、返回 `START_NOT_STICKY`，打开 app 即恢复。两个开关都默认开：
 
-- **后台运行** —— 关掉后不起前台服务、不常驻，只在 app 打开时同步。★ `startForegroundService()` 是一个**承诺**：必须 ~5s 内 `startForeground()`，否则系统抛 `ForegroundServiceDidNotStartInTimeException` 杀进程。所以启动方式与 `startForeground` 必须读**同一个 flag**（`SyncService.launch()`），不许分开写。
+- **后台运行** —— 关掉后不起前台服务、不常驻，只在 app 打开时同步。★ `startForegroundService()` 是一个**承诺**：必须 ~5s 内 `startForeground()`，否则系统抛 `ForegroundServiceDidNotStartInTimeException` 杀进程。所以前台与否只在 `SyncService.launch()` 取样一次，经 `EXTRA_FG` 传给 `startEngine`，不许在服务里再读一次开关。
 - **自动写入剪贴板** —— 关掉后远端内容只进历史列表，用户点一条才写剪贴板。
 
 ### 截图自动同步：为什么它不受剪贴板限制约束
@@ -201,7 +203,7 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
    → 加密(XChaCha20) + HLC 时间戳 + event_id → WS 上行 relay
    → relay 广播同 account 其它设备（含发送者，relay 不解密）
    → 对端 apply_event: LWW 比较（输家进 history 不写剪贴板）→ write_rich 写本地剪贴板
-      ↳ current_content_fp + image_fp 防回环；3s grace 保护本机刚复制内容；WriteOutcome 三态
+      ↳ current_content_fp + image_fp 防回环；3s grace 保护本机刚复制内容；60s 保护没同步出去的本机内容；WriteOutcome 三态
 ```
 
 > **Bundle plaintext**：`image/png` 内容走**二进制打包**（`BUNDLE_BIN_V1`，非 base64-in-JSON），wire 体积从 ~1.78x 降到 ~1.33x；文本仍 JSON，读取端按首字节嗅探兼容旧 JSON。
