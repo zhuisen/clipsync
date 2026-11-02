@@ -4,9 +4,12 @@
     <!-- The relay connection is the entire product. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Without a foreground service, Doze kills the connection and clips arrive minutes late
-         (or never); dataSync is the type that matches "keep a sync session alive". -->
+         (or never). ★ Type specialUse, NOT dataSync: on Android 15+ (targetSdk >= 35) a dataSync
+         service may run 6 hours per 24, then Android calls onTimeout and crashes the app if it
+         keeps running, and every restart crashes again ("Time limit already exhausted").
+         Measured on the Pixel 10a 2026-10-27..11-02: three crashes in a row about once a day. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- Android 13+ suppresses the service notification without this, which makes working sync
          look broken. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -107,7 +110,11 @@
         <service
             android:name=".SyncService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the end-to-end encrypted clipboard sync connection between the user's own devices open while background sync is on." />
+        </service>
 
         <!-- Quick-settings tile: a one-tap moment of focus, which is what makes reading the
              clipboard legal without opening the app. -->

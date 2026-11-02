@@ -253,17 +253,13 @@ class SyncService : Service() {
         val cfg = ConfigStore.load(this)
         if (cfg == null) {
             Log.w(TAG, "no config yet — not starting the engine")
-            if (ConfigStore.backgroundRun(this)) {
-                startForeground(NOTE_ID, buildNotification("未配对", "先在 app 内粘贴配对码"))
-            }
+            if (ConfigStore.backgroundRun(this)) goForeground("未配对", "先在 app 内粘贴配对码")
             return
         }
         // Only claim a foreground service when the user wants background sync. Without it the
         // process is an ordinary background service and Android will reclaim it once the app is
         // gone — which is exactly the intent: no persistent connection, no battery cost.
-        if (ConfigStore.backgroundRun(this)) {
-            startForeground(NOTE_ID, buildNotification("正在连接…", null))
-        }
+        if (ConfigStore.backgroundRun(this) && !goForeground("正在连接…", null)) return
         running = NativeBridge.nativeStart(cfg, filesDir.absolutePath)
         Log.i(TAG, "engine start = $running")
         if (running) {
@@ -277,6 +273,22 @@ class SyncService : Service() {
             handler.postDelayed(pump, PUMP_MS)
             if (ConfigStore.syncScreenshots(this)) ScreenshotWatcher.start(this, handler)
         }
+    }
+
+    /**
+     * startForeground, but a refusal stops the service instead of crashing the app.
+     *
+     * Android can refuse (ForegroundServiceStartNotAllowedException: background start, an
+     * exhausted type time limit). Uncaught, that is "Unable to start service" and a crash on every
+     * restart. A service Android will not keep in the foreground would be reclaimed anyway.
+     */
+    private fun goForeground(title: String, sub: String?): Boolean = try {
+        startForeground(NOTE_ID, buildNotification(title, sub))
+        true
+    } catch (e: Exception) {
+        Log.w(TAG, "foreground refused, stopping: ${e.message}")
+        stopSelf()
+        false
     }
 
     private fun stopEngine() {
