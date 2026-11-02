@@ -61,8 +61,12 @@ pub(super) fn poll_clipboard(
     if clip.change_count() == st.last_change {
         return None;
     }
-    // Before the snapshot: macOS must not even read a Universal Clipboard item it will drop.
-    clip.set_read_remote(flags.as_ref().and_then(|f| f.filters.read().ok().map(|x| x.forward_universal_clipboard)).unwrap_or(false));
+    // ★ One sample per poll. The same values decide whether macOS may read a Universal Clipboard
+    // item (reading it opens the blocking "Connecting…" window) and whether it is dropped below.
+    // Paused content is dropped anyway, so it is never read either. A poisoned lock = off.
+    let paused = flag(flags, |f| f.paused.load(Ordering::Relaxed), false);
+    let forward_uc = flag(flags, |f| f.filters.read().map(|x| x.forward_universal_clipboard).unwrap_or(false), false);
+    clip.set_read_remote(forward_uc && !paused);
     let snap = clip.snapshot();
     if !snap.read_ok {
         // Transient read failure (couldn't open the OS clipboard — lock contention). Leave
@@ -76,7 +80,7 @@ pub(super) fn poll_clipboard(
         return None;
     }
     st.last_change = snap.change_count;
-    if flag(flags, |f| f.paused.load(Ordering::Relaxed), false) {
+    if paused {
         // Content copied WHILE paused must also be protected after unpause (I-12b): mark
         // it unsynced-local so the next remote event goes history-only instead of
         // clobbering what the user copied during the pause.
@@ -93,6 +97,12 @@ pub(super) fn poll_clipboard(
     st.clipboard_local_unsynced = true;
     if snap.concealed || snap.transient {
         debug!("skip sensitive clipboard content");
+        return None;
+    }
+    // ★ Decided by the sample that withheld the payload, not by a second read of the setting:
+    // a toggle (or a poisoned lock) in between must not send it to the "nothing syncable" path.
+    if snap.remote && !forward_uc {
+        debug!("skip Universal Clipboard item: forwarding off");
         return None;
     }
     // ★ Same path as concealed content, on purpose (see filters.rs).

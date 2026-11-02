@@ -1025,10 +1025,10 @@ fn startup_with_existing_clipboard_protects_it() {
     use crate::platform::mock::MockClipboard;
     let clip = MockClipboard::new();
     clip.user_copy("user's pre-existing content", false, false);
-    assert!(initial_unsynced(&clip));
+    assert!(initial_unsynced(&clip).0);
     let gk = [8u8; 32];
     let mut st = test_state(gk, [2u8; 16]);
-    st.clipboard_local_unsynced = initial_unsynced(&clip);
+    st.clipboard_local_unsynced = initial_unsynced(&clip).0;
     let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
     let mut sender = test_state(gk, [1u8; 16]);
     apply_event(&mut st, &clip, &history, &None, clip_event(&mut sender, "remote hijack attempt")).unwrap();
@@ -1041,7 +1041,7 @@ fn startup_with_existing_clipboard_protects_it() {
 fn startup_with_empty_clipboard_no_protection() {
     use crate::platform::mock::MockClipboard;
     let clip = MockClipboard::new();
-    assert!(!initial_unsynced(&clip));
+    assert!(!initial_unsynced(&clip).0);
     let gk = [8u8; 32];
     let mut st = test_state(gk, [2u8; 16]);
     let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
@@ -1059,10 +1059,10 @@ fn startup_read_failure_also_protects() {
     use crate::platform::mock::MockClipboard;
     let clip = MockClipboard::new();
     clip.set_read_fail(true);
-    assert!(initial_unsynced(&clip), "unknown startup state must mean protected");
+    assert!(initial_unsynced(&clip).0, "unknown startup state must mean protected");
     let gk = [8u8; 32];
     let mut st = test_state(gk, [2u8; 16]);
-    st.clipboard_local_unsynced = initial_unsynced(&clip);
+    st.clipboard_local_unsynced = initial_unsynced(&clip).0;
     // the clipboard lock frees and the user has content
     clip.set_read_fail(false);
     clip.user_copy("content that survived the startup race", false, false);
@@ -2176,4 +2176,98 @@ fn newer_epoch_event_raises_needs_repair() {
     newer.epoch = 4;
     handle_server(&ev_frame(32, &clip_event(&mut newer, "newer")), &mut st, &clip, &history, &None, &flags, &None).unwrap();
     assert!(flags.as_ref().unwrap().needs_repair.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+
+// ---- review 2026-11-02: flags-only snapshots (concealed / transient / Universal Clipboard) ----
+
+/// ★ Content reported by flags only (no payload) is still content: at startup it is protected
+/// from the first remote event, and startup never asks the backend for a UC payload.
+#[test]
+fn startup_protects_content_reported_by_flags_only() {
+    use crate::platform::mock::MockClipboard;
+    let gk = [22u8; 32];
+    let cases: Vec<(&str, Box<dyn Fn(&MockClipboard)>)> = vec![
+        ("concealed", Box::new(|c| c.user_copy("hunter2", true, false))),
+        ("transient", Box::new(|c| c.user_copy("one-time code", false, true))),
+        ("universal clipboard", Box::new(|c| c.universal_clipboard_copy("from my iPhone"))),
+    ];
+    for (name, copy) in cases {
+        let clip = MockClipboard::new();
+        copy(&clip);
+        clip.set_read_remote(true); // a stale "on" from before must not leak into startup
+        let (protect, read_ok) = initial_unsynced(&clip);
+        assert!(protect && read_ok, "{name}: must be protected at startup");
+        assert_eq!(clip.read_remote_log(), vec![false], "{name}: startup must not read a UC payload");
+        let mut st = test_state(gk, [2u8; 16]);
+        st.clipboard_local_unsynced = protect;
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut sender = test_state(gk, [1u8; 16]);
+        let before = clip.change_count();
+        apply_event(&mut st, &clip, &history, &None, clip_event(&mut sender, "remote hijack attempt")).unwrap();
+        assert_eq!(clip.change_count(), before, "{name}: a remote event must not overwrite it");
+    }
+}
+
+/// ★ The backend may read a Universal Clipboard payload only when forwarding is on AND sync is
+/// running. Proven from what each snapshot was actually allowed, not from the engine's result.
+#[test]
+fn poll_allows_uc_reads_only_when_forwarding_and_running() {
+    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, 0)));
+    let f = flags.as_ref().unwrap();
+    let clip = crate::platform::mock::MockClipboard::new();
+    let mut st = test_state([23u8; 32], [1u8; 16]);
+    clip.universal_clipboard_copy("a");
+    assert!(poll_clipboard(&mut st, &clip, &None, &flags).is_none());
+    assert_eq!(clip.read_remote_log().last(), Some(&false), "forwarding off");
+    f.filters.write().unwrap().forward_universal_clipboard = true;
+    clip.universal_clipboard_copy("b");
+    assert!(poll_clipboard(&mut st, &clip, &None, &flags).is_some());
+    assert_eq!(clip.read_remote_log().last(), Some(&true), "forwarding on");
+    f.paused.store(true, std::sync::atomic::Ordering::Relaxed);
+    clip.universal_clipboard_copy("c");
+    assert!(poll_clipboard(&mut st, &clip, &None, &flags).is_none());
+    assert_eq!(clip.read_remote_log().last(), Some(&false), "paused: dropped anyway, so never read");
+    // without flags (CLI) forwarding is off
+    let mut st = test_state([23u8; 32], [1u8; 16]);
+    clip.universal_clipboard_copy("d");
+    assert!(poll_clipboard(&mut st, &clip, &None, &None).is_none());
+    assert_eq!(clip.read_remote_log().last(), Some(&false));
+}
+
+/// ★ A UC item whose payload was withheld takes the filtered (= concealed) path even when the
+/// filter settings cannot be read (poisoned lock) — never the "nothing syncable" path.
+#[test]
+fn withheld_uc_item_takes_the_concealed_path_on_a_poisoned_lock() {
+    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, 0)));
+    let f2 = flags.clone().unwrap();
+    let _ = std::thread::spawn(move || {
+        let _g = f2.filters.write().unwrap();
+        panic!("poison the filters lock");
+    })
+    .join();
+    assert!(flags.as_ref().unwrap().filters.read().is_err(), "lock is poisoned");
+    let clip = crate::platform::mock::MockClipboard::new();
+    let mut st = test_state([24u8; 32], [1u8; 16]);
+    clip.universal_clipboard_copy("from my iPhone");
+    assert!(poll_clipboard(&mut st, &clip, &None, &flags).is_none());
+    assert_eq!(st.last_change, clip.change_count(), "the change is consumed");
+    assert!(st.clipboard_local_unsynced, "protected from a remote overwrite");
+    assert_eq!(st.last_local_copy_at, 0, "not the nothing-syncable path");
+    assert_eq!(clip.read_remote_log(), vec![false]);
+}
+
+/// The mock clears the UC / source flags on every write, like a real pasteboard write would.
+#[test]
+fn mock_writes_clear_remote_and_source() {
+    use crate::platform::Clipboard;
+    let clip = crate::platform::mock::MockClipboard::new();
+    clip.universal_clipboard_copy("x");
+    let n = clip.change_count();
+    assert!(matches!(clip.write_text("y", [1u8; 16], n), crate::platform::WriteOutcome::Written(_)));
+    let s = clip.snapshot();
+    assert!(!s.remote && s.source_app.is_none() && s.text.as_deref() == Some("y"));
+    clip.user_copy_from("z", "com.apple.Notes");
+    clip.user_copy_image(vec![1, 2, 3]);
+    assert!(clip.snapshot().source_app.is_none());
 }

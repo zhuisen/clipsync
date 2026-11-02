@@ -18,6 +18,8 @@ struct Inner {
     /// Last value the engine passed to set_read_remote (mirrors the macOS backend: a remote
     /// item's payload is withheld while it is false).
     read_remote: bool,
+    /// read_remote at every snapshot(), in call order (tests prove what the engine allowed).
+    read_remote_log: Vec<bool>,
     source_app: Option<String>,
     read_fail: bool, // simulate a transient snapshot read failure (Windows OpenClipboard loss)
     rtf_log: Vec<Option<String>>, // every rtf the engine tried to push via write_rich
@@ -68,6 +70,8 @@ impl MockClipboard {
         g.concealed = false;
         g.transient = false;
         g.marker = None;
+        g.remote = false;
+        g.source_app = None;
     }
 
     pub fn current(&self) -> Option<String> {
@@ -89,6 +93,11 @@ impl MockClipboard {
     pub fn rtf_log(&self) -> Vec<Option<String>> {
         self.inner.lock().unwrap().rtf_log.clone()
     }
+
+    /// The read_remote value in force at each snapshot() so far, in call order.
+    pub fn read_remote_log(&self) -> Vec<bool> {
+        self.inner.lock().unwrap().read_remote_log.clone()
+    }
 }
 
 impl Default for MockClipboard {
@@ -103,8 +112,11 @@ impl Clipboard for MockClipboard {
     }
 
     fn snapshot(&self) -> ClipSnapshot {
-        let g = self.inner.lock().unwrap();
-        let withheld = g.remote && !g.read_remote;
+        let mut g = self.inner.lock().unwrap();
+        let allowed = g.read_remote;
+        g.read_remote_log.push(allowed);
+        // Same rule as MacosClipboard::read_board: flags only, no payload.
+        let withheld = g.concealed || g.transient || (g.remote && !g.read_remote);
         ClipSnapshot {
             read_ok: !g.read_fail,
             change_count: g.change,
@@ -134,6 +146,8 @@ impl Clipboard for MockClipboard {
         g.concealed = false;
         g.transient = false;
         g.marker = Some(write_token);
+        g.remote = false;
+        g.source_app = None;
         WriteOutcome::Written(g.change)
     }
 
@@ -148,6 +162,8 @@ impl Clipboard for MockClipboard {
         g.concealed = false;
         g.transient = false;
         g.marker = Some(write_token);
+        g.remote = false;
+        g.source_app = None;
         WriteOutcome::Written(g.change)
     }
 
@@ -169,6 +185,8 @@ impl Clipboard for MockClipboard {
         g.image = None;
         g.concealed = true;
         g.transient = true;
+        g.remote = false;
+        g.source_app = None;
         g.marker = None; // no write-token: the concealed flag alone takes it out of the sync path
         WriteOutcome::Written(g.change)
     }

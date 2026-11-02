@@ -2,6 +2,7 @@ use crate::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clipsync_daemon::sync::StashStatus;
 use clipsync_daemon::crypto;
+use clipsync_daemon::platform::WriteOutcome;
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use tauri::State;
@@ -235,43 +236,41 @@ pub(crate) fn get_revision(state: State<AppState>) -> String {
     format!("{}-{}-{}-{}-{}-{}", h.0, h.1, s.0, s.1, s.2, state.flags.conn_status.load(Ordering::SeqCst))
 }
 
+/// Write a history item to the clipboard. `plain` strips RTF. None = no such item / no content.
+/// The user explicitly picked it, so the write is unconditional: the current change_count is
+/// passed, and the CAS fails only if something else changed the clipboard in between.
+fn write_item(state: &AppState, key: &str, plain: bool) -> Option<WriteOutcome> {
+    let item = state.history.lock().ok().and_then(|v| find_clip(&v, key).cloned())?;
+    let token = crypto::random_bytes::<16>();
+    let exp = state.clipboard.change_count();
+    match (&item.text, &item.image) {
+        (Some(t), _) if plain => Some(state.clipboard.write_text(t, token, exp)),
+        (Some(t), _) => Some(state.clipboard.write_rich(t, item.rtf.as_deref(), token, exp)),
+        (None, Some(img)) => Some(state.clipboard.write_image(img, token, exp)),
+        (None, None) => None,
+    }
+}
+
+/// ⌘V / Ctrl+V only when our write is on the clipboard. Otherwise the keystroke pastes whatever
+/// is there instead (possibly an old Universal Clipboard promise -> the "Connecting…" window).
+fn paste_after(outcome: Option<WriteOutcome>) -> Result<(), String> {
+    match outcome {
+        Some(WriteOutcome::Written(_)) => Ok(()),
+        Some(WriteOutcome::Abandoned) => Err("剪贴板刚被其他应用改动，未自动粘贴。请再点一次。".into()),
+        Some(WriteOutcome::Failed) => Err("写入剪贴板失败，未自动粘贴。请再点一次。".into()),
+        None => Err("这条记录没有可粘贴的内容。".into()),
+    }
+}
+
 #[tauri::command]
 pub(crate) fn copy_item(state: State<AppState>, key: String) {
-    let item = state
-        .history
-        .lock()
-        .ok()
-        .and_then(|v| find_clip(&v, &key).cloned());
-    if let Some(item) = item {
-        let token = crypto::random_bytes::<16>();
-        // user explicitly picked this item -> write unconditionally (pass the current
-        // change_count so the write-side CAS always passes).
-        let exp = state.clipboard.change_count();
-        if let Some(t) = &item.text {
-            state.clipboard.write_rich(t, item.rtf.as_deref(), token, exp);
-        } else if let Some(img) = &item.image {
-            state.clipboard.write_image(img, token, exp);
-        }
-    }
+    let _ = write_item(&state, &key, false);
 }
 
 /// Copy a history item as PLAIN text only (strip any RTF/formatting).
 #[tauri::command]
 pub(crate) fn copy_item_plain(state: State<AppState>, key: String) {
-    let item = state
-        .history
-        .lock()
-        .ok()
-        .and_then(|v| find_clip(&v, &key).cloned());
-    if let Some(item) = item {
-        let token = crypto::random_bytes::<16>();
-        let exp = state.clipboard.change_count();
-        if let Some(t) = &item.text {
-            state.clipboard.write_text(t, token, exp);
-        } else if let Some(img) = &item.image {
-            state.clipboard.write_image(img, token, exp);
-        }
-    }
+    let _ = write_item(&state, &key, true);
 }
 
 /// Auto-paste (opt-in): copy the item, hide the panel, give focus back to the app the user was
@@ -279,10 +278,10 @@ pub(crate) fn copy_item_plain(state: State<AppState>, key: String) {
 /// the system prompt is shown once and the error says what to do.
 #[tauri::command]
 pub(crate) async fn paste_item(app: tauri::AppHandle, state: State<'_, AppState>, key: String, plain: bool) -> Result<(), String> {
-    if plain {
-        copy_item_plain(state, key);
-    } else {
-        copy_item(state, key);
+    let outcome = write_item(&state, &key, plain);
+    if let Err(e) = paste_after(outcome) {
+        tracing::warn!(?outcome, "auto-paste skipped: the clipboard write did not land");
+        return Err(e);
     }
     if !paste::can_paste(false) {
         paste::can_paste(true);
@@ -330,4 +329,29 @@ pub(crate) async fn search_history(state: State<'_, AppState>, q: String) -> Res
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The keystroke goes out only after a write that landed: anything else would paste stale content.
+    #[test]
+    fn auto_paste_needs_a_landed_write() {
+        assert!(paste_after(Some(WriteOutcome::Written(7))).is_ok());
+        assert!(paste_after(Some(WriteOutcome::Abandoned)).is_err());
+        assert!(paste_after(Some(WriteOutcome::Failed)).is_err());
+        assert!(paste_after(None).is_err());
+    }
+
+    /// paste_item must decide on the outcome before it hides the window or sends a key.
+    #[test]
+    fn paste_item_checks_the_outcome_before_the_keystroke() {
+        let src = include_str!("cmd_clip.rs");
+        let f = &src[src.find("pub(crate) async fn paste_item(").expect("paste_item moved")..];
+        let check = f.find("paste_after(outcome)").expect("outcome check missing");
+        let key = f.find("paste::paste_into_target").expect("keystroke moved");
+        let hide = f.find("w.hide()").expect("hide moved");
+        assert!(check < hide && check < key);
+    }
 }
