@@ -74,6 +74,9 @@ pub trait Clipboard: Send + Sync {
         None
     }
     fn snapshot(&self) -> ClipSnapshot;
+    /// Whether the next `snapshot()` may read the content of an Apple Universal Clipboard item
+    /// (Filters::forward_universal_clipboard). Off = report it as `remote` with no payload.
+    fn set_read_remote(&self, _on: bool) {}
     /// Write text + tag it with our write_token (app-private pasteboard format), but ONLY
     /// if the clipboard's change counter still equals `expected_change` (checked while
     /// holding the clipboard lock). If it differs, the user copied something between our

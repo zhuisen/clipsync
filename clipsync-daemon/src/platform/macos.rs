@@ -39,11 +39,19 @@ pub struct MacosClipboard {
     /// which is exactly the shape of the 2026-08-14 incident. A never-repeating value forces a
     /// real snapshot every tick, and that snapshot now reports the failure honestly.
     nil_probe: std::sync::atomic::AtomicI64,
+    /// ★ Reading a Universal Clipboard item's data (`stringForType:` / `dataForType:`) makes
+    /// pboard fetch it from the other Apple device right away, and macOS shows the blocking
+    /// "Pasting from …  Connecting…" window (UASharedPasteboardProgressUI). `types` alone is only
+    /// metadata. So the payload is read only when the user forwards such items (2026-11-02).
+    read_remote: std::sync::atomic::AtomicBool,
 }
 
 impl MacosClipboard {
     pub fn new() -> Self {
-        MacosClipboard { nil_probe: std::sync::atomic::AtomicI64::new(i64::MIN) }
+        MacosClipboard {
+            nil_probe: std::sync::atomic::AtomicI64::new(i64::MIN),
+            read_remote: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 }
 
@@ -223,6 +231,26 @@ impl Clipboard for MacosClipboard {
                 }
             }
 
+            // Content the engine drops anyway is never read: for a remote item the read itself
+            // is the fault (see `read_remote`), for concealed/transient it keeps secrets out of
+            // memory. The engine still advances last_change on the flags alone.
+            let read_remote = self.read_remote.load(std::sync::atomic::Ordering::Relaxed);
+            if concealed || transient || (remote && !read_remote) {
+                let _: () = msg_send![_pool, drain];
+                return ClipSnapshot {
+                    remote,
+                    source_app: None,
+                    read_ok: true,
+                    change_count: cc as i64,
+                    text: None,
+                    image: None,
+                    rtf: None,
+                    concealed,
+                    transient,
+                    our_marker: None,
+                };
+            }
+
             let utf8 = nsstring(UTF8_TYPE);
             let sval: Id = msg_send![pb, stringForType: utf8];
             let text = nsstring_to_string(sval);
@@ -263,6 +291,10 @@ impl Clipboard for MacosClipboard {
                 our_marker,
             }
         }
+    }
+
+    fn set_read_remote(&self, on: bool) {
+        self.read_remote.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn write_image(&self, png: &[u8], write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
@@ -462,6 +494,53 @@ mod tests {
             }
             other => panic!("write failed: {other:?}"),
         }
+        if let Some(t) = before.text {
+            let now = cb.snapshot().change_count;
+            let _ = cb.write_text(&t, [0u8; 16], now);
+        }
+    }
+
+    /// ★ No data read on a Universal Clipboard item unless the user forwards them: the read
+    /// triggers the blocking "Connecting…" window. Source guard (the real fetch needs a second
+    /// Apple device): the early return sits between the type scan and the first data read.
+    #[test]
+    fn remote_items_return_before_any_data_read() {
+        let src = include_str!("macos.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let snap = &prod[prod.find("fn snapshot(&self)").expect("snapshot moved")..];
+        let scan = snap.find("REMOTE_CLIPBOARD_TYPE => remote = true").expect("type scan moved");
+        let guard = snap.find("if concealed || transient || (remote && !read_remote)").expect("early return missing");
+        let first_read = snap.find("stringForType:").expect("text read moved");
+        assert!(scan < guard && guard < first_read, "the early return must come after the type scan and before any data read");
+        assert!(!snap[scan..guard].contains("data_for(") && !snap[scan..guard].contains("ForType:"), "a data read before the guard");
+    }
+
+    /// Real pasteboard: an item that carries the remote marker is reported without payload while
+    /// forwarding is off, and read normally once it is on.
+    #[test]
+    #[ignore = "touches the real system pasteboard; run with --ignored on a Mac"]
+    fn remote_marked_item_is_not_read_unless_forwarded() {
+        let cb = MacosClipboard::new();
+        let before = cb.snapshot();
+        unsafe {
+            let _pool: Id = msg_send![class!(NSAutoreleasePool), new];
+            let pb = pasteboard().expect("pasteboard");
+            begin_local_write(pb);
+            let arr: Id = msg_send![class!(NSMutableArray), array];
+            let _: () = msg_send![arr, addObject: nsstring(UTF8_TYPE)];
+            let _: () = msg_send![arr, addObject: nsstring(REMOTE_CLIPBOARD_TYPE)];
+            let _: isize = msg_send![pb, addTypes: arr owner: std::ptr::null_mut::<Object>()];
+            let _: bool = msg_send![pb, setString: nsstring("clipsync-remote-probe") forType: nsstring(UTF8_TYPE)];
+            let empty: Id = msg_send![class!(NSData), data];
+            let _: bool = msg_send![pb, setData: empty forType: nsstring(REMOTE_CLIPBOARD_TYPE)];
+            let _: () = msg_send![_pool, drain];
+        }
+        let off = cb.snapshot();
+        assert!(off.remote && off.read_ok);
+        assert!(off.text.is_none() && off.image.is_none() && off.rtf.is_none(), "payload read while forwarding is off");
+        cb.set_read_remote(true);
+        let on = cb.snapshot();
+        assert_eq!(on.text.as_deref(), Some("clipsync-remote-probe"));
         if let Some(t) = before.text {
             let now = cb.snapshot().change_count;
             let _ = cb.write_text(&t, [0u8; 16], now);

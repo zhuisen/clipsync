@@ -61,6 +61,8 @@ pub(super) fn poll_clipboard(
     if clip.change_count() == st.last_change {
         return None;
     }
+    // Before the snapshot: macOS must not even read a Universal Clipboard item it will drop.
+    clip.set_read_remote(flags.as_ref().and_then(|f| f.filters.read().ok().map(|x| x.forward_universal_clipboard)).unwrap_or(false));
     let snap = clip.snapshot();
     if !snap.read_ok {
         // Transient read failure (couldn't open the OS clipboard — lock contention). Leave

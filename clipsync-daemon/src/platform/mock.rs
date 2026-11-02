@@ -15,6 +15,9 @@ struct Inner {
     transient: bool,
     marker: Option<[u8; 16]>,
     remote: bool,
+    /// Last value the engine passed to set_read_remote (mirrors the macOS backend: a remote
+    /// item's payload is withheld while it is false).
+    read_remote: bool,
     source_app: Option<String>,
     read_fail: bool, // simulate a transient snapshot read failure (Windows OpenClipboard loss)
     rtf_log: Vec<Option<String>>, // every rtf the engine tried to push via write_rich
@@ -101,11 +104,12 @@ impl Clipboard for MockClipboard {
 
     fn snapshot(&self) -> ClipSnapshot {
         let g = self.inner.lock().unwrap();
+        let withheld = g.remote && !g.read_remote;
         ClipSnapshot {
             read_ok: !g.read_fail,
             change_count: g.change,
-            text: g.text.clone(),
-            image: g.image.clone(),
+            text: if withheld { None } else { g.text.clone() },
+            image: if withheld { None } else { g.image.clone() },
             rtf: None,
             concealed: g.concealed,
             transient: g.transient,
@@ -113,6 +117,10 @@ impl Clipboard for MockClipboard {
             remote: g.remote,
             source_app: g.source_app.clone(),
         }
+    }
+
+    fn set_read_remote(&self, on: bool) {
+        self.inner.lock().unwrap().read_remote = on;
     }
 
     fn write_text(&self, text: &str, write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
