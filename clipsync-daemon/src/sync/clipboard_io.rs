@@ -88,6 +88,7 @@ pub(super) fn poll_clipboard(
         // it unsynced-local so the next remote event goes history-only instead of
         // clobbering what the user copied during the pause.
         st.clipboard_local_unsynced = true;
+        st.unsynced_seen_at = 0; // ★ a pause-era copy stays protected until the next local copy
         debug!(change = snap.change_count, "clipboard change ignored: sync paused");
         return None; // sync paused
     }
@@ -97,6 +98,7 @@ pub(super) fn poll_clipboard(
     // return path (sensitive / oversized / un-canonicalizable / unreadable) that the grace
     // window missed, which is what let the hijack through.
     st.clipboard_local_unsynced = true;
+    st.unsynced_seen_at = now_ms(); // the protection holds LOCAL_UNSYNCED_PROTECT_MS, see expire_protection
     if snap.concealed || snap.transient {
         debug!("skip sensitive clipboard content");
         return None;
@@ -323,31 +325,15 @@ pub(super) fn apply_event(
     // so X→Y→X still re-applies X (current is Y, not X) — this only skips true duplicates.
     let already_current = st.is_current(&fp);
 
-    // Grace-window: if the user copied something locally within the last
-    // LOCAL_COPY_PROTECT_MS milliseconds, don't overwrite their clipboard with
-    // remote content. The event is still recorded in history so they can paste
-    // it via the history panel. This prevents "clipboard theft" where a remote
-    // device's HLC-newer event silently replaces what the user just copied.
-    const LOCAL_COPY_PROTECT_MS: u64 = 3_000;
-    let in_grace = st.last_local_copy_at > 0
-        && now_ms().saturating_sub(st.last_local_copy_at) < LOCAL_COPY_PROTECT_MS;
     // history-only (don't touch the live clipboard) when the user just copied (grace),
     // we're replaying a reconnect snapshot (syncing), we hold unbroadcast local content,
     // or the clipboard already shows this exact content (already_current).
-    // An unknown-clipboard protection that has outlived its usefulness is worse than none: it
-    // cannot be resolved (we still cannot read) and it blocks every remote clip. After the window
-    // a remote clip is allowed to land, which is what a clipboard sync app is for. Protection
-    // from content we DID observe is untouched by this.
-    const STARTUP_UNKNOWN_PROTECT_MS: u64 = 20_000;
-    if st.clipboard_local_unsynced
-        && st.unsynced_from_unknown_since > 0
-        && now_ms().saturating_sub(st.unsynced_from_unknown_since) > STARTUP_UNKNOWN_PROTECT_MS
-    {
-        info!("startup clipboard-unknown protection expired; remote clips may apply again");
-        st.clipboard_local_unsynced = false;
-        st.unsynced_from_unknown_since = 0;
-    }
+    let in_grace = in_grace(st);
+    expire_protection(st);
     let history_only = in_grace || st.syncing || st.clipboard_local_unsynced || already_current || lww_loser;
+    // ★ The newest snapshot clip that lost ONLY to the reconnect barrier may still land at
+    // SyncComplete if nothing local happened meanwhile (user decision 2026-11-02, I-08).
+    let barrier_candidate = st.syncing && !(in_grace || st.clipboard_local_unsynced || already_current || lww_loser);
     if history_only {
         // Name the reason: five different conditions produce the same visible outcome ("the clip
         // never reached my clipboard"), and telling them apart from the outside is guesswork.
@@ -363,32 +349,13 @@ pub(super) fn apply_event(
             // respect the image-sync toggle on inbound too (was outbound-only): don't write
             // a remote image to the live clipboard when image sync is off.
             let img_off = !flag(flags, |f| f.image_sync.load(std::sync::atomic::Ordering::Relaxed), true);
+            if barrier_candidate && !img_off {
+                st.barrier_newest = Some(BarrierNewest { key: incoming, origin: ev.origin.clone(), fp: fp.clone(), text: None, rtf: None, png: Some(png.clone()) });
+            }
             if history_only || img_off {
                 debug!(from = %ev.origin, "remote image -> history only (grace/sync-barrier/image-off)");
             } else {
-                let token = crypto::random_bytes::<16>();
-                match clip.write_image(&png, token, st.last_change) {
-                    WriteOutcome::Written(seq) => {
-                        st.record_write(token, fp.clone()); // marker fast-path
-                        st.last_change = seq; // exact post-write seq (no racy re-read TOCTOU)
-                        st.clipboard_local_unsynced = false;
-                        st.set_current(&fp);
-                        info!(from = %ev.origin, "applied remote image clip");
-                    }
-                    WriteOutcome::Abandoned => {
-                        // A user copy, or a second instance sharing this OS clipboard applying
-                        // the same clip, changed it under us. Track this content as current so
-                        // its bounce-back is not re-broadcast — the cross-instance fix — while
-                        // the next poll re-derives the actual clipboard state if it was a user copy.
-                        st.set_current(&fp);
-                        debug!(from = %ev.origin, "image write abandoned (clipboard changed under us); kept in history");
-                    }
-                    WriteOutcome::Failed => {
-                        // The clipboard was NOT updated — do NOT claim this as current, or a later
-                        // legitimate re-apply of the same content would be wrongly skipped.
-                        debug!(from = %ev.origin, "image write failed; kept in history");
-                    }
-                }
+                write_live(st, clip, &ev.origin, &fp, Live::Image(&png));
             }
         }
     } else if let Some(text) = bundle.text_plain() {
@@ -403,27 +370,165 @@ pub(super) fn apply_event(
         // clipboard AND before history (was filtered for history only — codex S12 r1).
         let rtf = bundle.rtf().filter(|s| s.len() <= MAX_RTF_BYTES);
         push_history(history, HistoryItem { ts_ms: now_ms(), origin: ev.origin.clone(), from_self: false, text: Some(text.to_string()), image: None, pinned: false, rtf: rtf.map(|s| s.to_string()), fp: Some(fp.clone()) }, current_cap(flags), current_retention_days(flags));
+        if barrier_candidate {
+            st.barrier_newest = Some(BarrierNewest { key: incoming, origin: ev.origin.clone(), fp: fp.clone(), text: Some(text.to_string()), rtf: rtf.map(|s| s.to_string()), png: None });
+        }
         if history_only {
             debug!(from = %ev.origin, bytes = text.len(), "remote text -> history only (grace/sync-barrier)");
         } else {
-            let token = crypto::random_bytes::<16>();
-            match clip.write_rich(text, rtf, token, st.last_change) {
-                WriteOutcome::Written(seq) => {
-                    st.record_write(token, fp.clone()); // marker fast-path
-                    st.last_change = seq; // exact post-write seq (no racy re-read TOCTOU)
-                    st.clipboard_local_unsynced = false;
-                    st.set_current(&fp);
-                    info!(from = %ev.origin, bytes = text.len(), "applied remote text clip");
-                }
-                WriteOutcome::Abandoned => {
-                    st.set_current(&fp); // see the image branch (cross-instance fix)
-                    debug!(from = %ev.origin, "text write abandoned (clipboard changed under us); kept in history");
-                }
-                WriteOutcome::Failed => {
-                    debug!(from = %ev.origin, "text write failed; kept in history");
-                }
-            }
+            write_live(st, clip, &ev.origin, &fp, Live::Text(text, rtf));
         }
     }
     Ok(ApplyOutcome::Authenticated)
+}
+
+/// Grace window: the user copied something locally within LOCAL_COPY_PROTECT_MS, so a remote clip
+/// must not replace it ("clipboard theft"); it still lands in history.
+const LOCAL_COPY_PROTECT_MS: u64 = 3_000;
+fn in_grace(st: &State) -> bool {
+    st.last_local_copy_at > 0 && now_ms().saturating_sub(st.last_local_copy_at) < LOCAL_COPY_PROTECT_MS
+}
+
+/// ★ Protection of local content that was never broadcast is TIME-BOUNDED (user decision
+/// 2026-11-02, I-12): content we saw (the clipboard at startup, a password, a filtered copy, an
+/// unsupported format) holds LOCAL_UNSYNCED_PROTECT_MS, an unreadable clipboard
+/// STARTUP_UNKNOWN_PROTECT_MS. The sticky version kept every remote clip off the clipboard until
+/// the user copied something syncable — measured 2026-11-02 on the Mac Studio: 44 minutes, 26
+/// remote clips history-only. A pause-era copy (both clocks 0) stays protected (I-12b).
+pub(super) const LOCAL_UNSYNCED_PROTECT_MS: u64 = 60_000;
+pub(super) const STARTUP_UNKNOWN_PROTECT_MS: u64 = 20_000;
+pub(super) fn expire_protection(st: &mut State) {
+    if !st.clipboard_local_unsynced {
+        return;
+    }
+    let now = now_ms();
+    if st.unsynced_from_unknown_since > 0 {
+        if now.saturating_sub(st.unsynced_from_unknown_since) > STARTUP_UNKNOWN_PROTECT_MS {
+            info!("startup clipboard-unknown protection expired; remote clips may apply again");
+            st.clipboard_local_unsynced = false;
+            st.unsynced_from_unknown_since = 0;
+        }
+    } else if st.unsynced_seen_at > 0 && now.saturating_sub(st.unsynced_seen_at) > LOCAL_UNSYNCED_PROTECT_MS {
+        info!("local-content protection expired; remote clips may apply again");
+        st.clipboard_local_unsynced = false;
+        st.unsynced_seen_at = 0;
+    }
+}
+
+pub(super) enum Live<'a> {
+    Text(&'a str, Option<&'a str>),
+    Image(&'a [u8]),
+}
+
+/// Put remote content on the live clipboard (CAS on last_change) and record it for the loop guard.
+fn write_live(st: &mut State, clip: &dyn Clipboard, origin: &str, fp: &str, what: Live<'_>) -> bool {
+    let token = crypto::random_bytes::<16>();
+    let (outcome, kind, bytes) = match what {
+        Live::Image(png) => (clip.write_image(png, token, st.last_change), "image", png.len()),
+        Live::Text(t, rtf) => (clip.write_rich(t, rtf, token, st.last_change), "text", t.len()),
+    };
+    match outcome {
+        WriteOutcome::Written(seq) => {
+            st.record_write(token, fp.to_string()); // marker fast-path
+            st.last_change = seq; // exact post-write seq (no racy re-read TOCTOU)
+            st.clipboard_local_unsynced = false;
+            st.set_current(fp);
+            if kind == "image" {
+                info!(from = %origin, "applied remote image clip");
+            } else {
+                info!(from = %origin, bytes, "applied remote text clip");
+            }
+            true
+        }
+        WriteOutcome::Abandoned => {
+            // A user copy, or a second instance sharing this OS clipboard applying the same clip,
+            // changed it under us. Track this content as current so its bounce-back is not
+            // re-broadcast — the cross-instance fix — while the next poll re-derives the actual
+            // clipboard state if it was a user copy.
+            st.set_current(fp);
+            debug!(from = %origin, "{kind} write abandoned (clipboard changed under us); kept in history");
+            false
+        }
+        WriteOutcome::Failed => {
+            // The clipboard was NOT updated — do NOT claim this as current, or a later legitimate
+            // re-apply of the same content would be wrongly skipped.
+            debug!(from = %origin, "{kind} write failed; kept in history");
+            false
+        }
+    }
+}
+
+/// The newest clip a reconnect snapshot delivered history-only only because of the barrier.
+pub(super) struct BarrierNewest {
+    pub(super) key: ((u64, u32), [u8; 16]),
+    pub(super) origin: String,
+    pub(super) fp: String,
+    pub(super) text: Option<String>,
+    pub(super) rtf: Option<String>,
+    pub(super) png: Option<Vec<u8>>,
+}
+
+/// ★ At SyncComplete: put the newest clip missed while offline on the clipboard — but only if it
+/// is still the LWW winner (nothing newer, our own broadcasts included, has been applied), the
+/// clipboard has not changed since we last saw it, and no local content is protected. Otherwise
+/// it stays in history (the clipboard-hijack rule, I-08, is about exactly those cases).
+pub(super) fn land_barrier_newest(st: &mut State, clip: &dyn Clipboard, flags: &Option<Flags>) {
+    let Some(c) = st.barrier_newest.take() else { return };
+    if st.last_applied != Some(c.key) {
+        debug!("reconnect: newest missed clip superseded; history only");
+        return;
+    }
+    expire_protection(st);
+    let paused = flag(flags, |f| f.paused.load(std::sync::atomic::Ordering::Relaxed), false);
+    if paused || in_grace(st) || st.clipboard_local_unsynced || clip.change_count() != st.last_change || st.is_current(&c.fp) {
+        debug!(paused, unsynced = st.clipboard_local_unsynced, "reconnect: local content wins; newest missed clip stays history only");
+        return;
+    }
+    info!(from = %c.origin, "reconnect: landing the newest clip missed while offline");
+    match (&c.text, &c.png) {
+        (Some(t), _) => {
+            write_live(st, clip, &c.origin, &c.fp, Live::Text(t, c.rtf.as_deref()));
+        }
+        (None, Some(png)) => {
+            write_live(st, clip, &c.origin, &c.fp, Live::Image(png));
+        }
+        (None, None) => {}
+    }
+}
+
+/// ★ The clipboard as it was when Clipsync started goes into history (so the time-bounded startup
+/// protection can never lose it), unless it is concealed / transient / UC / filtered / unusable,
+/// or already in history (the usual case — it was recorded before the restart; order untouched).
+pub(super) fn record_startup_clip(st: &State, snap: &crate::platform::ClipSnapshot, history: &Option<History>, flags: &Option<Flags>) {
+    if !snap.read_ok || snap.concealed || snap.transient || snap.remote {
+        return;
+    }
+    let filtered = flags.as_ref().is_some_and(|f| match f.filters.read() {
+        Ok(x) => x.check(snap).is_some(),
+        Err(_) => true, // cannot tell -> treat as filtered
+    });
+    if filtered {
+        return;
+    }
+    let allow_image = flag(flags, |f| f.image_sync.load(std::sync::atomic::Ordering::Relaxed), true);
+    let item = if let (true, Some(png)) = (allow_image, &snap.image) {
+        if png.len() > MAX_IMAGE_BYTES {
+            return;
+        }
+        let h = image_fp(png).unwrap_or_else(|| bundle_hash_bytes(png));
+        HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: None, image: Some(png.clone()), pinned: false, rtf: None, fp: Some(h) }
+    } else if let Some(t) = &snap.text {
+        let Ok(lf) = canonicalize_text(t) else { return };
+        if lf.is_empty() || lf.len() > MAX_TEXT_BYTES {
+            return;
+        }
+        let h = bundle_hash(&lf);
+        HistoryItem { ts_ms: now_ms(), origin: st.device_hex.clone(), from_self: true, text: Some(lf), image: None, pinned: false, rtf: snap.rtf.clone().filter(|r| r.len() <= MAX_RTF_BYTES), fp: Some(h) }
+    } else {
+        return;
+    };
+    let known = history.as_ref().map(|h| h.lock().map(|v| v.iter().any(|e| e.fp == item.fp)).unwrap_or(true)).unwrap_or(true);
+    if !known {
+        push_history(history, item, current_cap(flags), current_retention_days(flags));
+    }
 }

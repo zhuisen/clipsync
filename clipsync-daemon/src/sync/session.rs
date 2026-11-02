@@ -131,6 +131,12 @@ pub(super) struct State {
     /// and is committed ONLY when that event authenticates at flush (I-03) — never at
     /// receipt, or a corrupt frame inside the barrier would poison replay bookkeeping.
     pub(super) pending_barrier: Vec<(u64, ClipEvent)>,
+    /// The newest clip this barrier's snapshot filed history-only only because of the barrier;
+    /// see `land_barrier_newest` (user decision 2026-11-02).
+    pub(super) barrier_newest: Option<BarrierNewest>,
+    /// When observed-but-unbroadcast local content started its protection (0 = not running:
+    /// none, unknown-startup, or a pause-era copy). See `expire_protection`.
+    pub(super) unsynced_seen_at: u64,
     /// Last time any frame arrived from the relay — the liveness watchdog input. MONOTONIC
     /// (std::time::Instant): a wall-clock jump (NTP/manual set) must not be able to freeze
     /// or fast-forward the half-open detection. Also refreshed by writer DRAIN progress: a
@@ -289,6 +295,7 @@ pub(super) fn initial_unsynced(clip: &dyn Clipboard) -> StartupClip {
         protect,
         read_ok: snap.read_ok,
         last_change: if snap.read_ok { snap.change_count } else { UNKNOWN_CHANGE },
+        snap,
     }
 }
 
@@ -300,6 +307,7 @@ pub(super) struct StartupClip {
     pub(super) protect: bool,
     pub(super) read_ok: bool,
     pub(super) last_change: i64,
+    pub(super) snap: crate::platform::ClipSnapshot,
 }
 
 pub async fn run(
@@ -369,10 +377,13 @@ pub async fn run(
         barrier_base_cursor: 0,
         barrier_had_rejections: false,
         pending_barrier: Vec::new(),
+        barrier_newest: None,
+        unsynced_seen_at: if startup.protect && startup.read_ok { now_ms() } else { 0 },
         last_rx: std::time::Instant::now(),
         uploads: Vec::new(),
     };
 
+    record_startup_clip(&st, &startup.snap, &history, &flags);
     st.rel.saved_cursor = st.last_cursor;
     let legacy_path = config.watermark_path.with_file_name("legacy_peers.json");
     st.rel.legacy = load_legacy(&legacy_path);
@@ -437,6 +448,7 @@ pub async fn run(
         // (docs/review_sync_health_20260923.md, problem 5). The barrier handlers own that.
         st.syncing = false; // clear any stuck catch-up flag from a session that dropped mid-barrier
         st.pending_barrier.clear(); // barrier-racing events from the dead session get re-delivered
+        st.barrier_newest = None;
 
         // Dedicated writer task owns the SplitSink; clip/ping/stash enqueue frames on a
         // BOUNDED channel (never unbounded -> no OOM under a burst of large uploads). A
@@ -844,6 +856,7 @@ pub(super) fn handle_server(
         ServerMsg::SyncBegin { base_cursor, features } => {
             on_sync_begin(st, &features);
             st.syncing = true;
+            st.barrier_newest = None;
             st.barrier_base_cursor = base_cursor; // snapshot vs live-racing boundary (I-08)
             st.barrier_had_rejections = false;
         }
@@ -877,6 +890,7 @@ pub(super) fn handle_server(
             if !st.barrier_had_rejections {
                 st.last_cursor = st.last_cursor.max(cursor);
             }
+            land_barrier_newest(st, clip, flags);
             on_sync_complete(st, cursor);
         }
         ServerMsg::Ack { event_id, cursor } => {

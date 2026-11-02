@@ -175,6 +175,8 @@ fn test_state(gk: [u8; 32], id: [u8; 16]) -> State {
         barrier_base_cursor: 0,
         barrier_had_rejections: false,
         pending_barrier: Vec::new(),
+        barrier_newest: None,
+        unsynced_seen_at: 0,
         last_rx: std::time::Instant::now(),
         uploads: Vec::new(),
     }
@@ -2296,4 +2298,166 @@ fn mock_writes_clear_remote_and_source() {
     clip.user_copy_from("z", "com.apple.Notes");
     clip.user_copy_image(vec![1, 2, 3]);
     assert!(clip.snapshot().source_app.is_none());
+}
+
+// ---- user decision 2026-11-02: seamless receive (time-bounded protection, reconnect lands newest) ----
+
+fn snap_frame(cursor: u64, ev: &ClipEvent) -> String {
+    format!(r#"{{"type":"event","cursor":{cursor},"event":{}}}"#, serde_json::to_string(ev).unwrap())
+}
+
+/// ★ Local content we saw but could not broadcast is protected for LOCAL_UNSYNCED_PROTECT_MS,
+/// then remote clips land again (it used to be sticky: 44 min measured on the Mac Studio).
+#[test]
+fn local_content_protection_is_time_bounded() {
+    use crate::platform::mock::MockClipboard;
+    let gk = [30u8; 32];
+    let clip = MockClipboard::new();
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    let mut st = test_state(gk, [2u8; 16]);
+    let mut sender = test_state(gk, [1u8; 16]);
+    clip.user_copy("hunter2", true, false); // a password: never broadcast
+    assert!(poll_clipboard(&mut st, &clip, &history, &None).is_none());
+    assert!(st.clipboard_local_unsynced && st.unsynced_seen_at > 0);
+    apply_event(&mut st, &clip, &history, &None, clip_event(&mut sender, "early")).unwrap();
+    assert_eq!(clip.current().as_deref(), Some("hunter2"), "within the window the password stays");
+    st.unsynced_seen_at = now_ms() - LOCAL_UNSYNCED_PROTECT_MS - 1_000;
+    apply_event(&mut st, &clip, &history, &None, clip_event(&mut sender, "later")).unwrap();
+    assert_eq!(clip.current().as_deref(), Some("later"), "after the window the remote clip lands");
+}
+
+/// A copy made while sync was paused keeps the old sticky protection (I-12b): no clock runs.
+#[test]
+fn pause_era_copy_stays_protected() {
+    use crate::platform::mock::MockClipboard;
+    let gk = [31u8; 32];
+    let clip = MockClipboard::new();
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    let mut st = test_state(gk, [2u8; 16]);
+    st.unsynced_seen_at = now_ms() - 10 * LOCAL_UNSYNCED_PROTECT_MS; // a stale clock from before
+    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(true, true, 50, 0)));
+    clip.user_copy("copied during pause", false, false);
+    assert!(poll_clipboard(&mut st, &clip, &history, &flags).is_none());
+    assert_eq!(st.unsynced_seen_at, 0, "no expiry clock for a pause-era copy");
+    let mut sender = test_state(gk, [1u8; 16]);
+    apply_event(&mut st, &clip, &history, &None, clip_event(&mut sender, "remote")).unwrap();
+    assert_eq!(clip.current().as_deref(), Some("copied during pause"));
+}
+
+/// ★ The clipboard at startup is kept in history (once, order untouched if already there), so the
+/// time-bounded startup protection cannot lose it. Secrets are not recorded.
+#[test]
+fn startup_clipboard_is_kept_in_history() {
+    use crate::platform::mock::MockClipboard;
+    let st = test_state([32u8; 32], [2u8; 16]);
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    let clip = MockClipboard::new();
+    clip.user_copy("there before startup", false, false);
+    let s = initial_unsynced(&clip);
+    record_startup_clip(&st, &s.snap, &history, &None);
+    record_startup_clip(&st, &s.snap, &history, &None);
+    let h = history.as_ref().unwrap().lock().unwrap().clone();
+    assert_eq!(h.len(), 1, "recorded once");
+    assert_eq!(h[0].text.as_deref(), Some("there before startup"));
+    assert!(h[0].from_self);
+    // a newer item on top stays on top: an already-known startup clip is not moved
+    push_history(&history, HistoryItem { ts_ms: now_ms(), origin: "x".into(), from_self: false, text: Some("newer".into()), image: None, pinned: false, rtf: None, fp: Some(bundle_hash("newer")) }, 50, 0);
+    record_startup_clip(&st, &s.snap, &history, &None);
+    assert_eq!(history.as_ref().unwrap().lock().unwrap().last().unwrap().text.as_deref(), Some("newer"));
+    // concealed content is never recorded
+    let h2: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    let c2 = MockClipboard::new();
+    c2.user_copy("hunter2", true, false);
+    record_startup_clip(&st, &initial_unsynced(&c2).snap, &h2, &None);
+    assert!(h2.as_ref().unwrap().lock().unwrap().is_empty());
+}
+
+/// ★ Reconnect: the newest clip missed while offline lands on the clipboard when nothing local
+/// happened meanwhile (it used to stay history-only: "click it in the panel").
+#[test]
+fn reconnect_lands_newest_missed_clip() {
+    let gk = [33u8; 32];
+    let mut sender = test_state(gk, [1u8; 16]);
+    let clip = crate::platform::mock::MockClipboard::new();
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    let mut recv = test_state(gk, [2u8; 16]);
+    let a = clip_event(&mut sender, "missed 1");
+    let b = clip_event(&mut sender, "missed 2");
+    handle_server(r#"{"type":"sync_begin","base_cursor":10}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(&snap_frame(9, &a), &mut recv, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(&snap_frame(10, &b), &mut recv, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(clip.current(), None, "nothing touches the clipboard inside the barrier");
+    handle_server(r#"{"type":"sync_complete","cursor":10}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(clip.current().as_deref(), Some("missed 2"), "the newest missed clip lands");
+    assert!(recv.barrier_newest.is_none());
+}
+
+/// …but never over something local: a copy made meanwhile, protected local content, or our own
+/// newer broadcast (the clipboard-hijack rule, I-08).
+#[test]
+fn reconnect_never_lands_over_local_content() {
+    let gk = [34u8; 32];
+    let run = |setup: &dyn Fn(&mut State, &crate::platform::mock::MockClipboard)| {
+        let mut sender = test_state(gk, [1u8; 16]);
+        let clip = crate::platform::mock::MockClipboard::new();
+        let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+        let mut recv = test_state(gk, [2u8; 16]);
+        let missed = clip_event(&mut sender, "missed");
+        std::thread::sleep(Duration::from_millis(3));
+        setup(&mut recv, &clip);
+        handle_server(r#"{"type":"sync_begin","base_cursor":10}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        handle_server(&snap_frame(10, &missed), &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        handle_server(r#"{"type":"sync_complete","cursor":10}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+        clip.current()
+    };
+    // the user copied while offline and the poll has not seen it yet
+    assert_eq!(run(&|st, c| { st.last_change = c.change_count(); c.user_copy("offline copy", false, false); }).as_deref(), Some("offline copy"));
+    // protected local content (a password copied a moment ago)
+    assert_eq!(run(&|st, c| { c.user_copy("hunter2", true, false); let _ = poll_clipboard(st, c, &None, &None); }).as_deref(), Some("hunter2"));
+    // our own broadcast is newer than the missed clip
+    assert_eq!(run(&|st, c| { c.user_copy("mine, newer", false, false); assert!(poll_clipboard(st, c, &None, &None).is_some()); }).as_deref(), Some("mine, newer"));
+}
+
+/// The checks at SyncComplete itself (not only at receipt): local content that appears INSIDE the
+/// barrier, and a newer live event flushed at the barrier, both beat the missed clip.
+#[test]
+fn reconnect_rechecks_at_sync_complete() {
+    let gk = [35u8; 32];
+    // a password copied (and polled) after the snapshot arrived, before SyncComplete
+    let mut sender = test_state(gk, [1u8; 16]);
+    let clip = crate::platform::mock::MockClipboard::new();
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    let mut recv = test_state(gk, [2u8; 16]);
+    let missed = clip_event(&mut sender, "missed");
+    handle_server(r#"{"type":"sync_begin","base_cursor":10}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(&snap_frame(10, &missed), &mut recv, &clip, &history, &None, &None, &None).unwrap();
+    assert!(recv.barrier_newest.is_some());
+    clip.user_copy("hunter2", true, false);
+    let _ = poll_clipboard(&mut recv, &clip, &history, &None);
+    handle_server(r#"{"type":"sync_complete","cursor":10}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(clip.current().as_deref(), Some("hunter2"), "protected local content wins");
+    // a newer live event racing the barrier wins over the snapshot
+    let clip = crate::platform::mock::MockClipboard::new();
+    let mut recv = test_state(gk, [2u8; 16]);
+    let old = clip_event(&mut sender, "old snapshot");
+    let live = clip_event(&mut sender, "newer live");
+    handle_server(r#"{"type":"sync_begin","base_cursor":10}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(&snap_frame(10, &old), &mut recv, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(&snap_frame(11, &live), &mut recv, &clip, &history, &None, &None, &None).unwrap();
+    handle_server(r#"{"type":"sync_complete","cursor":11}"#, &mut recv, &clip, &history, &None, &None, &None).unwrap();
+    assert_eq!(clip.current().as_deref(), Some("newer live"));
+}
+
+/// Secrets found by the filters are not written to history at startup either.
+#[test]
+fn startup_clipboard_skips_detected_secrets() {
+    use crate::platform::mock::MockClipboard;
+    let st = test_state([36u8; 32], [2u8; 16]);
+    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 50, 0)));
+    *flags.as_ref().unwrap().filters.write().unwrap() = crate::filters::Filters::new(&[], &[], true, false).0;
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    let clip = MockClipboard::new();
+    clip.user_copy(&format!("{}{}", "-----BEGIN PRIVATE ", "KEY-----"), false, false);
+    record_startup_clip(&st, &initial_unsynced(&clip).snap, &history, &flags);
+    assert!(history.as_ref().unwrap().lock().unwrap().is_empty());
 }
