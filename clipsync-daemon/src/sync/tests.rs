@@ -1025,10 +1025,10 @@ fn startup_with_existing_clipboard_protects_it() {
     use crate::platform::mock::MockClipboard;
     let clip = MockClipboard::new();
     clip.user_copy("user's pre-existing content", false, false);
-    assert!(initial_unsynced(&clip).0);
+    assert!(initial_unsynced(&clip).protect);
     let gk = [8u8; 32];
     let mut st = test_state(gk, [2u8; 16]);
-    st.clipboard_local_unsynced = initial_unsynced(&clip).0;
+    st.clipboard_local_unsynced = initial_unsynced(&clip).protect;
     let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
     let mut sender = test_state(gk, [1u8; 16]);
     apply_event(&mut st, &clip, &history, &None, clip_event(&mut sender, "remote hijack attempt")).unwrap();
@@ -1041,7 +1041,7 @@ fn startup_with_existing_clipboard_protects_it() {
 fn startup_with_empty_clipboard_no_protection() {
     use crate::platform::mock::MockClipboard;
     let clip = MockClipboard::new();
-    assert!(!initial_unsynced(&clip).0);
+    assert!(!initial_unsynced(&clip).protect);
     let gk = [8u8; 32];
     let mut st = test_state(gk, [2u8; 16]);
     let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
@@ -1059,10 +1059,10 @@ fn startup_read_failure_also_protects() {
     use crate::platform::mock::MockClipboard;
     let clip = MockClipboard::new();
     clip.set_read_fail(true);
-    assert!(initial_unsynced(&clip).0, "unknown startup state must mean protected");
+    assert!(initial_unsynced(&clip).protect, "unknown startup state must mean protected");
     let gk = [8u8; 32];
     let mut st = test_state(gk, [2u8; 16]);
-    st.clipboard_local_unsynced = initial_unsynced(&clip).0;
+    st.clipboard_local_unsynced = initial_unsynced(&clip).protect;
     // the clipboard lock frees and the user has content
     clip.set_read_fail(false);
     clip.user_copy("content that survived the startup race", false, false);
@@ -1108,43 +1108,69 @@ fn safe_name_strips_drive_and_keeps_normal_names() {
 
 // ---- S12: P2 hardening batch ----
 
+/// An unreadable clipboard at startup protects only TEMPORARILY: on Android a backgrounded app
+/// may never read at all, and a permanent flag would file every remote clip history-only.
+#[test]
+fn startup_unknown_clipboard_protection_expires() {
+    use crate::platform::mock::MockClipboard;
+    let gk = [9u8; 32];
+    let clip = MockClipboard::new();
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    let mut st = test_state(gk, [2u8; 16]);
+    st.clipboard_local_unsynced = true;
+    st.unsynced_from_unknown_since = now_ms() - 21_000; // unreadable since startup, window elapsed
+    let mut sender = test_state(gk, [1u8; 16]);
+    apply_event(&mut st, &clip, &history, &None, clip_event(&mut sender, "remote")).unwrap();
+    assert_eq!(clip.current().as_deref(), Some("remote"), "expired unknown protection lets it land");
+}
+
+/// ★ Protection earned by content we SAW never expires on the startup-unknown timer — also when
+/// that content is concealed / UC / filtered and startup had failed to read (review 2026-11-02).
+#[test]
+fn observed_local_content_protection_does_not_expire_on_a_timer() {
+    use crate::platform::mock::MockClipboard;
+    let gk = [9u8; 32];
+    let clip = MockClipboard::new();
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    let mut st = test_state(gk, [2u8; 16]);
+    st.clipboard_local_unsynced = true;
+    st.unsynced_from_unknown_since = now_ms() - 60_000; // startup could not read, long ago
+    clip.user_copy("hunter2", true, false); // then the user copies a password
+    assert!(poll_clipboard(&mut st, &clip, &history, &None).is_none());
+    assert_eq!(st.unsynced_from_unknown_since, 0, "seen content ends the unknown clock");
+    let mut sender = test_state(gk, [1u8; 16]);
+    apply_event(&mut st, &clip, &history, &None, clip_event(&mut sender, "remote")).unwrap();
+    assert_eq!(clip.current().as_deref(), Some("hunter2"), "the password must not be overwritten");
+}
+
+/// An unreadable startup does not consume the change: the first poll re-reads the clipboard.
+#[test]
+fn unreadable_startup_rereads_on_the_first_poll() {
+    use crate::platform::mock::MockClipboard;
+    let clip = MockClipboard::new();
+    clip.user_copy("there before startup", false, false);
+    clip.set_read_fail(true);
+    let s = initial_unsynced(&clip);
+    assert!(s.protect && !s.read_ok);
+    assert_eq!(s.last_change, UNKNOWN_CHANGE);
+    clip.set_read_fail(false);
+    let mut st = test_state([9u8; 32], [1u8; 16]);
+    st.last_change = s.last_change;
+    st.clipboard_local_unsynced = s.protect;
+    st.unsynced_from_unknown_since = now_ms();
+    let _ = poll_clipboard(&mut st, &clip, &None, &None);
+    assert_eq!(st.last_change, clip.change_count(), "the content was read");
+    assert_eq!(st.unsynced_from_unknown_since, 0, "unknown resolved by observation");
+    // a readable startup takes last_change from the same snapshot
+    let r = initial_unsynced(&clip);
+    assert!(r.read_ok && r.last_change == clip.change_count());
+}
+
 // A far-future HLC wall (fast or malicious clock) authenticates fine — the AEAD covers
 // whatever timestamp the sender claims — but it must NOT merge into our clock state: the
 // event lands history-only and our HLC ceiling / watermark / last_applied stay untouched,
 // so one poisoned wall can't degrade every later ordering decision to logical-only.
 #[test]
-/// An unreadable clipboard at startup must protect only TEMPORARILY.
-///
-/// The engine begins with clipboard_local_unsynced=true when it cannot read the clipboard,
-/// and normally that clears by broadcasting the local content. On Android a backgrounded app
-/// may never read at all, so that path is unreachable: the flag would stay set forever and
-/// every remote clip would be filed history-only - the phone shows as connected and synced
-/// while nothing ever reaches its clipboard. The protection therefore expires.
-#[test]
-fn startup_unknown_clipboard_protection_expires() {
-    let mut st = test_state([9u8; 32], [1u8; 16]);
-    st.clipboard_local_unsynced = true;
-    st.unsynced_from_unknown_since = now_ms(); // just started, clipboard unreadable
-    assert!(st.clipboard_local_unsynced, "fresh protection holds");
-
-    // Simulate the window having elapsed.
-    st.unsynced_from_unknown_since = now_ms() - 21_000;
-    let expired = st.unsynced_from_unknown_since > 0
-        && now_ms().saturating_sub(st.unsynced_from_unknown_since) > 20_000;
-    assert!(expired, "protection must be time-bounded, not permanent");
-}
-
-/// Protection earned by content we actually SAW is not time-bounded: it clears when that
-/// content is broadcast, and must survive as long as it has not been.
-#[test]
-fn observed_local_content_protection_does_not_expire_on_a_timer() {
-    let mut st = test_state([9u8; 32], [1u8; 16]);
-    st.clipboard_local_unsynced = true;
-    st.unsynced_from_unknown_since = 0; // 0 == "this came from real content, not unknown"
-    let expired = st.unsynced_from_unknown_since > 0;
-    assert!(!expired, "observed content stays protected until it is broadcast");
-}
-
 fn far_future_hlc_is_history_only_and_never_raises_clock() {
     use crate::platform::mock::MockClipboard;
     let gk = [6u8; 32];
@@ -2196,7 +2222,7 @@ fn startup_protects_content_reported_by_flags_only() {
         let clip = MockClipboard::new();
         copy(&clip);
         clip.set_read_remote(true); // a stale "on" from before must not leak into startup
-        let (protect, read_ok) = initial_unsynced(&clip);
+        let StartupClip { protect, read_ok, .. } = initial_unsynced(&clip);
         assert!(protect && read_ok, "{name}: must be protected at startup");
         assert_eq!(clip.read_remote_log(), vec![false], "{name}: startup must not read a UC payload");
         let mut st = test_state(gk, [2u8; 16]);

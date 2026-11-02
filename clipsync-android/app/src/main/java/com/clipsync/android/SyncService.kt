@@ -50,6 +50,9 @@ class SyncService : Service() {
         private const val EXTRA_NAME = "name"
         private const val EXTRA_MIME = "mime"
         private const val EXTRA_FP = "fp"
+        /** The foreground decision launch() made, so startEngine honours exactly that promise. */
+        private const val EXTRA_FG = "fg"
+        private const val REFUSED_NOTE_ID = 2
 
         /**
          * Set when the user taps a history entry. With 自动写入剪贴板 off the pump leaves queued
@@ -67,12 +70,15 @@ class SyncService : Service() {
          *
          * `startForegroundService()` is a PROMISE that `startForeground()` follows within ~5s;
          * break it and Android kills the process. With 后台运行 off we deliberately never call
-         * `startForeground`, so we must not make the promise either — the two decisions read the
-         * same flag on purpose.
+         * `startForeground`, so we must not make the promise either. The decision is sampled ONCE
+         * here and travels in the intent: re-reading the setting in the service could see a
+         * toggle in between and break the promise.
          */
         private fun launch(ctx: Context, i: Intent) {
             try {
-                if (Build.VERSION.SDK_INT >= 26 && ConfigStore.backgroundRun(ctx)) {
+                val fg = Build.VERSION.SDK_INT >= 26 && ConfigStore.backgroundRun(ctx)
+                i.putExtra(EXTRA_FG, fg)
+                if (fg) {
                     ctx.startForegroundService(i)
                 } else {
                     ctx.startService(i)
@@ -85,6 +91,13 @@ class SyncService : Service() {
         }
 
         fun start(ctx: Context) = launch(ctx, Intent(ctx, SyncService::class.java))
+
+        /** The user is back in the app: a past refusal is over (onResume starts sync again). */
+        fun clearRefused(ctx: Context) {
+            if (!ConfigStore.fgRefused(ctx)) return
+            ConfigStore.setFlag(ctx, "fg_refused", false)
+            (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(REFUSED_NOTE_ID)
+        }
 
         fun stop(ctx: Context) {
             ctx.startService(Intent(ctx, SyncService::class.java).setAction(ACTION_STOP))
@@ -152,22 +165,25 @@ class SyncService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopEngine()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_RESTART) {
+            Log.i(TAG, "restarting engine to pick up a new config")
+            stopEngine()
+        }
+        // A sticky restart has no intent (and so no decision): then the setting decides.
+        val fg = intent?.takeIf { it.hasExtra(EXTRA_FG) }?.getBooleanExtra(EXTRA_FG, false)
+            ?: ConfigStore.backgroundRun(this)
+        // One start per command, before any action needs the engine. A refusal ends here: no
+        // retry, and not sticky — Android would only restart us into the same refusal.
+        if (!running && startEngine(fg) == Start.Refused) return START_NOT_STICKY
         when (intent?.action) {
-            ACTION_STOP -> {
-                stopEngine()
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            ACTION_RESTART -> {
-                Log.i(TAG, "restarting engine to pick up a new config")
-                stopEngine()
-                startEngine()
-                return START_STICKY
-            }
             ACTION_PUSH_TEXT -> {
                 val text = intent.getStringExtra(EXTRA_TEXT)
                 if (!text.isNullOrBlank()) {
-                    if (!running) startEngine()
                     // The engine is created synchronously by nativeStart, but it needs a moment
                     // to reach the relay. Pushing regardless is correct: the clip is queued in
                     // the engine's own state and broadcast as soon as the link is up — what must
@@ -183,7 +199,6 @@ class SyncService : Service() {
             ACTION_PUSH_IMAGE -> {
                 val path = intent.getStringExtra(EXTRA_IMAGE)
                 if (!path.isNullOrBlank()) {
-                    if (!running) startEngine()
                     if (running) {
                         val ok = ClipboardIo.shareImage(this, path)
                         Log.i(TAG, "share image pushed = $ok")
@@ -196,7 +211,6 @@ class SyncService : Service() {
                 val path = intent.getStringExtra(EXTRA_FILE)
                 val name = intent.getStringExtra(EXTRA_NAME)
                 if (!path.isNullOrBlank() && !name.isNullOrBlank()) {
-                    if (!running) startEngine()
                     if (running) {
                         val ok = NativeBridge.nativeStashAdd(
                             path, name, intent.getStringExtra(EXTRA_MIME) ?: "application/octet-stream"
@@ -210,14 +224,14 @@ class SyncService : Service() {
             ACTION_COPY_FP -> {
                 val fp = intent.getStringExtra(EXTRA_FP)
                 if (!fp.isNullOrBlank()) {
-                    if (!running) startEngine()
                     if (running) copyByFingerprint(fp, tries = 12)
                 }
             }
         }
-        if (!running) startEngine()
         return START_STICKY
     }
+
+    private enum class Start { Started, NoConfig, Refused, NativeFailed }
 
     /**
      * Put a history entry on the clipboard, retrying briefly.
@@ -249,46 +263,78 @@ class SyncService : Service() {
     // readOk=false as the expected outcome rather than a failure. Any NEW entry point that wants
     // the clipboard must go through PushActivity — a Service, a TileService and a
     // BroadcastReceiver all lack window focus, and Android 10+ returns null to all three.
-    private fun startEngine() {
+    private fun startEngine(fg: Boolean): Start {
         val cfg = ConfigStore.load(this)
         if (cfg == null) {
             Log.w(TAG, "no config yet — not starting the engine")
-            if (ConfigStore.backgroundRun(this)) goForeground("未配对", "先在 app 内粘贴配对码")
-            return
+            if (fg && !goForeground("未配对", "先在 app 内粘贴配对码")) return Start.Refused
+            return Start.NoConfig
         }
         // Only claim a foreground service when the user wants background sync. Without it the
         // process is an ordinary background service and Android will reclaim it once the app is
         // gone — which is exactly the intent: no persistent connection, no battery cost.
-        if (ConfigStore.backgroundRun(this) && !goForeground("正在连接…", null)) return
+        if (fg && !goForeground("正在连接…", null)) return Start.Refused
         running = NativeBridge.nativeStart(cfg, filesDir.absolutePath)
         Log.i(TAG, "engine start = $running")
-        if (running) {
-            // Look at the clipboard immediately. The engine boots with "clipboard unknown,
-            // therefore protected", and while that holds every inbound clip is filed
-            // history-only — i.e. desktop -> phone appears dead. Only observing the clipboard
-            // (and broadcasting whatever is there) lifts it. If we lack focus this reports
-            // readOk=false and the protection correctly stays until a gesture gives us one.
-            val ok = ClipboardIo.readAndPush(this)
-            Log.i(TAG, "startup clipboard read: readOk=$ok")
-            handler.postDelayed(pump, PUMP_MS)
-            if (ConfigStore.syncScreenshots(this)) ScreenshotWatcher.start(this, handler)
+        if (!running) {
+            // No engine: do not leave a "正在连接…" notification up for a service doing nothing.
+            if (fg) stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return Start.NativeFailed
         }
+        // Look at the clipboard immediately. The engine boots with "clipboard unknown,
+        // therefore protected", and while that holds every inbound clip is filed
+        // history-only — i.e. desktop -> phone appears dead. Only observing the clipboard
+        // (and broadcasting whatever is there) lifts it. If we lack focus this reports
+        // readOk=false and the protection correctly stays until a gesture gives us one.
+        val ok = ClipboardIo.readAndPush(this)
+        Log.i(TAG, "startup clipboard read: readOk=$ok")
+        handler.postDelayed(pump, PUMP_MS)
+        if (ConfigStore.syncScreenshots(this)) ScreenshotWatcher.start(this, handler)
+        return Start.Started
     }
 
     /**
-     * startForeground, but a refusal stops the service instead of crashing the app.
+     * startForeground, but a refusal stops the service and says so, instead of crashing the app.
      *
-     * Android can refuse (ForegroundServiceStartNotAllowedException: background start, an
-     * exhausted type time limit). Uncaught, that is "Unable to start service" and a crash on every
-     * restart. A service Android will not keep in the foreground would be reclaimed anyway.
+     * Android can refuse (ForegroundServiceStartNotAllowedException — an IllegalStateException —
+     * for a background start or an exhausted type time limit). Uncaught, that is "Unable to start
+     * service" and a crash on every restart. The refusal clears the startForegroundService
+     * promise first (AOSP setServiceForegroundInnerLocked), so stopSelf() is safe. Configuration
+     * errors (SecurityException: a missing FGS permission) are NOT caught: they must fail loudly.
      */
-    private fun goForeground(title: String, sub: String?): Boolean = try {
-        startForeground(NOTE_ID, buildNotification(title, sub))
-        true
-    } catch (e: Exception) {
-        Log.w(TAG, "foreground refused, stopping: ${e.message}")
-        stopSelf()
-        false
+    private fun goForeground(title: String, sub: String?): Boolean {
+        try {
+            startForeground(NOTE_ID, buildNotification(title, sub))
+            return true
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "foreground refused, stopping: ${e.message}")
+            ConfigStore.setFlag(this, "fg_refused", true)
+            notifyRefused()
+            stopSelf()
+            return false
+        }
+    }
+
+    /** Sync stopping must be visible: the 后台运行 switch alone would still say on. */
+    private fun notifyRefused() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            notificationManager().createNotificationChannel(
+                NotificationChannel(CHANNEL, "同步状态", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        val open = PendingIntent.getActivity(
+            this, 3, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val n = Notification.Builder(this, CHANNEL)
+            .setContentTitle("后台同步被系统停止")
+            .setContentText("点这里打开 Clipsync 恢复同步")
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        notificationManager().notify(REFUSED_NOTE_ID, n)
     }
 
     private fun stopEngine() {

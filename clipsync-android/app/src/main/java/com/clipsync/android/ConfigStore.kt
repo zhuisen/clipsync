@@ -56,6 +56,9 @@ object ConfigStore {
      */
     fun syncScreenshots(ctx: Context): Boolean = flag(ctx, "sync_screenshots", false)
 
+    /** Android refused to keep background sync in the foreground; cleared when the app opens. */
+    fun fgRefused(ctx: Context): Boolean = flag(ctx, "fg_refused", false)
+
     private fun flag(ctx: Context, key: String, def: Boolean): Boolean = try {
         load(ctx)?.let { org.json.JSONObject(it).optBoolean(key, def) } ?: def
     } catch (e: Exception) {

@@ -273,8 +273,10 @@ pub(super) struct GuardMiss {
 /// ★ Concealed, transient and Universal Clipboard content arrives as flags with no payload (the
 /// backends never read it, see `MacosClipboard::read_board`), so the flags count as content.
 /// Startup never reads a Universal Clipboard payload: the flag alone is enough to protect it.
-/// Returns (protect, read_ok) from ONE snapshot.
-pub(super) fn initial_unsynced(clip: &dyn Clipboard) -> (bool, bool) {
+/// Everything comes from ONE snapshot, `last_change` included. An unreadable startup sets
+/// `last_change` to [`UNKNOWN_CHANGE`], so the first poll re-reads the clipboard and resolves
+/// the unknown by observation instead of waiting for the 20 s expiry.
+pub(super) fn initial_unsynced(clip: &dyn Clipboard) -> StartupClip {
     clip.set_read_remote(false);
     let snap = clip.snapshot();
     let protect = !snap.read_ok
@@ -283,7 +285,21 @@ pub(super) fn initial_unsynced(clip: &dyn Clipboard) -> (bool, bool) {
         || snap.concealed
         || snap.transient
         || snap.remote;
-    (protect, snap.read_ok)
+    StartupClip {
+        protect,
+        read_ok: snap.read_ok,
+        last_change: if snap.read_ok { snap.change_count } else { UNKNOWN_CHANGE },
+    }
+}
+
+/// A change counter no backend reports (macOS/Windows/mock count up from >= 0; the macOS nil
+/// probe counts up from i64::MIN), so the poll gate always lets the next tick re-read.
+pub(super) const UNKNOWN_CHANGE: i64 = -1;
+
+pub(super) struct StartupClip {
+    pub(super) protect: bool,
+    pub(super) read_ok: bool,
+    pub(super) last_change: i64,
 }
 
 pub async fn run(
@@ -305,8 +321,7 @@ pub async fn run(
     // Fail-CLOSED: a corrupt/unreadable checkpoint aborts startup (no sync > vulnerable sync).
     let (wm_loaded, la_loaded, wall_loaded, wm_clamped) =
         load_watermark(&config.watermark_path, &config).map_err(anyhow::Error::msg)?;
-    let last_change = clipboard.change_count();
-    let (startup_protect, startup_read_ok) = initial_unsynced(clipboard.as_ref());
+    let startup = initial_unsynced(clipboard.as_ref());
     let mut st = State {
         device_id,
         device_hex: to_hex(&device_id),
@@ -325,16 +340,16 @@ pub async fn run(
         seen_set: HashSet::new(),
         last_applied: la_loaded,
         last_cursor: load_cursor(&config.watermark_path, &config),
-        last_change,
+        last_change: startup.last_change,
         producer_ticks: 0,
         // I-12 startup gap: whatever the user ALREADY had on the clipboard before clipsync
         // started is unsynced local content — and an UNREADABLE clipboard is unknown state,
         // which must also mean protected (we consumed last_change already, so a remote
         // write's CAS would otherwise pass on the unchanged sequence and clobber it).
-        clipboard_local_unsynced: startup_protect,
+        clipboard_local_unsynced: startup.protect,
         // Only an UNREADABLE clipboard starts the expiry clock; content we could actually read
         // stays protected until it is broadcast, exactly as before.
-        unsynced_from_unknown_since: if startup_read_ok { 0 } else { now_ms() },
+        unsynced_from_unknown_since: if startup.read_ok { 0 } else { now_ms() },
         last_local_copy_at: 0,
         syncing: false,
         current_content_fp: None,

@@ -380,6 +380,7 @@ class MainActivity : Activity() {
         super.onResume()
         applyTabExtra()
 
+        SyncService.clearRefused(this)
         if (ConfigStore.isConfigured(this)) SyncService.start(this)
         renderNav()
         handler.post(refresh)

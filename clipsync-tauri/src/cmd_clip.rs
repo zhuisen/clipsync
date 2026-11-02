@@ -348,10 +348,14 @@ mod tests {
     #[test]
     fn paste_item_checks_the_outcome_before_the_keystroke() {
         let src = include_str!("cmd_clip.rs");
-        let f = &src[src.find("pub(crate) async fn paste_item(").expect("paste_item moved")..];
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let f = &prod[prod.find("pub(crate) async fn paste_item(").expect("paste_item moved")..];
+        let f = &f[..f.find("\n}\n").expect("paste_item end")];
         let check = f.find("paste_after(outcome)").expect("outcome check missing");
         let key = f.find("paste::paste_into_target").expect("keystroke moved");
         let hide = f.find("w.hide()").expect("hide moved");
         assert!(check < hide && check < key);
+        let block = &f[check..check + f[check..].find("\n    }").expect("end of the outcome check")];
+        assert!(block.contains("return Err(e)"), "a failed write must return right there, before the keystroke");
     }
 }

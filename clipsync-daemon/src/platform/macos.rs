@@ -111,7 +111,33 @@ unsafe fn begin_local_write(pb: Id) -> isize {
     msg_send![pb, prepareForNewContentsWithOptions: CONTENTS_CURRENT_HOST_ONLY]
 }
 
+/// The first pasteboard item that offers `ty`, or nil. NSPasteboardItem objects belong to one
+/// generation of the board: once its contents change, a stale item's accessors return nil
+/// instead of reading (or fetching) the new owner's data — pinned by `stale_item_reads_nothing`.
+unsafe fn item_with(items: Id, ty: &str) -> Id {
+    if items.is_null() {
+        return std::ptr::null_mut();
+    }
+    let t = nsstring(ty);
+    let n: usize = msg_send![items, count];
+    for i in 0..n {
+        let it: Id = msg_send![items, objectAtIndex: i];
+        let types: Id = msg_send![it, types];
+        if !types.is_null() {
+            let has: bool = msg_send![types, containsObject: t];
+            if has {
+                return it;
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+/// `dataForType:` on a board or a pasteboard item (same selector). None when absent or empty.
 unsafe fn data_for(pb: Id, ty: &str) -> Option<Vec<u8>> {
+    if pb.is_null() {
+        return None;
+    }
     let data: Id = msg_send![pb, dataForType: nsstring(ty)];
     if data.is_null() {
         return None;
@@ -225,19 +251,28 @@ impl MacosClipboard {
             };
         }
 
-        let utf8 = nsstring(UTF8_TYPE);
-        let sval: Id = msg_send![pb, stringForType: utf8];
+        // Read from the pasteboard ITEMS fetched now, not from the board: if the board changes
+        // from here on, these items go stale and read nothing, so a newly arrived item (a
+        // Universal Clipboard promise, a password manager's secret) is never read under the
+        // flags we scanned for the old one. The re-check after the reads discards the snapshot.
+        let items: Id = msg_send![pb, pasteboardItems];
+        let text_item = item_with(items, UTF8_TYPE);
+        let sval: Id = if text_item.is_null() {
+            std::ptr::null_mut()
+        } else {
+            msg_send![text_item, stringForType: nsstring(UTF8_TYPE)]
+        };
         let text = nsstring_to_string(sval);
 
         // image: PNG if offered, else re-encode the TIFF that NSImage-based copies leave.
-        let image = data_for(pb, PNG_TYPE)
-            .or_else(|| data_for(pb, TIFF_TYPE).and_then(|t| tiff_to_png(&t)));
+        let image = data_for(item_with(items, PNG_TYPE), PNG_TYPE)
+            .or_else(|| data_for(item_with(items, TIFF_TYPE), TIFF_TYPE).and_then(|t| tiff_to_png(&t)));
 
         // rtf (rich text — preserves formatting)
-        let rtf = data_for(pb, RTF_TYPE).map(|b| String::from_utf8_lossy(&b).into_owned());
+        let rtf = data_for(item_with(items, RTF_TYPE), RTF_TYPE).map(|b| String::from_utf8_lossy(&b).into_owned());
 
         // our write-token marker
-        let our_marker = data_for(pb, MARKER_TYPE)
+        let our_marker = data_for(item_with(items, MARKER_TYPE), MARKER_TYPE)
             .filter(|b| b.len() == 16)
             .map(|b| { let mut m = [0u8; 16]; m.copy_from_slice(&b); m });
 
@@ -245,10 +280,17 @@ impl MacosClipboard {
         // at the moment we saw the change (the copy happened in it moments ago). Not for a
         // Universal Clipboard item: it was copied on another device, and the local frontmost
         // app would be a wrong source (and could match ignore_apps).
-        let source_app = data_for(pb, SOURCE_TYPE)
+        let source_app = data_for(item_with(items, SOURCE_TYPE), SOURCE_TYPE)
             .map(|b| String::from_utf8_lossy(&b).trim().to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| if remote { None } else { frontmost_bundle_id() });
+
+        // Everything above must describe ONE generation of the board. Changed while we read ->
+        // the payload may mix two owners (one's text, the other's flags): discard, retry.
+        let cc_end: isize = msg_send![pb, changeCount];
+        if cc_end != cc {
+            return unreadable();
+        }
 
         ClipSnapshot {
             remote,
@@ -534,13 +576,18 @@ mod tests {
         let scan = body.find("REMOTE_CLIPBOARD_TYPE => remote = true").expect("type scan moved");
         let recheck = body.find("if cc_now != cc").expect("changeCount re-check missing");
         let guard = body.find("if concealed || transient || (remote && !read_remote)").expect("early return missing");
-        let first_read = ["stringForType:", "dataForType:", "data_for(", "frontmost_bundle_id("]
-            .iter()
-            .filter_map(|n| body.find(n))
-            .min()
-            .expect("no data read found");
+        let reads = ["pasteboardItems", "stringForType:", "dataForType:", "data_for(", "frontmost_bundle_id("];
+        let first_read = reads.iter().filter_map(|n| body.find(n)).min().expect("no data read found");
+        let last_read = reads.iter().filter_map(|n| body.rfind(n)).max().unwrap();
+        let end_check = body.find("if cc_end != cc").expect("post-read changeCount re-check missing");
+        let result = body.rfind("ClipSnapshot {").unwrap();
         assert!(scan < recheck && recheck < guard && guard < first_read, "order: scan, re-check, guard, reads");
+        assert!(body[recheck..guard].contains("return unreadable()"), "the pre-read re-check must return");
         assert!(body[guard..first_read].contains("return ClipSnapshot"), "the guard must return");
+        assert!(last_read < end_check && end_check < result, "order: reads, post-read re-check, result");
+        assert!(body[end_check..result].contains("return unreadable()"), "the post-read re-check must return");
+        // every data read goes through a pasteboard item, never the board itself
+        assert!(!body.contains("msg_send![pb, stringForType") && !body.contains("data_for(pb,"), "a read on the board");
         let snap = &prod[prod.find("fn snapshot(&self)").expect("snapshot moved")..];
         let snap = &snap[..snap.find("fn set_read_remote").expect("set_read_remote moved")];
         assert!(!snap.contains("ForType:") && !snap.contains("data_for("), "snapshot() must read only via read_board");
@@ -552,7 +599,10 @@ mod tests {
         fn new(types: &[&str], text: &str) -> Self {
             unsafe {
                 let pb: Id = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
-                assert!(!pb.is_null(), "private pasteboard");
+                assert!(
+                    !pb.is_null(),
+                    "no pasteboard server: run cargo test from a logged-in macOS desktop session, not ssh/launchd"
+                );
                 let _: Id = msg_send![pb, retain];
                 let _: isize = msg_send![pb, clearContents];
                 let arr: Id = msg_send![class!(NSMutableArray), array];
@@ -610,6 +660,27 @@ mod tests {
                 let s = MacosClipboard::new().read_board(board.0);
                 assert!(s.read_ok && s.text.is_none() && s.our_marker.is_none(), "{ty}: payload read");
                 assert_eq!((s.concealed, s.transient), (concealed, !concealed));
+            }
+            let _: () = msg_send![pool, drain];
+        }
+    }
+
+    /// ★ The premise of read_board: an item fetched before the board changed reads nothing
+    /// afterwards (it does not return, or fetch, the new owner's data).
+    #[test]
+    fn stale_item_reads_nothing() {
+        unsafe {
+            let pool: Id = msg_send![class!(NSAutoreleasePool), new];
+            {
+                let board = PrivateBoard::new(&[], "first");
+                let items: Id = msg_send![board.0, pasteboardItems];
+                let old = item_with(items, UTF8_TYPE);
+                assert!(!old.is_null(), "item for the first contents");
+                let _: isize = msg_send![board.0, clearContents];
+                let _: bool = msg_send![board.0, setString: nsstring("second") forType: nsstring(UTF8_TYPE)];
+                let s: Id = msg_send![old, stringForType: nsstring(UTF8_TYPE)];
+                assert_eq!(nsstring_to_string(s), None, "a stale item must not read the new contents");
+                assert_eq!(MacosClipboard::new().read_board(board.0).text.as_deref(), Some("second"));
             }
             let _: () = msg_send![pool, drain];
         }

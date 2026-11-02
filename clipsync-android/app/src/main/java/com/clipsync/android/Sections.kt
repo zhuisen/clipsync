@@ -395,7 +395,8 @@ object Sections {
 
         into.addView(sectionLabel(act, "接收方式"))
         into.addView(toggleRow(act, "后台运行",
-            "关闭后不常驻、不耗电，只在打开本应用时同步",
+            if (ConfigStore.fgRefused(act)) "已被系统停止，重新打开本应用即可恢复"
+            else "关闭后不常驻、不耗电，只在打开本应用时同步",
             ConfigStore.backgroundRun(act)) {
             ConfigStore.setFlag(act, "bg_run", it)
             // Apply immediately: leaving it until the next launch would mean the switch says

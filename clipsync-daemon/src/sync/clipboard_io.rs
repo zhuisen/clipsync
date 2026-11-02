@@ -80,12 +80,14 @@ pub(super) fn poll_clipboard(
         return None;
     }
     st.last_change = snap.change_count;
+    // We can see the clipboard now: whatever protection follows is earned by real content and
+    // must not expire on the startup-unknown timer (concealed / UC / filtered copies included).
+    st.unsynced_from_unknown_since = 0;
     if paused {
         // Content copied WHILE paused must also be protected after unpause (I-12b): mark
         // it unsynced-local so the next remote event goes history-only instead of
         // clobbering what the user copied during the pause.
         st.clipboard_local_unsynced = true;
-        st.unsynced_from_unknown_since = 0; // we can see the clipboard now - this is real content
         debug!(change = snap.change_count, "clipboard change ignored: sync paused");
         return None; // sync paused
     }
