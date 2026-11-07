@@ -6,7 +6,7 @@
 
 ## 功能
 - **剪贴板历史**：文本 + 图片；置顶（豁免保留上限 + 自动清理）、搜索、移到顶去重、重启持久化、RTF 富文本保留、键盘导航（↑↓ 选择 / Enter 复制 / Shift+Enter 纯文本 / ⌘·Ctrl+1–9 / Esc 收起）。
-- **收纳箱（stash）**：跨设备共享文件/图片 inbox，拖拽加入 + 下载，**单个文件最大 100MB**（v0.7.0，实测 100MB 端到端约 2 分钟，瓶颈是自家上行带宽）。大文件走 256KB 分块 + **断点续传**（重连不毁上传）+ **接收端自愈**（relay 转发是非阻塞的、突发时会丢帧，接收端发现分片停滞就自动重连让 relay 完整补发）；**可上传整个文件夹**（内存打包成 zip 传输，接收端自动解压还原目录树）。下载：原子写入（临时文件 + rename）、同名文件自动改名 `名字 (2).ext` 不覆盖、内容相同则跳过并提示、完成后在**访达 / 资源管理器中高亮**该文件。
+- **收纳箱（stash）**：跨设备共享文件/图片 inbox，拖拽或「＋ 添加文件 / 添加文件夹」选择加入（菜单栏弹窗和大窗口都有）+ 下载，**单个文件最大 100MB**（v0.7.0，实测 100MB 端到端约 2 分钟，瓶颈是自家上行带宽）。大文件走 256KB 分块 + **断点续传**（重连不毁上传）+ **接收端自愈**（relay 转发是非阻塞的、突发时会丢帧，接收端发现分片停滞就自动重连让 relay 完整补发）；**可上传整个文件夹**（内存打包成 zip 传输，接收端自动解压还原目录树）。下载：原子写入（临时文件 + rename）、同名文件自动改名 `名字 (2).ext` 不覆盖、内容相同则跳过并提示、完成后在**访达 / 资源管理器中高亮**该文件。
 - **多设备 E2EE 同步**：XChaCha20-Poly1305 + HKDF 子密钥；HLC 末位写入冲突解决 + 3s 本地复制保护（防抢占）；relay 只见密文（content-confidential）。
 - **可靠投递**（v0.10）：relay 为每个账号保留有界事件环，客户端记住游标，发现缺口就补取；relay 重启后不再跳过最新一条。超过 256KiB 的剪贴板图片分片传输，慢链路不再反复断线重传。
 - **无感接收**（v0.10.1）：本机没同步出去的内容（启动时的剪贴板、密码、被过滤的、Finder 文件等）只保护 60 秒，之后远端复制自动落进剪贴板；启动时剪贴板里的内容先存进历史。断线重连后，错过的最新一条直接写进剪贴板（断线期间本机复制过、或有受保护内容时只进历史）。
@@ -51,19 +51,35 @@ Rust workspace（3 crate）+ 1 个 Go relay + 1 个 Android app。GUI app **内�
 ### 目录骨架
 
 ```
-clipsync-daemon/src/      引擎（Rust lib + mock CLI）
-  sync/                   状态机：session（会话/屏障）· clipboard_io（读写剪贴板、保护、防回环）· reliable（游标与补取、图片分片）
-                          · transport · stash · upload · history · watermark · rekey（移除设备）· tests
-  platform/               剪贴板后端：macos · windows · android · mock · dib（DIB↔PNG）· ocr · paste（自动粘贴）
-  crypto.rs pairing*.rs   E2EE 与 SPAKE2 短码配对
-  secrets.rs history_db.rs filters.rs config.rs model.rs control.rs
-clipsync-tauri/src/       桌面 GUI：main · ui · cmd_clip · cmd_stash · cmd_config · files · pairing · update；frontend/ 静态前端（编译期内嵌）
-clipsync-relay/           Go relay：main.go + *_test.go
-clipsync-jni/             Android 的 JNI 桥（cdylib）；tests/ 放 Android 源码闸
-clipsync-android/         Kotlin app：SyncService（前台服务）· MainActivity · Sections（设置）· ClipboardIo · ClipWidget · ShareReceiverActivity …
-tests/                    E2E 脚本：e2e_local · e2e_reliable · reconnect · large_stash · macos_smoke · config_flags
-build_*.sh                打包：macOS dmg / Windows 安装器 / Windows 便携 zip（Android 在 clipsync-android/build.sh）
-docs/                     ARCHITECTURE.md（随版本同步的现状）+ 带日期的评审/研究记录
+clipsync/
+├─ clipsync-daemon/             同步引擎（Rust lib，另有 mock CLI 供 E2E 用）
+│  ├─ src/sync/                 状态机
+│  │    session.rs              会话、hello、同步屏障、名册
+│  │    clipboard_io.rs         读写剪贴板、本机保护（60 秒）、防回环、重连补写最新一条
+│  │    reliable.rs             游标与补取（fetch）、剪贴板图片分片
+│  │    transport.rs stash.rs upload.rs history.rs watermark.rs rekey.rs（移除设备）tests.rs
+│  ├─ src/platform/             剪贴板后端：macos · windows · android · mock · dib（DIB↔PNG）· ocr · paste（自动粘贴）
+│  └─ src/                      crypto · pairing / pairing_ws（SPAKE2 短码配对）· secrets（钥匙串）· history_db（SQLite）
+│                               · filters（隐私过滤）· config · model · control（mock 控制口）· main（CLI）
+├─ clipsync-tauri/              桌面 GUI（Tauri 2，内嵌引擎线程）
+│  ├─ src/                      main · ui（托盘/窗口）· cmd_clip · cmd_stash · cmd_config · files · pairing · update
+│  ├─ frontend/                 index.html · app.js · style.css · boot.js（纯静态，编译期内嵌：改了要重新 cargo build）
+│  ├─ capabilities/default.json 窗口权限（新窗口必须加 label）
+│  ├─ installer/clipsync.nsi    Windows NSIS 安装器（APPVER 是四处版本号之一）
+│  └─ tauri.conf.json Cargo.toml icons/
+├─ clipsync-relay/              Go relay：main.go + main_test / reliable_test / presence_test
+├─ clipsync-jni/                Android 的 JNI 桥（cdylib）；tests/android_foreground_service.rs 是 Android 源码闸
+├─ clipsync-android/            Kotlin app + build.sh（cargo-ndk 编 .so → gradle）
+│  └─ app/src/main/java/…       SyncService（前台服务）· MainActivity · Sections（设置）· ClipboardIo · ClipWidget
+│                               · ConfigStore · ShareReceiverActivity · PushActivity · PushTileService · StashIo …
+├─ tests/                       E2E：e2e_local · e2e_reliable · reconnect · large_stash · macos_smoke · config_flags
+├─ docs/                        ARCHITECTURE.md（随版本同步的现状）+ 带日期的评审 / 研究 / 计划记录
+├─ build_macos_app.sh           macOS .app + .dmg（会结束旧进程、覆盖安装并重启 app）
+├─ build_windows_installer.sh   Windows 安装器    build_windows.sh  Windows 便携 zip
+├─ setup-signing.sh             一次性建 macOS 稳定自签证书
+├─ build_release.sh package.sh demo.sh   P0 时代的旧脚本（windows-gnu 等），现行发版不用
+├─ clipsync-app/ spike-0/       废弃的早期原型（workspace 已排除，别改）
+└─ README.md DELIVERY.md（版本历史）CLAUDE.md / AGENTS.md / memory.md（agent 指令与现况板）
 ```
 
 ## 安装 / 使用
