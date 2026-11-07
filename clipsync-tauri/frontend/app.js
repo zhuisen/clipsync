@@ -90,23 +90,27 @@ function ensureToolbar() {
     tr.innerHTML = "";
   } else {
     tr.innerHTML = `<div class="mini" id="addBtn">➕ 添加文件</div><div class="mini" id="addFolderBtn">📁 添加文件夹</div>`;
-    document.getElementById("addBtn").onclick = async () => {
-      try {
-        const n = await invoke("add_stash");
-        if (n > 0) toast("已加入收纳箱(" + n + ")，同步中");
-        else toast("未添加（文件超过 50MB 上限或不可读）"); // 后端跳过超限文件时此前零反馈
-      }
-      catch (e) { toast("添加失败：" + e); }
-    };
-    document.getElementById("addFolderBtn").onclick = async () => {
-      try {
-        const n = await invoke("add_stash_folder");
-        if (n > 0) toast("文件夹已打包加入收纳箱，同步中");
-        else toast("未选择文件夹");
-      }
-      catch (e) { toast("添加失败：" + e); }
-    };
+    document.getElementById("addBtn").onclick = pickStashFiles;
+    document.getElementById("addFolderBtn").onclick = pickStashFolder;
   }
+}
+
+// One implementation for both entry points (popover 收纳箱 tab, main-window 收纳箱 view).
+async function pickStashFiles() {
+  try {
+    const r = await invoke("add_stash");
+    const added = (r && r.added) || 0, big = (r && r.too_big) || 0;
+    if (added && big) toast(`已加入收纳箱 ${added} 个，同步中；${big} 个超过 100MB 上限，没有加入`);
+    else if (added) toast(`已加入收纳箱 ${added} 个，同步中`);
+    else if (big) toast(`${big} 个文件超过 100MB 上限，没有加入`);
+    // nothing picked (cancelled): stay quiet
+  } catch (e) { toast("添加失败：" + e); }
+}
+async function pickStashFolder() {
+  try {
+    const n = await invoke("add_stash_folder");
+    if (n > 0) toast("文件夹已打包加入收纳箱，同步中");
+  } catch (e) { toast("添加失败：" + e); }
 }
 
 function renderConn(status) {
@@ -1042,10 +1046,15 @@ function renderNotes() {
   }
   renderNvDevices();
   document.querySelectorAll("#nvSrcs .nv-src").forEach((x) => x.classList.toggle("active", x.dataset.f === nvFilter));
+  // The stash can also be filled by picking files, not only by dragging them in.
+  for (const id of ["nvAddFile", "nvAddFolder"]) {
+    const b = document.getElementById(id);
+    if (b) b.style.display = nvFilter === "stash" ? "" : "none";
+  }
   const rows = nvRows();
   if (!rows.length) {
     const unconfigured = !cfg.has_token || !cfg.has_group_key;
-    el.innerHTML = unconfigured ? `<div class="nv-empty">欢迎使用 Clipsync — 先链接你的第一台设备，剪贴板就开始同步了</div>` : `<div class="nv-empty">没有内容</div>`;
+    el.innerHTML = unconfigured ? `<div class="nv-empty">欢迎使用 Clipsync — 先链接你的第一台设备，剪贴板就开始同步了</div>` : `<div class="nv-empty">${nvFilter === "stash" ? "收纳箱是空的。点右上角「＋ 添加文件」，或把文件拖进来。" : "没有内容"}</div>`;
     if (unconfigured) {
       const cta = document.createElement("div");
       cta.className = "mini";
@@ -1100,6 +1109,10 @@ function renderNotes() {
   });
   const nvs = document.getElementById("nvSearch");
   if (nvs) nvs.oninput = (e) => setSearch(e.target.value, renderNotes);
+  const af = document.getElementById("nvAddFile");
+  if (af) af.onclick = pickStashFiles;
+  const ad = document.getElementById("nvAddFolder");
+  if (ad) ad.onclick = pickStashFolder;
   // persistent popover search (design 03 header — search-first, not remounted per tab)
   const si = document.getElementById("searchInput");
   if (si) si.oninput = (e) => { selIndex = -1; setSearch(e.target.value, () => renderList(lastState)); };

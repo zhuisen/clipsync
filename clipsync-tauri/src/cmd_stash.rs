@@ -6,17 +6,26 @@ use std::sync::atomic::Ordering;
 use tauri::State;
 
 #[tauri::command]
-pub(crate) async fn add_stash(state: State<'_, AppState>) -> Result<usize, String> {
+pub(crate) async fn add_stash(state: State<'_, AppState>) -> Result<AddStashResult, String> {
     if !state.configured {
         return Err(NOT_CONFIGURED_MSG.into());
     }
     let files = rfd::AsyncFileDialog::new().pick_files().await;
-    let Some(files) = files else { return Ok(0) };
-    let mut n = 0usize;
+    // Cancelled: nothing picked, nothing to report (the UI stays quiet).
+    let Some(files) = files else { return Ok(AddStashResult::default()) };
+    let mut r = AddStashResult::default();
     for f in files {
         let name = f.file_name();
+        // Check the size on disk first: reading a multi-GB file into memory just to reject it
+        // would stall (or exhaust) the app.
+        let too_big = |len: u64| len > sync::MAX_STASH_BYTES as u64;
+        if std::fs::metadata(f.path()).is_ok_and(|m| too_big(m.len())) {
+            r.too_big += 1;
+            continue;
+        }
         let bytes = f.read().await;
-        if bytes.len() > sync::MAX_STASH_BYTES {
+        if too_big(bytes.len() as u64) {
+            r.too_big += 1;
             continue;
         }
         let mime = guess_mime(&name);
@@ -24,9 +33,17 @@ pub(crate) async fn add_stash(state: State<'_, AppState>) -> Result<usize, Strin
             .cmd_tx
             .send(EngineCmd::AddStash { name, mime, bytes })
             .map_err(|_| NOT_CONFIGURED_MSG.to_string())?; // engine not running (also covers a present-but-malformed group_key that the `configured` flag misses)
-        n += 1;
+        r.added += 1;
     }
-    Ok(n)
+    Ok(r)
+}
+
+/// What a file pick did: `added` went to the stash, `too_big` were over the size limit. Both 0 =
+/// the user cancelled. Separate counts so the UI never blames the size limit for a cancel.
+#[derive(serde::Serialize, Default)]
+pub(crate) struct AddStashResult {
+    pub(crate) added: usize,
+    pub(crate) too_big: usize,
 }
 
 /// Turn a dropped/picked path into a stash payload (name, mime, bytes): a FOLDER is zipped into
