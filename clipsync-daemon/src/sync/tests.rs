@@ -161,6 +161,8 @@ fn test_state(gk: [u8; 32], id: [u8; 16]) -> State {
         syncing: false,
         clipboard_local_unsynced: false,
         unsynced_from_unknown_since: 0,
+        pending_change: None,
+        clip_settle: Duration::ZERO,
         current_content_fp: None,
         incoming_chunks: HashMap::new(),
         completed_chunk_ids: HashMap::new(),
@@ -2460,4 +2462,25 @@ fn startup_clipboard_skips_detected_secrets() {
     clip.user_copy(&format!("{}{}", "-----BEGIN PRIVATE ", "KEY-----"), false, false);
     record_startup_clip(&st, &initial_unsynced(&clip).snap, &history, &flags);
     assert!(history.as_ref().unwrap().lock().unwrap().is_empty());
+}
+
+/// A new clipboard change is not read until it has stayed unchanged for the settle time; a
+/// rewrite in between restarts the wait. While it waits, last_change does not move, so a remote
+/// write (CAS on last_change) cannot replace the unread copy.
+#[test]
+fn new_change_is_read_only_after_it_settles() {
+    let clip = crate::platform::mock::MockClipboard::new();
+    let mut st = test_state([31u8; 32], [1u8; 16]);
+    st.clip_settle = Duration::from_millis(40);
+    let before = st.last_change;
+    clip.user_copy("first", false, false);
+    assert!(poll_clipboard(&mut st, &clip, &None, &None).is_none(), "read at first sight");
+    std::thread::sleep(Duration::from_millis(50));
+    clip.user_copy("rewritten", false, false);
+    assert!(poll_clipboard(&mut st, &clip, &None, &None).is_none(), "a rewrite must restart the wait");
+    assert_eq!(clip.read_remote_log().len(), 0, "no snapshot before the change settled");
+    assert_eq!(st.last_change, before, "an unread change must keep the remote-write CAS failing");
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(poll_clipboard(&mut st, &clip, &None, &None).is_some(), "settled change is broadcast");
+    assert_eq!(clip.read_remote_log().len(), 1, "one read for two changes");
 }

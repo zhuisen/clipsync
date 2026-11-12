@@ -70,6 +70,10 @@ pub(super) struct State {
     /// connected, listed in the roster, and silently synchronising nothing.
     /// So this particular protection expires (see STARTUP_UNKNOWN_PROTECT_MS).
     pub(super) unsynced_from_unknown_since: u64,
+    /// A clipboard change seen but not read yet, and when it was first seen (settle debounce).
+    pub(super) pending_change: Option<(i64, std::time::Instant)>,
+    /// Settle time before a new change is read. Zero = read at once (tests).
+    pub(super) clip_settle: Duration,
     /// Canonical fingerprint (pixel-level for images, canonical text hash for text) of the
     /// content we last put on / observed on the live clipboard, plus the timestamp we did so.
     /// The loop guard: a freshly-observed clip whose fingerprint equals this WITHIN
@@ -284,6 +288,7 @@ pub(super) struct GuardMiss {
 /// the unknown by observation instead of waiting for the 20 s expiry.
 pub(super) fn initial_unsynced(clip: &dyn Clipboard) -> StartupClip {
     clip.set_read_remote(false);
+    clip.set_read_scope(true, true);
     let snap = clip.snapshot();
     let protect = !snap.read_ok
         || snap.text.is_some()
@@ -358,6 +363,8 @@ pub async fn run(
         // Only an UNREADABLE clipboard starts the expiry clock; content we could actually read
         // stays protected until it is broadcast, exactly as before.
         unsynced_from_unknown_since: if startup.read_ok { 0 } else { now_ms() },
+        pending_change: None,
+        clip_settle: CLIP_SETTLE,
         last_local_copy_at: 0,
         syncing: false,
         current_content_fp: None,
@@ -494,6 +501,8 @@ pub async fn run(
         });
 
         let mut poll = tokio::time::interval(Duration::from_millis(250));
+        // A slow tick (a big image read) must not be followed by a burst of catch-up ticks.
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ping = tokio::time::interval(Duration::from_secs(15));
         let session_start = now_ms();
         st.last_rx = std::time::Instant::now();
@@ -520,6 +529,7 @@ pub async fn run(
         // Inner session loop: breaks (does NOT return) when the link drops, so the
         // outer loop reconnects. Every send error also breaks to reconnect.
         loop {
+            let settle_at = st.pending_change.map(|(_, since)| tokio::time::Instant::from_std(since + st.clip_settle));
             tokio::select! {
                 msg = read.next() => {
                     st.last_rx = std::time::Instant::now(); // any inbound frame proves the link is alive
@@ -589,6 +599,12 @@ pub async fn run(
                             "clipboard producer heartbeat"
                         );
                     }
+                    if poll_and_send(&mut st, clipboard.as_ref(), &history, &flags, &out_tx) {
+                        break;
+                    }
+                }
+                // A change waiting to settle is read the moment the settle time ends.
+                _ = async { match settle_at { Some(t) => tokio::time::sleep_until(t).await, None => std::future::pending().await } } => {
                     if poll_and_send(&mut st, clipboard.as_ref(), &history, &flags, &out_tx) {
                         break;
                     }
@@ -767,7 +783,15 @@ fn poll_and_send(
     flags: &Option<Flags>,
     out_tx: &tokio::sync::mpsc::Sender<Message>,
 ) -> bool {
-    let Some(frame) = poll_clipboard(st, clipboard, history, flags) else { return false };
+    // Whole poll = read + fingerprint + encrypt/chunk; it runs on the session task, so a slow
+    // one also delays incoming frames. The platform logs the read part on its own.
+    let t_poll = std::time::Instant::now();
+    let frame = poll_clipboard(st, clipboard, history, flags);
+    let ms = t_poll.elapsed().as_millis();
+    if ms >= SLOW_STEP_MS {
+        warn!(ms, broadcast = frame.is_some(), "slow clipboard poll");
+    }
+    let Some(frame) = frame else { return false };
     // try_send, NEVER .await (watchdog starvation rule). A Full queue is NOT automatically a
     // dead link — a big stash upload is LEGIT backpressure — so the frame stays unsent in the
     // outbox for the resend tick, and only a SUSTAINED stall breaks the session.

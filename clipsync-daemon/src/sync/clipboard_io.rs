@@ -58,8 +58,27 @@ pub(super) fn poll_clipboard(
     // contention) when something actually changed. Previously the full snapshot ran
     // every 250ms tick, opening the Windows clipboard 4x/sec; under contention its
     // backoff sleeps stalled this select loop and delayed incoming stash/clip frames.
-    if clip.change_count() == st.last_change {
+    let os_change = clip.change_count();
+    if os_change == st.last_change {
+        st.pending_change = None;
         return None;
+    }
+    // Let a new change settle before reading it: the copying app (or a tool rewriting the
+    // clipboard right after it) may still be filling the board, and a read in that moment makes
+    // it render data early, then gets discarded and repeated. Unread content stays safe from
+    // remote writes meanwhile: their CAS is on last_change, which has not moved.
+    if !st.clip_settle.is_zero() {
+        match st.pending_change {
+            Some((c, since)) if c == os_change => {
+                if since.elapsed() < st.clip_settle {
+                    return None;
+                }
+            }
+            _ => {
+                st.pending_change = Some((os_change, std::time::Instant::now()));
+                return None;
+            }
+        }
     }
     // ★ One sample per poll. The same values decide whether macOS may read a Universal Clipboard
     // item (reading it opens the blocking "Connecting…" window) and whether it is dropped below.
@@ -67,7 +86,10 @@ pub(super) fn poll_clipboard(
     let paused = flag(flags, |f| f.paused.load(Ordering::Relaxed), false);
     let forward_uc = flag(flags, |f| f.filters.read().map(|x| x.forward_universal_clipboard).unwrap_or(false), false);
     clip.set_read_remote(forward_uc && !paused);
+    let allow_image = flag(flags, |f| f.image_sync.load(Ordering::Relaxed), true);
+    clip.set_read_scope(!paused, allow_image);
     let snap = clip.snapshot();
+    st.pending_change = None; // read (or failed): the next attempt settles again
     if !snap.read_ok {
         // Transient read failure (couldn't open the OS clipboard — lock contention). Leave
         // last_change UNTOUCHED so the cheap gate lets us retry on the next tick, and do NOT
@@ -115,7 +137,6 @@ pub(super) fn poll_clipboard(
         return None;
     }
 
-    let allow_image = flag(flags, |f| f.image_sync.load(Ordering::Relaxed), true);
     // Captured before the bundle build consumes the snapshot. Only the guard-miss diagnostic
     // reads it: RTF rides along with text we write ourselves, so "did this snapshot carry RTF"
     // is one of the few content-shaped differences that could explain an origin-dependent echo
@@ -384,6 +405,10 @@ pub(super) fn apply_event(
 
 /// Grace window: the user copied something locally within LOCAL_COPY_PROTECT_MS, so a remote clip
 /// must not replace it ("clipboard theft"); it still lands in history.
+/// A clipboard poll or write at least this slow is logged (sizes and timings only).
+pub(super) const SLOW_STEP_MS: u128 = 100;
+/// How long a new clipboard change must stay unchanged before it is read (see poll_clipboard).
+pub(super) const CLIP_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
 const LOCAL_COPY_PROTECT_MS: u64 = 3_000;
 fn in_grace(st: &State) -> bool {
     st.last_local_copy_at > 0 && now_ms().saturating_sub(st.last_local_copy_at) < LOCAL_COPY_PROTECT_MS
@@ -423,10 +448,15 @@ pub(super) enum Live<'a> {
 /// Put remote content on the live clipboard (CAS on last_change) and record it for the loop guard.
 fn write_live(st: &mut State, clip: &dyn Clipboard, origin: &str, fp: &str, what: Live<'_>) -> bool {
     let token = crypto::random_bytes::<16>();
+    let t_write = std::time::Instant::now();
     let (outcome, kind, bytes) = match what {
         Live::Image(png) => (clip.write_image(png, token, st.last_change), "image", png.len()),
         Live::Text(t, rtf) => (clip.write_rich(t, rtf, token, st.last_change), "text", t.len()),
     };
+    let ms = t_write.elapsed().as_millis();
+    if ms >= SLOW_STEP_MS {
+        warn!(ms, kind, bytes, "slow clipboard write");
+    }
     match outcome {
         WriteOutcome::Written(seq) => {
             st.record_write(token, fp.to_string()); // marker fast-path

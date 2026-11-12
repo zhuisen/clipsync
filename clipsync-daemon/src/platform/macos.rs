@@ -28,6 +28,8 @@ const LEGACY_TRANSIENT_TYPES: [&str; 3] = ["de.petermaurer.TransientPasteboardTy
 /// pasteboard, no `public.png`. Without a fallback those images silently never sync, the same
 /// asymmetry the Windows backend already covers with its CF_DIBV5 -> CF_DIB -> PNG chain.
 const TIFF_TYPE: &str = "public.tiff";
+/// A clipboard read or write at least this slow is logged (sizes and timings only).
+const SLOW_CLIPBOARD_MS: u128 = 100;
 
 pub struct MacosClipboard {
     /// Fed to `change_count()` when the pasteboard handle is nil, so the value NEVER repeats.
@@ -44,6 +46,10 @@ pub struct MacosClipboard {
     /// "Pasting from …  Connecting…" window (UASharedPasteboardProgressUI). `types` alone is only
     /// metadata. So the payload is read only when the user forwards such items (2026-11-02).
     read_remote: std::sync::atomic::AtomicBool,
+    /// What the engine will use from the next snapshot (see `Clipboard::set_read_scope`). A
+    /// format it drops anyway is not requested: the request makes the source app render it.
+    read_payload: std::sync::atomic::AtomicBool,
+    read_image: std::sync::atomic::AtomicBool,
 }
 
 impl MacosClipboard {
@@ -51,6 +57,8 @@ impl MacosClipboard {
         MacosClipboard {
             nil_probe: std::sync::atomic::AtomicI64::new(i64::MIN),
             read_remote: std::sync::atomic::AtomicBool::new(false),
+            read_payload: std::sync::atomic::AtomicBool::new(true),
+            read_image: std::sync::atomic::AtomicBool::new(true),
         }
     }
 }
@@ -236,7 +244,8 @@ impl MacosClipboard {
         // is the fault (see `read_remote`), for concealed/transient it keeps secrets out of
         // memory. The engine still advances last_change on the flags alone.
         let read_remote = self.read_remote.load(std::sync::atomic::Ordering::Relaxed);
-        if concealed || transient || (remote && !read_remote) {
+        let read_payload = self.read_payload.load(std::sync::atomic::Ordering::Relaxed);
+        if concealed || transient || (remote && !read_remote) || !read_payload {
             return ClipSnapshot {
                 remote,
                 source_app: None,
@@ -255,6 +264,7 @@ impl MacosClipboard {
         // from here on, these items go stale and read nothing, so a newly arrived item (a
         // Universal Clipboard promise, a password manager's secret) is never read under the
         // flags we scanned for the old one. The re-check after the reads discards the snapshot.
+        let t_read = std::time::Instant::now();
         let items: Id = msg_send![pb, pasteboardItems];
         let text_item = item_with(items, UTF8_TYPE);
         let sval: Id = if text_item.is_null() {
@@ -263,13 +273,35 @@ impl MacosClipboard {
             msg_send![text_item, stringForType: nsstring(UTF8_TYPE)]
         };
         let text = nsstring_to_string(sval);
+        let ms_text = t_read.elapsed().as_millis();
 
         // image: PNG if offered, else re-encode the TIFF that NSImage-based copies leave.
-        let image = data_for(item_with(items, PNG_TYPE), PNG_TYPE)
-            .or_else(|| data_for(item_with(items, TIFF_TYPE), TIFF_TYPE).and_then(|t| tiff_to_png(&t)));
+        let t_img = std::time::Instant::now();
+        let mut tiff_bytes = 0usize;
+        let mut ms_encode = 0u128;
+        let image = if !self.read_image.load(std::sync::atomic::Ordering::Relaxed) {
+            None
+        } else {
+            data_for(item_with(items, PNG_TYPE), PNG_TYPE).or_else(|| {
+                data_for(item_with(items, TIFF_TYPE), TIFF_TYPE).and_then(|t| {
+                    tiff_bytes = t.len();
+                    let t_enc = std::time::Instant::now();
+                    let png = tiff_to_png(&t);
+                    ms_encode = t_enc.elapsed().as_millis();
+                    png
+                })
+            })
+        };
+        let ms_image = t_img.elapsed().as_millis();
+        let t_rtf = std::time::Instant::now();
 
-        // rtf (rich text — preserves formatting)
-        let rtf = data_for(item_with(items, RTF_TYPE), RTF_TYPE).map(|b| String::from_utf8_lossy(&b).into_owned());
+        // rtf (rich text — preserves formatting). An image clip never carries it (the engine
+        // sends the image alone), so it is not requested then.
+        let rtf = if image.is_some() {
+            None
+        } else {
+            data_for(item_with(items, RTF_TYPE), RTF_TYPE).map(|b| String::from_utf8_lossy(&b).into_owned())
+        };
 
         // our write-token marker
         let our_marker = data_for(item_with(items, MARKER_TYPE), MARKER_TYPE)
@@ -288,6 +320,20 @@ impl MacosClipboard {
         // Everything above must describe ONE generation of the board. Changed while we read ->
         // the payload may mix two owners (one's text, the other's flags): discard, retry.
         let cc_end: isize = msg_send![pb, changeCount];
+        // Slow-read probe: sizes and milliseconds only, never content. `image` includes `encode`.
+        let ms_total = t_read.elapsed().as_millis();
+        if ms_total >= SLOW_CLIPBOARD_MS {
+            tracing::warn!(
+                ms_total, ms_text, ms_image, ms_encode, ms_rest = t_rtf.elapsed().as_millis(),
+                text_bytes = text.as_ref().map_or(0, |t| t.len()),
+                image_bytes = image.as_ref().map_or(0, |i| i.len()),
+                tiff_bytes,
+                rtf_bytes = rtf.as_ref().map_or(0, |r| r.len()),
+                source = source_app.as_deref().unwrap_or("-"),
+                discarded = cc_end != cc,
+                "slow clipboard read"
+            );
+        }
         if cc_end != cc {
             return unreadable();
         }
@@ -359,6 +405,10 @@ impl Clipboard for MacosClipboard {
 
     fn set_read_remote(&self, on: bool) {
         self.read_remote.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn set_read_scope(&self, payload: bool, image: bool) {
+        self.read_payload.store(payload, std::sync::atomic::Ordering::Relaxed);
+        self.read_image.store(image, std::sync::atomic::Ordering::Relaxed);
     }
     fn write_image(&self, png: &[u8], write_token: [u8; 16], expected_change: i64) -> WriteOutcome {
         unsafe {
@@ -645,6 +695,35 @@ mod tests {
                 let on = cb.read_board(board.0);
                 assert_eq!(on.text.as_deref(), Some("clipsync-remote-probe"));
                 assert_eq!(on.source_app, None, "a UC item's source is not the local frontmost app");
+            }
+            let _: () = msg_send![pool, drain];
+        }
+    }
+
+    /// Formats the engine will not use are not requested: nothing while paused, no RTF next to
+    /// an image, no image while image sync is off.
+    #[test]
+    fn read_scope_limits_the_formats_requested() {
+        unsafe {
+            let pool: Id = msg_send![class!(NSAutoreleasePool), new];
+            {
+                let board = PrivateBoard::new(&[RTF_TYPE, PNG_TYPE], "scope-probe");
+                for t in [RTF_TYPE, PNG_TYPE] {
+                    let d: Id = msg_send![class!(NSData), dataWithBytes: b"x".as_ptr() as *const c_void length: 1usize];
+                    let _: bool = msg_send![board.0, setData: d forType: nsstring(t)];
+                }
+                let cb = MacosClipboard::new();
+                let all = cb.read_board(board.0);
+                assert!(all.text.is_some() && all.image.is_some());
+                assert!(all.rtf.is_none(), "RTF requested next to an image");
+                cb.set_read_scope(true, false);
+                let no_img = cb.read_board(board.0);
+                assert!(no_img.image.is_none(), "image requested while image sync is off");
+                assert!(no_img.text.is_some() && no_img.rtf.is_some());
+                cb.set_read_scope(false, true);
+                let paused = cb.read_board(board.0);
+                assert!(paused.read_ok && paused.text.is_none() && paused.image.is_none() && paused.rtf.is_none(), "payload read while paused");
+                assert_eq!(paused.change_count, all.change_count);
             }
             let _: () = msg_send![pool, drain];
         }
