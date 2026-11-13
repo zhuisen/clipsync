@@ -127,3 +127,15 @@ macOS 公证 / Windows 代码签名（首启 Gatekeeper / SmartScreen 提示；m
 **Android 特有边界**：手机→桌面**没有自动发送**（见上，是设计取舍不是缺陷）· 收纳箱只做小件（超过本地内存预算的条目只显示元信息，提示去桌面端下载；**绝不调小引擎的 `MAX_STASH_BYTES`**，那会静默拒收桌面大件）· APK 未走 Play 商店签名分发 · 无全局热键（平台无此概念）。
 
 > 已落地（早期列为未做）：大文件 256KB 分块上传（v0.3.3，**v0.4.0+ 可断点续传**，扛住中途重连）· stash chunk-set TTL + 每账号配额（v0.4.0）· **rustls TLS**（v0.4.2，取代 native-tls，修 Windows 大文件上传）· SPAKE2 短码配对经 relay 撮合（v0.3.0）· 生产 `wss` 反代 · 文件夹上传（v0.5.0）· 下载健壮性（v0.5.1–v0.5.4：同名改名 / 原子写 / 回退保存面板 / 完成后高亮）· D2 界面焕新 + 设备数实时显示（v0.6.0）· **收纳箱单件 100MB + 大件送达修复**（v0.7.0：relay 分片数上限随客户端派生、接收端分片停滞自愈重连补齐、上传死线改按最后进展计时）· **Android 客户端**（v0.8.0，引擎复用、relay 零改动）· **Android 桌面微件**（v0.9.0，Material You 取色）· **Android 剪贴板历史落盘**（v0.9.0，此前重启 app 即丢）。
+
+## 接手入口
+
+同一台 Mac 上的另一个 agent 会话按这个顺序接手。
+
+- **先读** · `CLAUDE.md`（规则正本）→ `memory.md`（进行中的工作）→ 本文件 → `docs/ARCHITECTURE.md`（当前架构）→ `docs/RUNBOOK.md`（启停、日志、发布、回滚、故障）。
+- **装 / 跑** · 见上面「安装 / 使用」「从源码构建」。
+- **测** · `cargo test`（各 crate 的写法见 `CLAUDE.md`）。
+- **发布** · 步骤见 `docs/RUNBOOK.md`；relay 的部署见上面「relay 部署」。发布和部署是对外动作，用户明确要求时才做。
+- **出故障先看** · `docs/RUNBOOK.md`。
+- **仓库外依赖（只在这台 Mac 上）** · launchd 服务 `com.clipsync.app`（菜单栏 agent）；配置 `~/.config/clipsync/`；自签证书「Clipsync Self-Signed」在钥匙串；relay 在 VPS 上（systemd）。
+- **文档核对** · 改了文档或挪了文件后跑 `~/bin/doc-handoff-check .`，结果必须是 OK。
