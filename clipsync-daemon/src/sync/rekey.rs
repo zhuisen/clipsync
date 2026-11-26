@@ -41,6 +41,7 @@ fn switch_key(st: &mut State, gk: [u8; 32], epoch: u32) {
     st.outbox.clear();
     st.rel.clip_out.clear();
     st.rel.clip_out_bytes = 0;
+    st.rel.held.clear();
     st.rel.key_switched = Some((gk, epoch));
 }
 

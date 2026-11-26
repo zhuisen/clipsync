@@ -34,8 +34,9 @@ wait_for(){ # wait_for <seconds> <command...>: poll until the command succeeds
 start_relay(){ "$RELAY" -addr 127.0.0.1:$PORT -token "$TOKEN" >>"$RELAY_LOG" 2>&1 & RELAY_PID=$!; wait_port $PORT || abort "relay 没起来" "$RELAY_LOG"; }
 # start_daemon <name> <ctlport> [binary]
 start_daemon(){
+  mkdir -p "$WORK/$1" # ★ own dir: watermark.json lives next to the config; a shared one made B resume from A's cursor
   local bin="${3:-$DAEMON}"
-  RUST_LOG=clipsync_daemon=debug "$bin" --config "$WORK/$1.json" --account acct --device "$1" \
+  RUST_LOG=clipsync_daemon=debug "$bin" --config "$WORK/$1/$1.json" --account acct --device "$1" \
     --relay ws://127.0.0.1:$PORT/ws --token "$TOKEN" --group-key "$GK" --clipboard mock \
     --control 127.0.0.1:"$2" >>"$WORK/$1.log" 2>&1 &
   eval "PID_$1=$!"; PIDS+=("$!")
@@ -43,7 +44,7 @@ start_daemon(){
 }
 stop_daemon(){ local v="PID_$1"; kill "${!v}" 2>/dev/null; wait "${!v}" 2>/dev/null; }
 connected(){ [ "$(grep -c " connect account=acct device=$(device_id "$1")" "$RELAY_LOG")" -ge "$2" ]; }
-device_id(){ python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['device_uuid'])" "$WORK/$1.json" 2>/dev/null; }
+device_id(){ python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['device_uuid'])" "$WORK/$1/$1.json" 2>/dev/null; }
 reads(){ [ "$(ctl "$1" READ)" = "$2" ]; }
 
 echo "== build relay + daemon + legacy $LEGACY_TAG daemon =="
@@ -142,7 +143,7 @@ wait_for 15 connected D 1 || abort "D 没连上" "$RELAY_LOG" "$WORK/D.log"
 D_ID=$(device_id D)
 [ "$(ctl 7101 "RMDEV $D_ID")" = "SENT" ] || abort "RMDEV 没被接受" "$WORK/A.log"
 wait_for 10 grep -q "group key replaced; the other devices must pair again" "$WORK/A.log" && ok "A replaced the key to remove D" || bad "A did not replace the key: $(grep -E 'RMDEV' "$WORK/A.log" | tail -2)"
-a_epoch(){ python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('epoch',1))" "$WORK/A.json"; }
+a_epoch(){ python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('epoch',1))" "$WORK/A/A.json"; }
 [ "$(a_epoch)" = "2" ] && ok "A persisted epoch 2 before switching" || bad "A.json epoch is $(a_epoch)"
 ctl 7101 COPY "after-removal" >/dev/null
 wait_for 10 grep -q "another device replaced the group key" "$WORK/B.log" && ok "B (not paired again yet) is told to pair again" || bad "B was not told"
@@ -151,14 +152,14 @@ wait_for 10 grep -q "another device replaced the group key" "$WORK/D.log" && ok 
 # B pairs again: what a short-code pairing writes (A's group_key + epoch).
 stop_daemon B
 B_CONNS=$(grep -c " connect account=acct device=$(device_id B)" "$RELAY_LOG")
-python3 - "$WORK/A.json" "$WORK/B.json" <<'PY'
+python3 - "$WORK/A/A.json" "$WORK/B/B.json" <<'PY'
 import json, sys
 a = json.load(open(sys.argv[1]))
 b = json.load(open(sys.argv[2]))
 b["group_key"], b["epoch"] = a["group_key"], a["epoch"]
 json.dump(b, open(sys.argv[2], "w"))
 PY
-OLD_GK=$GK; GK=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['group_key'])" "$WORK/A.json")
+OLD_GK=$GK; GK=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['group_key'])" "$WORK/A/A.json")
 start_daemon B 7102
 GK=$OLD_GK
 wait_for 15 connected B $((B_CONNS + 1)) || abort "B 没重连" "$RELAY_LOG" "$WORK/B.log"

@@ -1,6 +1,6 @@
 # Clipsync 架构
 
-> 当前状态文档（v0.10.2）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
+> 当前状态文档（v0.10.3）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
 > 设计/研究的历史记录见 `docs/` 下其它时点性文件（`architecture_decision_3way_*` 等）。
 
 ## 总体形态
@@ -68,7 +68,7 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 - **传输**：`tokio-tungstenite`，`MaybeTlsStream`（`ws://` 或 `wss://` 皆可）。TLS 走 **rustls**（`ring` provider，`rustls-tls-native-roots` + `rustls-tls-webpki-roots` 双根）——v0.4.2 从 native-tls 换过来：native-tls 在 Windows 是 SChannel、macOS 是 Secure Transport，两套栈的大写入/缓冲行为不同，Windows 上传大文件因此失败；纯 Rust 的 rustls 两平台行为一致。`ring` 是刻意选择（`aws-lc-rs` 的 C/NASM 构建会破 cargo-xwin 交叉编译），进程启动时显式 `install_crypto_provider()`。带退避重连。
 - **消息**（节选）：上行 `hello` / `event`（带 cursor）/ stash 增删 / `ping`；下行 `Devices` / `Event` / `Ack` / `SyncBegin` / `SyncComplete` / `StashItem` / `StashSnapshot` / `StashRemoved` / `Pong` / `Error`。
 - ★ **可靠投递（v0.10，协议 2）**：relay 给每个账号保留一个**有界事件环**（256 条 / 32MiB / 24h，最新一条无论多大都保留），取代原来只存一条的 `lastClip`。游标从 `UnixMilli<<10` 起算，relay 重启后仍单调递增（修掉了「重启后游标归零、客户端游标反而更大、最新一条被静默跳过」）。客户端把游标持久化在 `watermark.json`，hello 带 `proto:2` + `last_cursor`，join 时 relay 补发环里更新的事件。会话中客户端维护 `rx_high`：游标跳号，或 `pong.head > rx_high`，就发 `fetch{after}`（5s 内最多一次）；已滚出环的范围 relay 回 `error{gap}`。★ **epoch 不匹配被拒的事件也算已消费**（推进 `rx_high`），否则轮换密钥后会无限 fetch；AEAD 解密失败同理不会卡住缺口检测。重放在独立 goroutine 里跑，relay 先开始读上行再重放。proto 0/1 客户端的时序与 v0.9.6 完全一致（只拿最新一条）。
-- **大图分片 `clip_chunk`（v0.10）**：超过 256KiB 的剪贴板图片走二进制帧 version 3（AAD 类型 0x04），最后发一个 `image/png-ref` 引用事件。relay 把分片存在 `clipSets`（每账号 8 组 / 48MiB / 闲置 24h），**join 时绝不推送**，只在收到 `clip_fetch{id}` 时可靠补发；接收端收到引用后最多等 30s，没进展就 `clip_fetch`，仍不全则丢弃并告警。只有名册里所有设备都是 proto ≥ 2 时才走分片，否则退回单帧（混跑期间仍互通）。
+- **大图分片 `clip_chunk`（v0.10）**：超过 256KiB 的剪贴板图片走二进制帧 version 3（AAD 类型 0x04），引用事件 `image/png-ref` **排在自己全部分片之后**才交给写队列（v0.10.3；断线重连的补发也守这个顺序），所以 relay 收到引用时已存好全部分片。relay 把分片存在 `clipSets`（每账号 8 组 / 48MiB / 闲置 24h），**join 时绝不推送**，只在收到 `clip_fetch{id}` 时可靠补发；接收端收到引用后，分片静默 5s（链路慢时取这张图分片间隔的 3 倍，二者取大）就 `clip_fetch`；有新分片就重置补发次数，连续 2 次补发都没进展才丢弃并告警；引用到达 30s 内收到 `clip_gone` 视为发送端（v0.10.2 及更早，先发引用）还没传完，继续等。v0.10.2 前是固定 30s 静默，一片丢失就让图片晚到 30–60s（2026-11-27 用户报告）。只有名册里所有设备都是 proto ≥ 2 时才走分片，否则退回单帧（混跑期间仍互通）。
 - **冲突解决**：HLC（混合逻辑时钟，抗时钟回拨）+ LWW 全序 `(wall, logical, origin)`。
 - **防回环**（v0.2.9 重构，取代旧 write-token+3s LRU）：
   - **像素级指纹 `image_fp`**：图片按解码后 RGB 像素（忽略 α）哈希，对 PNG↔CF_DIB 重编码不变——旧的原始 PNG 字节哈希在 Windows round-trip 后必失配，是图片无限回环的根因。
@@ -199,7 +199,7 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 ## 数据流（一次复制同步）
 
 ```
-复制 → poll_clipboard(change_count 闸) → Bundle(text/png/rtf)
+复制 → poll_clipboard(change_count 闸 → 新变化静置 200ms 再读，只读引擎会用的格式) → Bundle(text/png/rtf)
    → 加密(XChaCha20) + HLC 时间戳 + event_id → WS 上行 relay
    → relay 广播同 account 其它设备（含发送者，relay 不解密）
    → 对端 apply_event: LWW 比较（输家进 history 不写剪贴板）→ write_rich 写本地剪贴板
@@ -242,7 +242,7 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 
 现在写到 **`<config 目录>/logs/clipsync.log`**（按天滚动，默认 `info`，`RUST_LOG` 可覆盖）。不走 stderr：Finder 启动的 GUI 没有地方接收。诊断同步问题第一步就是读这个文件。
 
-`poll_clipboard` 里每一条「消费了剪贴板变化却不广播」的路径都有日志（paused / 空或超长文本 / 无可同步内容 / 事件构造失败），外加每 60s 一条生产者心跳打 `os_change / last_change / paused / unsynced`——**这一个数字足以区分"没东西可同步"与"读不到剪贴板"**。
+`poll_clipboard` 里每一条「消费了剪贴板变化却不广播」的路径都有日志（paused / 空或超长文本 / 无可同步内容 / 事件构造失败），外加每 60s 一条生产者心跳打 `os_change / last_change / paused / unsynced`——**这一个数字足以区分"没东西可同步"与"读不到剪贴板"**。读、写、整次轮询 ≥100ms 记 `slow clipboard read|write|poll`（只有毫秒、字节数、来源 app），用来给「复制粘贴卡顿」定因（v0.10.3）。
 
 ## 已知边界 / 未做
 

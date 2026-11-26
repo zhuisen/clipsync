@@ -20,16 +20,23 @@
 use super::*;
 use crate::crypto;
 use crate::platform::Clipboard;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use crate::model::*;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 /// Images above this go as clip chunks (when the relay and every peer speak protocol 2).
 pub(super) const CLIP_CHUNK_THRESHOLD: usize = 256 * 1024;
-/// A parked reference with no chunk progress for this long asks the relay for its chunks.
-pub(super) const CLIP_PARK_STALL_MS: u64 = 30_000;
-/// clip_fetch attempts before a parked reference is dropped (with a warning).
+/// A parked reference with no chunk progress for this long asks the relay for its chunks
+/// (at least; a stream slower than this waits three of its own chunk gaps, see `stall_ms`).
+/// ★ Was 30s: one chunk lost on the lossy fanout cost 30–60s per image (user report 2026-11-27).
+pub(super) const CLIP_PARK_STALL_MS: u64 = 5_000;
+/// A clip_fetch with no answer after this long no longer blocks the next one.
+pub(super) const CLIP_FETCH_REPLY_MS: u64 = 30_000;
+/// clip_gone this soon after the reference means "not uploaded yet" (a pre-0.10.3 sender sends the
+/// reference before its chunks), not "evicted": keep waiting.
+pub(super) const CLIP_GONE_GRACE_MS: u64 = 30_000;
+/// clip_fetch attempts without any chunk progress before a parked reference is dropped.
 pub(super) const MAX_CLIP_FETCHES: u8 = 2;
 /// A fetch with no fetch_done after this long is asked again.
 pub(super) const FETCH_REPLY_TIMEOUT_MS: u64 = 30_000;
@@ -55,6 +62,8 @@ pub(super) struct ClipAccum {
     pub(super) parts: Vec<Option<Vec<u8>>>,
     pub(super) have: u32,
     pub(super) last_ms: u64,
+    /// The longest wait between two new chunks so far: the stream's own pace.
+    pub(super) max_gap: u64,
 }
 
 pub(super) struct Parked {
@@ -64,8 +73,17 @@ pub(super) struct Parked {
     /// Last progress (park time, a chunk, or a clip_fetch sent).
     pub(super) since: u64,
     pub(super) fetches: u8,
+    /// When the reference arrived (never reset; `since` is).
+    pub(super) parked_at: u64,
     /// The reference event's cursor: holds the resume cursor back until the image is resolved.
     pub(super) cursor: u64,
+}
+
+/// One entry of the outgoing clip queue: a chunk frame, or the point after an image's last chunk
+/// where its reference event may go out.
+pub(super) enum ClipOut {
+    Chunk(Vec<u8>),
+    Release(String),
 }
 
 #[derive(Default)]
@@ -88,7 +106,9 @@ pub(super) struct Reliable {
     pub(super) cur_cursor: u64,
     /// The last_cursor value the watermark file holds.
     pub(super) saved_cursor: u64,
-    pub(super) clip_out: VecDeque<Vec<u8>>,
+    pub(super) clip_out: VecDeque<ClipOut>,
+    /// Outbox event ids whose image chunks are still queued in clip_out: not sent until released.
+    pub(super) held: HashSet<String>,
     pub(super) clip_out_bytes: usize,
     pub(super) clip_in: HashMap<String, ClipAccum>,
     pub(super) clip_ready: HashMap<String, (Vec<u8>, u64)>,
@@ -269,9 +289,31 @@ pub(super) fn queue_clip_chunks(st: &mut State, png: &[u8]) -> Option<ImageRef> 
     }
     for f in frames {
         st.rel.clip_out_bytes += f.len();
-        st.rel.clip_out.push_back(f);
+        st.rel.clip_out.push_back(ClipOut::Chunk(f));
     }
     Some(ImageRef { id: to_hex(&id), total, len: png.len() as u64, b3: bundle_hash_bytes(png) })
+}
+
+/// ★ The reference event of a chunked image waits until its chunks are handed to the writer
+/// (user report 2026-11-27). Sent first, it started the receiver's wait while the chunks still sat
+/// in this queue; behind a slow uplink the receiver's clip_fetch found nothing at the relay and the
+/// image was dropped. Same link, same order: the relay now holds every chunk before it fans out
+/// the reference.
+pub(super) fn hold_until_chunks_sent(st: &mut State, event_id: &str) {
+    st.rel.held.insert(event_id.to_string());
+    st.rel.clip_out.push_back(ClipOut::Release(event_id.to_string()));
+}
+
+/// Send a released reference event now. Returns true if the writer is gone.
+fn release_event(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<Message>, id: &str) -> bool {
+    st.rel.held.remove(id);
+    let Some(entry) = st.outbox.iter_mut().find(|e| e.0 == id && !e.2) else { return false };
+    match writer_try_send(out_tx, Message::Text(entry.1.clone()), &mut st.writer_stalled_since) {
+        WriterSend::Ok => entry.2 = true,
+        WriterSend::Closed => return true,
+        WriterSend::Full | WriterSend::Refused => {} // no longer held: the resend tick sends it
+    }
+    false
 }
 
 /// Resolve an image reference to its bytes. Ok(Some) = ready (and consumed); Ok(None) = not yet
@@ -296,7 +338,7 @@ pub(super) fn park(st: &mut State, r: &ImageRef, ev: ClipEvent) {
             warn!(id = %old, "too many images waiting for their chunks; dropped the oldest");
         }
     }
-    st.rel.parked.entry(r.id.clone()).or_insert(Parked { ev, syncing, since, fetches: 0, cursor });
+    st.rel.parked.entry(r.id.clone()).or_insert(Parked { ev, syncing, since, fetches: 0, parked_at: now_ms(), cursor });
     debug!(id = %r.id, total = r.total, syncing, "image reference parked until its chunks arrive");
 }
 
@@ -328,7 +370,7 @@ pub(super) fn accept_clip_chunk(
             let Some(oldest) = st.rel.clip_in.iter().min_by_key(|(_, a)| a.last_ms).map(|(k, _)| k.clone()) else { break };
             st.rel.clip_in.remove(&oldest);
         }
-        st.rel.clip_in.insert(id.clone(), ClipAccum { total: h.total, parts: vec![None; h.total as usize], have: 0, last_ms: now });
+        st.rel.clip_in.insert(id.clone(), ClipAccum { total: h.total, parts: vec![None; h.total as usize], have: 0, last_ms: now, max_gap: 0 });
     }
     let acc = st.rel.clip_in.get_mut(&id).expect("inserted above");
     if acc.total != h.total {
@@ -336,10 +378,14 @@ pub(super) fn accept_clip_chunk(
     }
     if acc.parts[h.seq as usize].is_none() {
         acc.parts[h.seq as usize] = Some(pt);
+        if acc.have > 0 {
+            acc.max_gap = acc.max_gap.max(now.saturating_sub(acc.last_ms));
+        }
         acc.have += 1;
         acc.last_ms = now;
         if let Some(p) = st.rel.parked.get_mut(&id) {
             p.since = p.since.max(now); // progress (a duplicate chunk is not)
+            p.fetches = 0; // the budget is for fetches that bring nothing
         }
     }
     if acc.have < acc.total {
@@ -387,10 +433,26 @@ pub(super) fn on_clip_gone(st: &mut State, id: &str) {
     if st.rel.clip_fetch_inflight.as_ref().is_some_and(|(f, _)| f == id) {
         st.rel.clip_fetch_inflight = None;
     }
+    let now = now_ms();
+    if let Some(p) = st.rel.parked.get_mut(id) {
+        if !p.syncing && now.saturating_sub(p.parked_at) < CLIP_GONE_GRACE_MS {
+            p.fetches = p.fetches.saturating_sub(1);
+            p.since = now;
+            debug!(id, "clip_gone soon after the reference: chunks not uploaded yet, asking again later");
+            return;
+        }
+    }
     st.rel.clip_in.remove(id);
     if st.rel.parked.remove(id).is_some() {
         warn!(id, "image chunks are gone from the relay; this image will not arrive");
     }
+}
+
+/// How long a parked reference may see no new chunk before it is fetched: CLIP_PARK_STALL_MS, or
+/// three of the stream's own longest gaps when the link is slower than that.
+fn stall_ms(rel: &Reliable, id: &str) -> u64 {
+    let gap = rel.clip_in.get(id).map_or(0, |a| a.max_gap);
+    CLIP_PARK_STALL_MS.max(gap.saturating_mul(3))
 }
 
 /// Tick work: the fetch request, clip_fetch requests (and parked timeouts), outgoing clip
@@ -423,14 +485,14 @@ pub(super) fn pump_reliable(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<M
     // One clip_fetch outstanding at a time: the relay serves them in order, and a burst of them
     // (a joiner with many parked images) would trip its text-frame rate cut.
     if st.rel.clip_fetch_inflight.as_ref().is_some_and(|(id, sent)| {
-        now.saturating_sub(*sent) >= CLIP_PARK_STALL_MS || !st.rel.parked.contains_key(id)
+        now.saturating_sub(*sent) >= CLIP_FETCH_REPLY_MS || !st.rel.parked.contains_key(id)
     }) {
         st.rel.clip_fetch_inflight = None;
     }
     let mut give_up = Vec::new();
     let mut next: Option<(String, u64)> = None;
     for (id, p) in st.rel.parked.iter() {
-        if now.saturating_sub(p.since) < CLIP_PARK_STALL_MS {
+        if now.saturating_sub(p.since) < stall_ms(&st.rel, id) {
             continue;
         }
         if p.fetches >= MAX_CLIP_FETCHES {
@@ -466,8 +528,21 @@ pub(super) fn pump_reliable(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<M
         }
     }
     let mut budget = CLIP_CHUNKS_PER_TICK;
-    while budget > 0 && out_tx.capacity() > WRITER_QUEUE_RESERVE {
-        let Some(f) = st.rel.clip_out.pop_front() else { break };
+    while out_tx.capacity() > WRITER_QUEUE_RESERVE {
+        let f = match st.rel.clip_out.pop_front() {
+            None => break,
+            Some(ClipOut::Release(id)) => {
+                if release_event(st, out_tx, &id) {
+                    return true;
+                }
+                continue;
+            }
+            Some(ClipOut::Chunk(f)) if budget > 0 => f,
+            Some(chunk) => {
+                st.rel.clip_out.push_front(chunk);
+                break;
+            }
+        };
         let n = f.len();
         match writer_try_send(out_tx, Message::Binary(f.clone()), &mut st.writer_stalled_since) {
             WriterSend::Ok => {
@@ -475,11 +550,11 @@ pub(super) fn pump_reliable(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<M
                 budget -= 1;
             }
             WriterSend::Closed => {
-                st.rel.clip_out.push_front(f);
+                st.rel.clip_out.push_front(ClipOut::Chunk(f));
                 return true;
             }
             WriterSend::Full | WriterSend::Refused => {
-                st.rel.clip_out.push_front(f);
+                st.rel.clip_out.push_front(ClipOut::Chunk(f));
                 break;
             }
         }

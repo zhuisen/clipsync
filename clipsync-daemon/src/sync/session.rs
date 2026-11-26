@@ -629,18 +629,7 @@ pub async fn run(
                     }
                 }
                 _ = resend.tick() => {
-                    let mut dead = false;
-                    // Retry outbox frames not yet sent THIS session (backpressure merely
-                    // defers to the next tick; the relay's Ack retires entries concurrently).
-                    for entry in st.outbox.iter_mut() {
-                        if entry.2 { continue; }
-                        match writer_try_send(&out_tx, Message::Text(entry.1.clone()), &mut st.writer_stalled_since) {
-                            WriterSend::Ok => { entry.2 = true; }
-                            WriterSend::Full => break,
-                            WriterSend::Closed => { dead = true; break; }
-                            WriterSend::Refused => {} // enqueue_stash_del-only outcome
-                        }
-                    }
+                    let mut dead = resend_outbox(&mut st, &out_tx);
                     // Retry stash deletions until the relay's stash_removed echo retires the
                     // tombstone (bounded attempts; enqueue alone is NOT confirmation).
                     while !dead {
@@ -774,9 +763,27 @@ pub async fn run(
     }
 }
 
+/// Retry outbox frames not yet sent THIS session (backpressure merely defers to the next tick;
+/// the relay's Ack retires entries concurrently). An image reference still waiting for its chunks
+/// is skipped: pump_reliable releases it. Returns true when the writer is gone.
+pub(super) fn resend_outbox(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<Message>) -> bool {
+    for entry in st.outbox.iter_mut() {
+        if entry.2 || st.rel.held.contains(&entry.0) {
+            continue;
+        }
+        match writer_try_send(out_tx, Message::Text(entry.1.clone()), &mut st.writer_stalled_since) {
+            WriterSend::Ok => entry.2 = true,
+            WriterSend::Full => break,
+            WriterSend::Closed => return true,
+            WriterSend::Refused => {} // enqueue_stash_del-only outcome
+        }
+    }
+    false
+}
+
 /// Read the clipboard and hand a new local clip to the writer. Returns true when the session
 /// must reconnect (writer gone, or stalled past WRITER_STALL_TIMEOUT).
-fn poll_and_send(
+pub(super) fn poll_and_send(
     st: &mut State,
     clipboard: &dyn Clipboard,
     history: &Option<History>,
@@ -792,6 +799,9 @@ fn poll_and_send(
         warn!(ms, broadcast = frame.is_some(), "slow clipboard poll");
     }
     let Some(frame) = frame else { return false };
+    if st.outbox.back().is_some_and(|e| st.rel.held.contains(&e.0)) {
+        return false; // a chunked image: pump_reliable sends the reference after its chunks
+    }
     // try_send, NEVER .await (watchdog starvation rule). A Full queue is NOT automatically a
     // dead link — a big stash upload is LEGIT backpressure — so the frame stays unsent in the
     // outbox for the resend tick, and only a SUSTAINED stall breaks the session.

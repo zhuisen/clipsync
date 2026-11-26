@@ -142,6 +142,7 @@ pub(super) fn poll_clipboard(
     // is one of the few content-shaped differences that could explain an origin-dependent echo
     // rate. Cheap enough to take unconditionally; a bool is not worth a second read path.
     let had_rtf = snap.rtf.is_some();
+    let mut chunked = false;
     // image takes precedence (a copied image often also carries a tiny text rep)
     let (bundle, fp, hist) = if let (true, Some(png)) = (allow_image, snap.image) {
         if png.len() > MAX_IMAGE_BYTES {
@@ -157,6 +158,7 @@ pub(super) fn poll_clipboard(
         let bundle = match want_clip_chunks(st, png.len()).then(|| queue_clip_chunks(st, &png)).flatten() {
             Some(r) => {
                 info!(id = %r.id, chunks = r.total, bytes = png.len(), "image queued as clip chunks");
+                chunked = true;
                 Bundle::image_ref(&r, now_ms())
             }
             None => Bundle::image_png(&png, now_ms()),
@@ -247,6 +249,11 @@ pub(super) fn poll_clipboard(
             return None;
         }
     };
+    if chunked {
+        if let Some(id) = st.outbox.back().map(|e| e.0.clone()) {
+            hold_until_chunks_sent(st, &id);
+        }
+    }
     st.last_local_copy_at = now_ms(); // protect clipboard from remote overwrites for a grace window
     st.clipboard_local_unsynced = false; // successfully broadcast -> the local content is now synced
     st.set_current(&fp); // the clipboard now holds this; a bounce-back must not re-broadcast

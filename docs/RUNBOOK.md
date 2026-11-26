@@ -1,6 +1,6 @@
 # Clipsync RUNBOOK
 
-> 2026-11-12 · 对应版本 v0.10.2。规则与禁止项的正本是 `CLAUDE.md`；本文只给操作步骤。
+> 2026-11-12 · 对应版本 v0.10.3。规则与禁止项的正本是 `CLAUDE.md`；本文只给操作步骤。
 > 两个运行单元：桌面 app（本机，macOS / Windows / Android）和 relay（VPS，Go 单二进制，纯内存）。
 
 ## 1. 启动与停止

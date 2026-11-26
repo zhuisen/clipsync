@@ -1816,7 +1816,10 @@ fn epoch_mismatch_advances_rx_high() {
 
 fn chunked_image(sender: &mut State, png: &[u8]) -> (ClipEvent, Vec<Vec<u8>>) {
     let r = queue_clip_chunks(sender, png).unwrap();
-    let frames: Vec<Vec<u8>> = sender.rel.clip_out.drain(..).collect();
+    let frames: Vec<Vec<u8>> = sender.rel.clip_out.drain(..).filter_map(|o| match o {
+        ClipOut::Chunk(f) => Some(f),
+        ClipOut::Release(_) => None,
+    }).collect();
     let json = make_event(sender, &Bundle::image_ref(&r, 1)).unwrap();
     match serde_json::from_str::<ClientMsg>(&json).unwrap() {
         ClientMsg::Event { event } => (event, frames),
@@ -2107,6 +2110,114 @@ fn one_clip_fetch_at_a_time() {
     let id = st.rel.clip_fetch_inflight.clone().unwrap().0;
     handle_server(&format!(r#"{{"type":"clip_busy","id":"{id}"}}"#), &mut st, &clip, &history, &None, &None, &None).unwrap();
     assert_eq!(st.rel.parked[&id].fetches, 0, "a busy relay is not a failed attempt");
+}
+
+// ---- user report 2026-11-27: images arrive a minute late (text is fine) ----
+
+/// Everything the writer got, in order: Ok(text) or Err(binary length).
+fn sent_in_order(rx: &mut tokio::sync::mpsc::Receiver<Message>) -> Vec<Result<String, usize>> {
+    let mut v = Vec::new();
+    while let Ok(m) = rx.try_recv() {
+        match m {
+            Message::Text(t) => v.push(Ok(t.to_string())),
+            Message::Binary(b) => v.push(Err(b.len())),
+            _ => {}
+        }
+    }
+    v
+}
+
+fn park_chunked(gk: [u8; 32], w: u32) -> (State, crate::platform::mock::MockClipboard, Option<History>, String, Vec<Vec<u8>>) {
+    let mut sender = test_state(gk, [1u8; 16]);
+    let (ev, frames) = chunked_image(&mut sender, &noisy_png(w, 400));
+    let (mut st, clip, history) = reliable_recv(gk, 1);
+    handle_server(&ev_frame(2, &ev), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    let id = st.rel.parked.keys().next().cloned().expect("parked");
+    (st, clip, history, id, frames)
+}
+
+fn clip_fetches(st: &mut State) -> usize {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(64);
+    pump_reliable(st, &tx);
+    sent_texts(&mut rx).into_iter().filter(|t| t.contains("clip_fetch")).count()
+}
+
+/// ★ The reference event leaves only after every chunk of its image, on reconnect too. Sent
+/// first, it started the receiver's wait while the chunks still sat in our upload queue; on a
+/// slow uplink the receiver's clip_fetch then found nothing at the relay and dropped the image.
+#[test]
+fn image_reference_is_sent_after_its_chunks() {
+    let gk = [27u8; 32];
+    let (mut st, clip, history) = reliable_recv(gk, 1);
+    st.rel.peers_reliable = true;
+    clip.user_copy_image(noisy_png(600, 400));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(64);
+    assert!(!poll_and_send(&mut st, &clip, &history, &None, &tx));
+    assert_eq!(st.outbox.len(), 1, "the event is in the outbox (acked delivery)");
+    assert!(sent_in_order(&mut rx).is_empty(), "nothing may leave before the chunks");
+    for e in st.outbox.iter_mut() {
+        e.2 = false; // a reconnect makes every unacked event eligible again
+    }
+    assert!(!resend_outbox(&mut st, &tx));
+    assert!(sent_in_order(&mut rx).is_empty(), "the resend tick must not jump the chunks either");
+    for _ in 0..8 {
+        assert!(!pump_reliable(&mut st, &tx));
+    }
+    let sent = sent_in_order(&mut rx);
+    let chunks = sent.iter().filter(|m| m.is_err()).count();
+    assert!(chunks >= 3, "fixture must chunk: {sent:?}");
+    let events: Vec<usize> = sent.iter().enumerate().filter(|(_, m)| m.as_ref().is_ok_and(|t| t.contains("\"event\""))).map(|(i, _)| i).collect();
+    assert_eq!(events, vec![chunks], "exactly one event, right after the last chunk: {sent:?}");
+    assert!(!resend_outbox(&mut st, &tx));
+    assert!(sent_in_order(&mut rx).is_empty(), "released once, not resent in the same session");
+}
+
+/// ★ A chunk lost on the lossy fanout is fetched within seconds of the stream going quiet, not 30s.
+#[test]
+fn lost_chunk_is_fetched_within_seconds() {
+    let (mut st, clip, history, id, frames) = park_chunked([28u8; 32], 600);
+    for f in &frames[..frames.len() - 1] {
+        accept_clip_chunk(&mut st, &clip, &history, &None, f); // the last one was dropped
+    }
+    assert_eq!(clip_fetches(&mut st), 0, "the stream just made progress");
+    st.rel.parked.get_mut(&id).unwrap().since = now_ms() - 6_000;
+    assert_eq!(clip_fetches(&mut st), 1, "6s of silence after fast chunks = a lost chunk");
+}
+
+/// ★ Slow-but-progressing chunks are never fetched or given up on (deadline from the last progress,
+/// scaled by the stream's own pace; a fixed short wait would be a hidden bandwidth threshold).
+#[test]
+fn slow_chunk_stream_is_not_fetched_or_dropped() {
+    let (mut st, clip, history, id, frames) = park_chunked([29u8; 32], 600);
+    assert!(frames.len() >= 3);
+    accept_clip_chunk(&mut st, &clip, &history, &None, &frames[0]);
+    st.rel.clip_in.get_mut(&id).unwrap().last_ms -= 8_000; // the link needs 8s per chunk
+    st.rel.parked.get_mut(&id).unwrap().fetches = MAX_CLIP_FETCHES; // spurious fetches already spent
+    accept_clip_chunk(&mut st, &clip, &history, &None, &frames[1]);
+    assert_eq!(st.rel.parked[&id].fetches, 0, "progress restores the fetch budget");
+    st.rel.parked.get_mut(&id).unwrap().since = now_ms() - 9_000;
+    assert_eq!(clip_fetches(&mut st), 0, "9s since the last chunk is normal at 8s per chunk");
+    assert!(st.rel.parked.contains_key(&id));
+    st.rel.parked.get_mut(&id).unwrap().since = now_ms() - 25_000;
+    assert_eq!(clip_fetches(&mut st), 1, "three gaps of silence = stalled");
+}
+
+/// ★ clip_gone right after the reference = an older sender's chunks are not at the relay YET
+/// (it sends the reference first): keep waiting. Only an old reference is really gone.
+#[test]
+fn clip_gone_soon_after_the_reference_keeps_waiting() {
+    let (mut st, clip, history, id, frames) = park_chunked([30u8; 32], 600);
+    handle_server(&format!(r#"{{"type":"clip_gone","id":"{id}"}}"#), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert!(st.rel.parked.contains_key(&id), "too early to give up");
+    for f in &frames {
+        accept_clip_chunk(&mut st, &clip, &history, &None, f);
+    }
+    assert!(clip.current_image().is_some(), "the late chunks still land the image");
+
+    let (mut st, clip, history, id, _) = park_chunked([31u8; 32], 600);
+    st.rel.parked.get_mut(&id).unwrap().parked_at = now_ms() - 31_000;
+    handle_server(&format!(r#"{{"type":"clip_gone","id":"{id}"}}"#), &mut st, &clip, &history, &None, &None, &None).unwrap();
+    assert!(!st.rel.parked.contains_key(&id), "an old reference whose chunks are gone is dropped");
 }
 
 /// ★ Clip + stash chunk pumps together stay under the relay's binary-frame rate cut, or a fast
