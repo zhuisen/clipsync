@@ -1,5 +1,15 @@
 # Clipsync
 
+End-to-end encrypted clipboard sync for macOS, Windows, and Android.
+
+A menu-bar app sends text, images, and shared files through a VPS relay. The relay stores ciphertext only (XChaCha20-Poly1305). Pairing uses SPAKE2.
+
+**Status:** v0.10.3, in daily use. Tauri 2 and a Rust engine. The Android app uses the same engine. Installers are on [Releases](https://github.com/zhuisen/clipsync/releases).
+
+---
+
+## 中文
+
 跨设备端到端加密剪贴板同步 App（macOS + Windows + Android）。菜单栏/托盘常驻、纯 VPS relay、强制 E2EE、文本 + 图片 + 共享文件。
 
 状态：**可用**（最新 **v0.10.3**）。Tauri 2 GUI + Rust 同步引擎，Android 端复用同一个引擎；macOS `.dmg` / Windows NSIS 安装器 + 免安装 zip / Android `.apk` 见 [Releases](https://github.com/zhuisen/clipsync/releases)。
@@ -79,7 +89,7 @@ clipsync/
 ├─ setup-signing.sh             一次性建 macOS 稳定自签证书
 ├─ build_release.sh package.sh demo.sh   P0 时代的旧脚本（windows-gnu 等），现行发版不用
 ├─ clipsync-app/ spike-0/       废弃的早期原型（workspace 已排除，别改）
-└─ README.md DELIVERY.md（版本历史）CLAUDE.md / AGENTS.md / memory.md（agent 指令与现况板）
+└─ README.md DELIVERY.md（版本历史）docs/（架构与运维）
 ```
 
 ## 安装 / 使用
@@ -94,7 +104,7 @@ clipsync/
 
 配置：首启用**配对码**从已有设备导入；或编辑 `config.json`（macOS `~/.config/clipsync/`，Windows `%USERPROFILE%\.config\clipsync\`）。同一 `account` + `group_key` + `relay` 的设备自动互通；设备身份为首启生成并持久化的随机 UUID（`device_uuid` 字段），`device` 名只是花名册显示名——建议各机不同名以便辨认。
 
-「关于」页的检查更新需本机装有 [`gh`](https://cli.github.com/) 并 `gh auth login`（私有仓库用你的现有登录，无需单独 token）；未安装/未登录时降级为浏览器打开 releases 页。
+「关于」页的检查更新需本机装有 [`gh`](https://cli.github.com/) 并 `gh auth login`；未安装或未登录时改为在浏览器打开 releases 页。
 
 ## 从源码构建
 ```bash
@@ -128,14 +138,11 @@ macOS 公证 / Windows 代码签名（首启 Gatekeeper / SmartScreen 提示；m
 
 > 已落地（早期列为未做）：大文件 256KB 分块上传（v0.3.3，**v0.4.0+ 可断点续传**，扛住中途重连）· stash chunk-set TTL + 每账号配额（v0.4.0）· **rustls TLS**（v0.4.2，取代 native-tls，修 Windows 大文件上传）· SPAKE2 短码配对经 relay 撮合（v0.3.0）· 生产 `wss` 反代 · 文件夹上传（v0.5.0）· 下载健壮性（v0.5.1–v0.5.4：同名改名 / 原子写 / 回退保存面板 / 完成后高亮）· D2 界面焕新 + 设备数实时显示（v0.6.0）· **收纳箱单件 100MB + 大件送达修复**（v0.7.0：relay 分片数上限随客户端派生、接收端分片停滞自愈重连补齐、上传死线改按最后进展计时）· **Android 客户端**（v0.8.0，引擎复用、relay 零改动）· **Android 桌面微件**（v0.9.0，Material You 取色）· **Android 剪贴板历史落盘**（v0.9.0，此前重启 app 即丢）。
 
-## 接手入口
+## 从哪里读起
 
-同一台 Mac 上的另一个 agent 会话按这个顺序接手。
-
-- **先读** · `CLAUDE.md`（规则正本）→ `memory.md`（进行中的工作）→ 本文件 → `docs/ARCHITECTURE.md`（当前架构）→ `docs/RUNBOOK.md`（启停、日志、发布、回滚、故障）。
-- **装 / 跑** · 见上面「安装 / 使用」「从源码构建」。
-- **测** · `cargo test`（各 crate 的写法见 `CLAUDE.md`）。
-- **发布** · 步骤见 `docs/RUNBOOK.md`；relay 的部署见上面「relay 部署」。发布和部署是对外动作，用户明确要求时才做。
-- **出故障先看** · `docs/RUNBOOK.md`。
+- 架构：`docs/ARCHITECTURE.md`
+- 构建和排障：`docs/RUNBOOK.md`
+- 版本记录：`DELIVERY.md`
+- 测试：`cargo test --workspace`，relay 用 `go -C clipsync-relay test ./...`
 - **仓库外依赖（只在这台 Mac 上）** · launchd 服务 `com.clipsync.app`（菜单栏 agent）；配置 `~/.config/clipsync/`；自签证书「Clipsync Self-Signed」在钥匙串；relay 在 VPS 上（systemd）。
 - **文档核对** · 改了文档或挪了文件后跑 `~/bin/doc-handoff-check .`，结果必须是 OK。
