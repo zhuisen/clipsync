@@ -126,7 +126,7 @@ async fn main() -> anyhow::Result<()> {
     ));
     let clipboard: Arc<dyn Clipboard> = match clipboard.as_str() {
         "mock" => {
-            let mock = Arc::new(MockClipboard::new());
+            let mock = Arc::new(MockClipboard::from_env());
             if let Some(addr) = control_addr {
                 let c = mock.clone();
                 let tx = cmd_tx.clone();

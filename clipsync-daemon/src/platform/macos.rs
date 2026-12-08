@@ -204,7 +204,17 @@ unsafe fn tiff_to_png(tiff: &[u8]) -> Option<Vec<u8>> {
 impl MacosClipboard {
     /// Snapshot one pasteboard (the general one in production, a private one in tests). The
     /// caller owns the autorelease pool.
-    unsafe fn read_board(&self, pb: Id) -> ClipSnapshot {
+    /// The scope set through the setters (what `snapshot()` uses).
+    fn scope(&self) -> super::ReadScope {
+        use std::sync::atomic::Ordering::Relaxed;
+        super::ReadScope {
+            remote: self.read_remote.load(Relaxed),
+            payload: self.read_payload.load(Relaxed),
+            image: self.read_image.load(Relaxed),
+        }
+    }
+
+    unsafe fn read_board(&self, pb: Id, scope: super::ReadScope) -> ClipSnapshot {
         let cc: isize = msg_send![pb, changeCount];
 
         let types: Id = msg_send![pb, types];
@@ -243,8 +253,8 @@ impl MacosClipboard {
         // Content the engine drops anyway is never read: for a remote item the read itself
         // is the fault (see `read_remote`), for concealed/transient it keeps secrets out of
         // memory. The engine still advances last_change on the flags alone.
-        let read_remote = self.read_remote.load(std::sync::atomic::Ordering::Relaxed);
-        let read_payload = self.read_payload.load(std::sync::atomic::Ordering::Relaxed);
+        let read_remote = scope.remote;
+        let read_payload = scope.payload;
         if concealed || transient || (remote && !read_remote) || !read_payload {
             return ClipSnapshot {
                 remote,
@@ -279,7 +289,7 @@ impl MacosClipboard {
         let t_img = std::time::Instant::now();
         let mut tiff_bytes = 0usize;
         let mut ms_encode = 0u128;
-        let image = if !self.read_image.load(std::sync::atomic::Ordering::Relaxed) {
+        let image = if !scope.image {
             None
         } else {
             data_for(item_with(items, PNG_TYPE), PNG_TYPE).or_else(|| {
@@ -390,17 +400,32 @@ impl Clipboard for MacosClipboard {
     }
 
     fn snapshot(&self) -> ClipSnapshot {
+        self.snapshot_scoped(self.scope())
+    }
+
+    fn snapshot_scoped(&self, scope: super::ReadScope) -> ClipSnapshot {
         unsafe {
             let _pool: Id = msg_send![class!(NSAutoreleasePool), new];
             // None -> read_ok=false, NOT an empty clipboard: the engine must retry rather than
             // record "nothing to sync" and stop advancing.
             let snap = match pasteboard() {
-                Some(pb) => self.read_board(pb),
+                Some(pb) => self.read_board(pb, scope),
                 None => unreadable(),
             };
             let _: () = msg_send![_pool, drain];
             snap
         }
+    }
+
+    /// Measured 2026-11-12..12-08: 59 reads waited the pasteboard's 10 s provider timeout and 7
+    /// waited ~63 s; 5 of those 7 ended in a relay disconnect. Off the session they stall nothing.
+    fn read_off_thread(&self) -> bool {
+        true
+    }
+
+    /// changeCount costs ~1 µs (measured), so 20 checks a second are free.
+    fn poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(50)
     }
 
     fn set_read_remote(&self, on: bool) {
@@ -639,7 +664,7 @@ mod tests {
         // every data read goes through a pasteboard item, never the board itself
         assert!(!body.contains("msg_send![pb, stringForType") && !body.contains("data_for(pb,"), "a read on the board");
         let snap = &prod[prod.find("fn snapshot(&self)").expect("snapshot moved")..];
-        let snap = &snap[..snap.find("fn set_read_remote").expect("set_read_remote moved")];
+        let snap = &snap[..snap.find("fn read_off_thread").expect("read_off_thread moved")];
         assert!(!snap.contains("ForType:") && !snap.contains("data_for("), "snapshot() must read only via read_board");
     }
 
@@ -688,11 +713,11 @@ mod tests {
             {
                 let board = PrivateBoard::new(&[REMOTE_CLIPBOARD_TYPE], "clipsync-remote-probe");
                 let cb = MacosClipboard::new();
-                let off = cb.read_board(board.0);
+                let off = cb.read_board(board.0, cb.scope());
                 assert!(off.remote && off.read_ok);
                 assert!(off.text.is_none() && off.image.is_none() && off.rtf.is_none(), "payload read while forwarding is off");
                 cb.set_read_remote(true);
-                let on = cb.read_board(board.0);
+                let on = cb.read_board(board.0, cb.scope());
                 assert_eq!(on.text.as_deref(), Some("clipsync-remote-probe"));
                 assert_eq!(on.source_app, None, "a UC item's source is not the local frontmost app");
             }
@@ -713,15 +738,15 @@ mod tests {
                     let _: bool = msg_send![board.0, setData: d forType: nsstring(t)];
                 }
                 let cb = MacosClipboard::new();
-                let all = cb.read_board(board.0);
+                let all = cb.read_board(board.0, cb.scope());
                 assert!(all.text.is_some() && all.image.is_some());
                 assert!(all.rtf.is_none(), "RTF requested next to an image");
                 cb.set_read_scope(true, false);
-                let no_img = cb.read_board(board.0);
+                let no_img = cb.read_board(board.0, cb.scope());
                 assert!(no_img.image.is_none(), "image requested while image sync is off");
                 assert!(no_img.text.is_some() && no_img.rtf.is_some());
                 cb.set_read_scope(false, true);
-                let paused = cb.read_board(board.0);
+                let paused = cb.read_board(board.0, cb.scope());
                 assert!(paused.read_ok && paused.text.is_none() && paused.image.is_none() && paused.rtf.is_none(), "payload read while paused");
                 assert_eq!(paused.change_count, all.change_count);
             }
@@ -736,7 +761,7 @@ mod tests {
             let pool: Id = msg_send![class!(NSAutoreleasePool), new];
             for (ty, concealed) in [(CONCEALED_TYPE, true), (TRANSIENT_TYPE, false)] {
                 let board = PrivateBoard::new(&[ty], "secret");
-                let s = MacosClipboard::new().read_board(board.0);
+                let s = { let c = MacosClipboard::new(); c.read_board(board.0, c.scope()) };
                 assert!(s.read_ok && s.text.is_none() && s.our_marker.is_none(), "{ty}: payload read");
                 assert_eq!((s.concealed, s.transient), (concealed, !concealed));
             }
@@ -759,7 +784,7 @@ mod tests {
                 let _: bool = msg_send![board.0, setString: nsstring("second") forType: nsstring(UTF8_TYPE)];
                 let s: Id = msg_send![old, stringForType: nsstring(UTF8_TYPE)];
                 assert_eq!(nsstring_to_string(s), None, "a stale item must not read the new contents");
-                assert_eq!(MacosClipboard::new().read_board(board.0).text.as_deref(), Some("second"));
+                assert_eq!({ let c = MacosClipboard::new(); c.read_board(board.0, c.scope()) }.text.as_deref(), Some("second"));
             }
             let _: () = msg_send![pool, drain];
         }
@@ -772,7 +797,7 @@ mod tests {
             let pool: Id = msg_send![class!(NSAutoreleasePool), new];
             {
                 let board = PrivateBoard::new(&[], "plain");
-                let s = MacosClipboard::new().read_board(board.0);
+                let s = { let c = MacosClipboard::new(); c.read_board(board.0, c.scope()) };
                 assert!(s.read_ok && !s.remote);
                 assert_eq!(s.text.as_deref(), Some("plain"));
             }

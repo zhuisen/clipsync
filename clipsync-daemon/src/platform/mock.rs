@@ -3,7 +3,7 @@
 //! (clears our marker); `write_text` (trait) simulates the daemon applying a
 //! remote clip (sets our marker so the poll loop won't echo it back).
 
-use super::{ClipSnapshot, Clipboard, WriteOutcome};
+use super::{ClipSnapshot, Clipboard, ReadScope, WriteOutcome};
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -23,6 +23,16 @@ struct Inner {
     source_app: Option<String>,
     read_fail: bool, // simulate a transient snapshot read failure (Windows OpenClipboard loss)
     rtf_log: Vec<Option<String>>, // every rtf the engine tried to push via write_rich
+    /// Read off the session thread, like the macOS backend (env CLIPSYNC_MOCK_OFF_THREAD=1).
+    off_thread: bool,
+    /// Each snapshot first sleeps this long: a slow source app (env CLIPSYNC_MOCK_READ_DELAY_MS).
+    read_delay: std::time::Duration,
+    /// change_count cadence (env CLIPSYNC_MOCK_POLL_MS); None = the engine default.
+    poll_interval: Option<std::time::Duration>,
+}
+
+fn env_ms(name: &str) -> Option<std::time::Duration> {
+    std::env::var(name).ok()?.parse::<u64>().ok().map(std::time::Duration::from_millis)
 }
 
 pub struct MockClipboard {
@@ -34,6 +44,25 @@ impl MockClipboard {
         Self {
             inner: Mutex::new(Inner::default()),
         }
+    }
+
+    /// The CLI's mock (`--clipboard mock`): test knobs from the environment, for E2E scripts.
+    pub fn from_env() -> Self {
+        let m = Self::new();
+        {
+            let mut g = m.inner.lock().unwrap();
+            g.off_thread = std::env::var("CLIPSYNC_MOCK_OFF_THREAD").is_ok_and(|v| v == "1");
+            g.read_delay = env_ms("CLIPSYNC_MOCK_READ_DELAY_MS").unwrap_or_default();
+            g.poll_interval = env_ms("CLIPSYNC_MOCK_POLL_MS");
+        }
+        m
+    }
+
+    /// Read off the session thread (as macOS does), each read taking `delay`.
+    pub fn set_off_thread(&self, on: bool, delay: std::time::Duration) {
+        let mut g = self.inner.lock().unwrap();
+        g.off_thread = on;
+        g.read_delay = delay;
     }
 
     /// Simulate a user copying something (external origin, no marker).
@@ -129,6 +158,29 @@ impl Clipboard for MockClipboard {
             remote: g.remote,
             source_app: g.source_app.clone(),
         }
+    }
+
+    /// The delay comes AFTER the capture: a slow read hands back the board as it was when the read
+    /// began, by which time the user may have copied again.
+    fn snapshot_scoped(&self, scope: ReadScope) -> ClipSnapshot {
+        let delay = {
+            let mut g = self.inner.lock().unwrap();
+            g.read_remote = scope.remote;
+            g.read_delay
+        };
+        let snap = self.snapshot();
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        snap
+    }
+
+    fn read_off_thread(&self) -> bool {
+        self.inner.lock().unwrap().off_thread
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        self.inner.lock().unwrap().poll_interval.unwrap_or(std::time::Duration::from_millis(250))
     }
 
     fn set_read_remote(&self, on: bool) {

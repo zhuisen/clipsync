@@ -84,6 +84,11 @@ sleep 1.2
 assert_eq "B->A text sync" "from B 反向同步" "$(ctl 7001 READ)"
 
 echo "== T3: re-copy same text still syncs (no permanent dedup) =="
+# Wait out B's 3s local-copy grace from its T2 copy first. Without it the three copies below span
+# exactly 3.0s, so the last one lands on B inside or just outside that window depending on poll
+# jitter: B files it history-only and the READ shows B's own T2 text (seen 2026-12-08, 1 run in ~11,
+# debug log "history_only because in_grace=true" for all three clips).
+sleep 3.2
 ctl 7001 COPY "dup-text" >/dev/null; sleep 0.9
 ctl 7001 COPY "other-text" >/dev/null; sleep 0.9
 ctl 7001 COPY "dup-text" >/dev/null; sleep 1.2

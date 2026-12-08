@@ -1,7 +1,8 @@
 use super::*;
 use crate::crypto::{self};
 use crate::model::*;
-use crate::platform::{Clipboard, WriteOutcome};
+use crate::platform::{ClipSnapshot, Clipboard, ReadScope, WriteOutcome};
+use std::sync::Arc;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use tracing::{debug, error, info, warn};
@@ -45,12 +46,40 @@ pub(super) fn make_event(st: &mut State, bundle: &Bundle) -> Option<String> {
     Some(frame)
 }
 
+/// The flag values one poll reads under. ★ One sample per poll: the same values decide what the
+/// backend may read (`scope`) and what `poll_finish` drops, so a setting toggled while a read is in
+/// flight cannot send the result down the wrong path. `change` = the OS change count it saw.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PollSample {
+    pub(super) change: i64,
+    pub(super) paused: bool,
+    pub(super) forward_uc: bool,
+    pub(super) allow_image: bool,
+}
+
+impl PollSample {
+    pub(super) fn scope(&self) -> ReadScope {
+        // Paused content is dropped anyway, so it is never read (nor a UC item).
+        ReadScope { remote: self.forward_uc && !self.paused, payload: !self.paused, image: self.allow_image }
+    }
+}
+
+/// Synchronous poll: begin, read, finish on the calling task (tests, and backends that do not read
+/// off-thread).
 pub(super) fn poll_clipboard(
     st: &mut State,
     clip: &dyn Clipboard,
     history: &Option<History>,
     flags: &Option<Flags>,
 ) -> Option<String> {
+    let sample = poll_begin(st, clip, flags)?;
+    let snap = clip.snapshot_scoped(sample.scope());
+    poll_finish(st, snap, None, sample, history, flags)
+}
+
+/// Cheap part of a poll: did the clipboard change, has the change settled, is it not already being
+/// read? Returns the sample to read under, or None.
+pub(super) fn poll_begin(st: &mut State, clip: &dyn Clipboard, flags: &Option<Flags>) -> Option<PollSample> {
     use std::sync::atomic::Ordering;
     // Cheap gate first: change_count() is a bare GetClipboardSequenceNumber /
     // NSPasteboard.changeCount — no OpenClipboard. Only take the full snapshot (which
@@ -62,6 +91,9 @@ pub(super) fn poll_clipboard(
     if os_change == st.last_change {
         st.pending_change = None;
         return None;
+    }
+    if st.read_for == Some(os_change) {
+        return None; // an off-thread read of this very change is in flight
     }
     // Let a new change settle before reading it: the copying app (or a tool rewriting the
     // clipboard right after it) may still be filling the board, and a read in that moment makes
@@ -85,11 +117,84 @@ pub(super) fn poll_clipboard(
     // Paused content is dropped anyway, so it is never read either. A poisoned lock = off.
     let paused = flag(flags, |f| f.paused.load(Ordering::Relaxed), false);
     let forward_uc = flag(flags, |f| f.filters.read().map(|x| x.forward_universal_clipboard).unwrap_or(false), false);
-    clip.set_read_remote(forward_uc && !paused);
     let allow_image = flag(flags, |f| f.image_sync.load(Ordering::Relaxed), true);
-    clip.set_read_scope(!paused, allow_image);
-    let snap = clip.snapshot();
     st.pending_change = None; // read (or failed): the next attempt settles again
+    Some(PollSample { change: os_change, paused, forward_uc, allow_image })
+}
+
+/// Concurrent off-thread reads. A read the source app never answers holds its thread for the
+/// pasteboard's provider timeout (10 s, seen 63 s); a new copy must not queue behind it.
+pub(super) const MAX_READS_IN_FLIGHT: usize = 3;
+
+/// A finished off-thread read. `fp` = image_fp of the image, computed on the reader thread.
+pub(super) struct ReadDone {
+    pub(super) gen: u64,
+    pub(super) sample: PollSample,
+    pub(super) snap: ClipSnapshot,
+    pub(super) fp: Option<String>,
+}
+
+pub(super) type ReadTx = tokio::sync::mpsc::UnboundedSender<ReadDone>;
+
+pub(super) enum ReadStart {
+    Started,
+    /// MAX_READS_IN_FLIGHT reached: the next poll tries again.
+    Busy,
+    /// The thread could not be created: read on the caller instead.
+    Failed,
+}
+
+/// Read the clipboard on its own thread; the result comes back on `tx` as a ReadDone. Only the
+/// newest read counts (see finish_read). Pasteboard writes stay on the session: while a change is
+/// unread, last_change has not moved, so a remote write's CAS fails without touching the board.
+pub(super) fn start_read(st: &mut State, clip: &Arc<dyn Clipboard>, sample: PollSample, tx: &ReadTx) -> ReadStart {
+    if st.reads_in_flight >= MAX_READS_IN_FLIGHT {
+        debug!(in_flight = st.reads_in_flight, "clipboard read deferred: readers busy");
+        return ReadStart::Busy;
+    }
+    let gen = st.read_gen + 1;
+    let (cb, tx, scope) = (clip.clone(), tx.clone(), sample.scope());
+    let spawned = std::thread::Builder::new().name("clipsync-read".into()).spawn(move || {
+        let snap = cb.snapshot_scoped(scope);
+        let fp = snap.image.as_deref().and_then(image_fp);
+        let _ = tx.send(ReadDone { gen, sample, snap, fp });
+    });
+    match spawned {
+        Ok(_) => {
+            st.read_gen = gen;
+            st.reads_in_flight += 1;
+            st.read_for = Some(sample.change);
+            ReadStart::Started
+        }
+        Err(e) => {
+            warn!("clipboard reader thread not started: {e}");
+            ReadStart::Failed
+        }
+    }
+}
+
+/// Take an off-thread result. An older read overtaken by a newer change is dropped: the newer read
+/// covers the board as it is now.
+pub(super) fn finish_read(st: &mut State, done: ReadDone, history: &Option<History>, flags: &Option<Flags>) -> Option<String> {
+    st.reads_in_flight = st.reads_in_flight.saturating_sub(1);
+    if done.gen != st.read_gen {
+        debug!(gen = done.gen, newest = st.read_gen, "clipboard read overtaken by a newer change; dropped");
+        return None;
+    }
+    st.read_for = None;
+    poll_finish(st, done.snap, done.fp, done.sample, history, flags)
+}
+
+/// Everything after the read: consume the change, apply the filters, build and record the clip.
+pub(super) fn poll_finish(
+    st: &mut State,
+    snap: ClipSnapshot,
+    fp_hint: Option<String>,
+    sample: PollSample,
+    history: &Option<History>,
+    flags: &Option<Flags>,
+) -> Option<String> {
+    let PollSample { paused, forward_uc, allow_image, .. } = sample;
     if !snap.read_ok {
         // Transient read failure (couldn't open the OS clipboard — lock contention). Leave
         // last_change UNTOUCHED so the cheap gate lets us retry on the next tick, and do NOT
@@ -152,7 +257,7 @@ pub(super) fn poll_clipboard(
         // Canonical PIXEL fingerprint, not the raw-PNG-byte hash: a remote image we
         // wrote comes back re-encoded (CF_DIB -> PNG) with different bytes, so a byte
         // hash never matches and the clip is re-broadcast forever. See image_fp.
-        let h = image_fp(&png).unwrap_or_else(|| bundle_hash_bytes(&png));
+        let h = fp_hint.or_else(|| image_fp(&png)).unwrap_or_else(|| bundle_hash_bytes(&png));
         // Large image + a protocol-2 room: stream it as clip chunks and send a reference, so no
         // single frame can outlast the relay's ping period on a slow link (P4).
         let bundle = match want_clip_chunks(st, png.len()).then(|| queue_clip_chunks(st, &png)).flatten() {
@@ -414,8 +519,11 @@ pub(super) fn apply_event(
 /// must not replace it ("clipboard theft"); it still lands in history.
 /// A clipboard poll or write at least this slow is logged (sizes and timings only).
 pub(super) const SLOW_STEP_MS: u128 = 100;
-/// How long a new clipboard change must stay unchanged before it is read (see poll_clipboard).
-pub(super) const CLIP_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+/// How long a new clipboard change must stay unchanged before it is read (see poll_begin). An app
+/// writes all its types right after clearing the board, so a short wait covers it. 200 ms (v0.10.3)
+/// merged nothing in the measured data (third-party rewrites came 1.0 s and 1.8 s later) and added
+/// 200 ms to every copy.
+pub(super) const CLIP_SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
 const LOCAL_COPY_PROTECT_MS: u64 = 3_000;
 fn in_grace(st: &State) -> bool {
     st.last_local_copy_at > 0 && now_ms().saturating_sub(st.last_local_copy_at) < LOCAL_COPY_PROTECT_MS

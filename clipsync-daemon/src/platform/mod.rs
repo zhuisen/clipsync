@@ -66,6 +66,18 @@ pub enum WriteOutcome {
     Failed,
 }
 
+/// What the engine will use from one snapshot. A backend may skip what is not wanted, because
+/// asking for a format makes the source app produce it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadScope {
+    /// May read the content of an Apple Universal Clipboard item.
+    pub remote: bool,
+    /// Off = flags and change count only (sync paused).
+    pub payload: bool,
+    /// Off = no image (image sync off).
+    pub image: bool,
+}
+
 pub trait Clipboard: Send + Sync {
     fn change_count(&self) -> i64;
     /// Fires when the OS reports a clipboard change (Windows WM_CLIPBOARDUPDATE). None = the
@@ -81,6 +93,24 @@ pub trait Clipboard: Send + Sync {
     /// count only (sync paused), `image` off = no image (image sync off). A backend may skip
     /// what is not wanted, because asking for a format makes the source app produce it.
     fn set_read_scope(&self, _payload: bool, _image: bool) {}
+    /// One snapshot under an explicit scope. ★ The engine reads only through this, so concurrent
+    /// off-thread reads never share the scope through the setters above. A backend whose state is
+    /// not shared across threads may keep this default.
+    fn snapshot_scoped(&self, scope: ReadScope) -> ClipSnapshot {
+        self.set_read_remote(scope.remote);
+        self.set_read_scope(scope.payload, scope.image);
+        self.snapshot()
+    }
+    /// True = the engine reads this clipboard on a separate thread, so a slow read (a source app
+    /// that renders late or never answers) cannot stall the sync session. The backend must allow
+    /// several snapshots at once.
+    fn read_off_thread(&self) -> bool {
+        false
+    }
+    /// How often the engine checks change_count(). Only clipboard detection uses it.
+    fn poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(250)
+    }
     /// Write text + tag it with our write_token (app-private pasteboard format), but ONLY
     /// if the clipboard's change counter still equals `expected_change` (checked while
     /// holding the clipboard lock). If it differs, the user copied something between our

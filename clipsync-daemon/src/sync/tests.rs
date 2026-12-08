@@ -163,6 +163,9 @@ fn test_state(gk: [u8; 32], id: [u8; 16]) -> State {
         unsynced_from_unknown_since: 0,
         pending_change: None,
         clip_settle: Duration::ZERO,
+        read_gen: 0,
+        read_for: None,
+        reads_in_flight: 0,
         current_content_fp: None,
         incoming_chunks: HashMap::new(),
         completed_chunk_ids: HashMap::new(),
@@ -2152,7 +2155,8 @@ fn image_reference_is_sent_after_its_chunks() {
     st.rel.peers_reliable = true;
     clip.user_copy_image(noisy_png(600, 400));
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(64);
-    assert!(!poll_and_send(&mut st, &clip, &history, &None, &tx));
+    let frame = poll_clipboard(&mut st, &clip, &history, &None);
+    assert!(!send_local_frame(&mut st, frame, &tx));
     assert_eq!(st.outbox.len(), 1, "the event is in the outbox (acked delivery)");
     assert!(sent_in_order(&mut rx).is_empty(), "nothing may leave before the chunks");
     for e in st.outbox.iter_mut() {
@@ -2594,4 +2598,112 @@ fn new_change_is_read_only_after_it_settles() {
     std::thread::sleep(Duration::from_millis(50));
     assert!(poll_clipboard(&mut st, &clip, &None, &None).is_some(), "settled change is broadcast");
     assert_eq!(clip.read_remote_log().len(), 1, "one read for two changes");
+}
+
+fn off_thread_mock(delay_ms: u64) -> (Arc<crate::platform::mock::MockClipboard>, Arc<dyn Clipboard>) {
+    let m = Arc::new(crate::platform::mock::MockClipboard::new());
+    m.set_off_thread(true, Duration::from_millis(delay_ms));
+    let d: Arc<dyn Clipboard> = m.clone();
+    (m, d)
+}
+
+fn recv_done(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ReadDone>) -> ReadDone {
+    let t = std::time::Instant::now();
+    loop {
+        if let Ok(d) = rx.try_recv() {
+            return d;
+        }
+        assert!(t.elapsed() < Duration::from_secs(5), "reader thread never reported");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// ★ A slow read runs on its own thread: starting it costs the session nothing, the same change is
+/// not read twice, and the result lands once through finish_read.
+#[test]
+fn off_thread_read_does_not_block_the_session() {
+    let (mock, clip) = off_thread_mock(400);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut st = test_state([41u8; 32], [1u8; 16]);
+    mock.user_copy("slow source app", false, false);
+    let sample = poll_begin(&mut st, clip.as_ref(), &None).expect("a new change");
+    let t = std::time::Instant::now();
+    assert!(matches!(start_read(&mut st, &clip, sample, &tx), ReadStart::Started));
+    assert!(t.elapsed() < Duration::from_millis(100), "start_read waited for the read");
+    assert!(poll_begin(&mut st, clip.as_ref(), &None).is_none(), "the change in flight is not read again");
+    assert_ne!(st.last_change, mock.change_count(), "unread change keeps the remote-write CAS failing");
+    let frame = finish_read(&mut st, recv_done(&mut rx), &None, &None);
+    assert!(frame.is_some(), "the read result is broadcast");
+    assert_eq!(st.last_change, mock.change_count());
+    assert_eq!((st.reads_in_flight, st.read_for), (0, None));
+}
+
+/// A newer change does not queue behind a stuck read, and only the newest read is broadcast.
+#[test]
+fn newer_change_overtakes_a_stuck_read() {
+    let (mock, clip) = off_thread_mock(300);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut st = test_state([42u8; 32], [1u8; 16]);
+    mock.user_copy("first", false, false);
+    let s1 = poll_begin(&mut st, clip.as_ref(), &None).unwrap();
+    assert!(matches!(start_read(&mut st, &clip, s1, &tx), ReadStart::Started));
+    let t = std::time::Instant::now();
+    while mock.read_remote_log().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(5), "first read never started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    mock.user_copy("second", false, false); // the first read already holds the old board
+    let s2 = poll_begin(&mut st, clip.as_ref(), &None).expect("a newer change is read at once");
+    assert!(matches!(start_read(&mut st, &clip, s2, &tx), ReadStart::Started));
+    let a = finish_read(&mut st, recv_done(&mut rx), &None, &None);
+    let b = finish_read(&mut st, recv_done(&mut rx), &None, &None);
+    assert_eq!(a.is_some() as u8 + b.is_some() as u8, 1, "exactly one broadcast for two changes");
+    assert_eq!(st.last_change, mock.change_count());
+    assert_eq!(st.reads_in_flight, 0);
+}
+
+/// Reader threads are capped: a source app that never answers cannot pile up threads.
+#[test]
+fn reader_threads_are_capped() {
+    let (mock, clip) = off_thread_mock(300);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut st = test_state([43u8; 32], [1u8; 16]);
+    for i in 0..MAX_READS_IN_FLIGHT {
+        mock.user_copy(&format!("copy {i}"), false, false);
+        let s = poll_begin(&mut st, clip.as_ref(), &None).unwrap();
+        assert!(matches!(start_read(&mut st, &clip, s, &tx), ReadStart::Started));
+    }
+    mock.user_copy("one more", false, false);
+    let s = poll_begin(&mut st, clip.as_ref(), &None).unwrap();
+    assert!(matches!(start_read(&mut st, &clip, s, &tx), ReadStart::Busy), "cap not enforced");
+    for _ in 0..MAX_READS_IN_FLIGHT {
+        finish_read(&mut st, recv_done(&mut rx), &None, &None);
+    }
+    assert_eq!(st.reads_in_flight, 0);
+    // The deferred change is never lost: either the newest read already saw it, or the next poll
+    // reads it.
+    if let Some(s) = poll_begin(&mut st, clip.as_ref(), &None) {
+        assert!(matches!(start_read(&mut st, &clip, s, &tx), ReadStart::Started));
+        assert!(finish_read(&mut st, recv_done(&mut rx), &None, &None).is_some(), "retried and broadcast");
+    }
+    assert_eq!(st.last_change, mock.change_count(), "the deferred change was consumed");
+}
+
+/// ★ While a local change is being read, a remote clip must not replace it: the write's CAS on
+/// last_change fails without touching the clipboard, and the clip goes to history.
+#[test]
+fn remote_clip_during_a_read_never_overwrites_the_unread_copy() {
+    let gk = [44u8; 32];
+    let (mock, clip) = off_thread_mock(300);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    let mut sender = test_state(gk, [2u8; 16]);
+    let mut st = test_state(gk, [1u8; 16]);
+    mock.user_copy("my fresh copy", false, false);
+    let s = poll_begin(&mut st, clip.as_ref(), &None).unwrap();
+    assert!(matches!(start_read(&mut st, &clip, s, &tx), ReadStart::Started));
+    apply_event(&mut st, mock.as_ref(), &history, &None, clip_event(&mut sender, "remote clip")).unwrap();
+    assert_eq!(mock.current().as_deref(), Some("my fresh copy"), "remote clip overwrote an unread local copy");
+    assert!(history.as_ref().unwrap().lock().unwrap().iter().any(|h| h.text.as_deref() == Some("remote clip")), "kept in history");
+    assert!(finish_read(&mut st, recv_done(&mut rx), &history, &None).is_some(), "the local copy is still broadcast");
 }

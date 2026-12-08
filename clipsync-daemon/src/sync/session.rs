@@ -74,6 +74,11 @@ pub(super) struct State {
     pub(super) pending_change: Option<(i64, std::time::Instant)>,
     /// Settle time before a new change is read. Zero = read at once (tests).
     pub(super) clip_settle: Duration,
+    /// Off-thread reads (see clipboard_io::start_read): generation of the newest read, the OS
+    /// change it was started for (None once taken), and how many reader threads are still running.
+    pub(super) read_gen: u64,
+    pub(super) read_for: Option<i64>,
+    pub(super) reads_in_flight: usize,
     /// Canonical fingerprint (pixel-level for images, canonical text hash for text) of the
     /// content we last put on / observed on the live clipboard, plus the timestamp we did so.
     /// The loop guard: a freshly-observed clip whose fingerprint equals this WITHIN
@@ -287,9 +292,7 @@ pub(super) struct GuardMiss {
 /// `last_change` to [`UNKNOWN_CHANGE`], so the first poll re-reads the clipboard and resolves
 /// the unknown by observation instead of waiting for the 20 s expiry.
 pub(super) fn initial_unsynced(clip: &dyn Clipboard) -> StartupClip {
-    clip.set_read_remote(false);
-    clip.set_read_scope(true, true);
-    let snap = clip.snapshot();
+    let snap = clip.snapshot_scoped(crate::platform::ReadScope { remote: false, payload: true, image: true });
     let protect = !snap.read_ok
         || snap.text.is_some()
         || snap.image.is_some()
@@ -365,6 +368,9 @@ pub async fn run(
         unsynced_from_unknown_since: if startup.read_ok { 0 } else { now_ms() },
         pending_change: None,
         clip_settle: CLIP_SETTLE,
+        read_gen: 0,
+        read_for: None,
+        reads_in_flight: 0,
         last_local_copy_at: 0,
         syncing: false,
         current_content_fp: None,
@@ -400,6 +406,10 @@ pub async fn run(
     }
     let mut config = config;
     let change_notifier = clipboard.change_notifier();
+    // Off-thread clipboard reads report back here. Created once: a read still running when a
+    // session drops lands in the next one.
+    let off_thread = clipboard.read_off_thread();
+    let (read_tx, mut read_rx) = tokio::sync::mpsc::unbounded_channel::<ReadDone>();
     let mut cmd_rx = cmd_rx;
     let wm_path = config.watermark_path.clone();
     // Outer reconnect loop. A clipboard daemon MUST survive transient WS drops
@@ -503,6 +513,10 @@ pub async fn run(
         let mut poll = tokio::time::interval(Duration::from_millis(250));
         // A slow tick (a big image read) must not be followed by a burst of catch-up ticks.
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Clipboard change detection has its own cadence: the 250 ms tick above also paces the
+        // chunk pumps (relay rate limit), so it must not speed up with it.
+        let mut clip_poll = tokio::time::interval(clipboard.poll_interval());
+        clip_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ping = tokio::time::interval(Duration::from_secs(15));
         let session_start = now_ms();
         st.last_rx = std::time::Instant::now();
@@ -599,19 +613,33 @@ pub async fn run(
                             "clipboard producer heartbeat"
                         );
                     }
-                    if poll_and_send(&mut st, clipboard.as_ref(), &history, &flags, &out_tx) {
+                }
+                _ = clip_poll.tick() => {
+                    if poll_and_send(&mut st, &clipboard, off_thread, &read_tx, &history, &flags, &out_tx) {
                         break;
                     }
                 }
                 // A change waiting to settle is read the moment the settle time ends.
                 _ = async { match settle_at { Some(t) => tokio::time::sleep_until(t).await, None => std::future::pending().await } } => {
-                    if poll_and_send(&mut st, clipboard.as_ref(), &history, &flags, &out_tx) {
+                    if poll_and_send(&mut st, &clipboard, off_thread, &read_tx, &history, &flags, &out_tx) {
                         break;
                     }
                 }
-                // Windows: WM_CLIPBOARDUPDATE wakes us at once instead of at the next 250ms tick.
+                // Windows: WM_CLIPBOARDUPDATE wakes us at once instead of at the next poll tick.
                 _ = async { match &change_notifier { Some(n) => n.notified().await, None => std::future::pending().await } } => {
-                    if poll_and_send(&mut st, clipboard.as_ref(), &history, &flags, &out_tx) {
+                    if poll_and_send(&mut st, &clipboard, off_thread, &read_tx, &history, &flags, &out_tx) {
+                        break;
+                    }
+                }
+                // An off-thread clipboard read finished.
+                Some(done) = read_rx.recv() => {
+                    let t = std::time::Instant::now();
+                    let frame = finish_read(&mut st, done, &history, &flags);
+                    let ms = t.elapsed().as_millis();
+                    if ms >= SLOW_STEP_MS {
+                        warn!(ms, broadcast = frame.is_some(), "slow clipboard poll");
+                    }
+                    if send_local_frame(&mut st, frame, &out_tx) {
                         break;
                     }
                 }
@@ -785,19 +813,39 @@ pub(super) fn resend_outbox(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<M
 /// must reconnect (writer gone, or stalled past WRITER_STALL_TIMEOUT).
 pub(super) fn poll_and_send(
     st: &mut State,
-    clipboard: &dyn Clipboard,
+    clipboard: &Arc<dyn Clipboard>,
+    off_thread: bool,
+    read_tx: &ReadTx,
     history: &Option<History>,
     flags: &Option<Flags>,
     out_tx: &tokio::sync::mpsc::Sender<Message>,
 ) -> bool {
-    // Whole poll = read + fingerprint + encrypt/chunk; it runs on the session task, so a slow
-    // one also delays incoming frames. The platform logs the read part on its own.
+    // Whole poll on the session task. Off-thread backends spend only the cheap gate here; the read
+    // returns through finish_read. The platform logs slow reads on its own.
     let t_poll = std::time::Instant::now();
-    let frame = poll_clipboard(st, clipboard, history, flags);
+    let frame = if off_thread {
+        match poll_begin(st, clipboard.as_ref(), flags) {
+            None => None,
+            Some(sample) => match start_read(st, clipboard, sample, read_tx) {
+                ReadStart::Started | ReadStart::Busy => None,
+                ReadStart::Failed => {
+                    let snap = clipboard.snapshot_scoped(sample.scope());
+                    poll_finish(st, snap, None, sample, history, flags)
+                }
+            },
+        }
+    } else {
+        poll_clipboard(st, clipboard.as_ref(), history, flags)
+    };
     let ms = t_poll.elapsed().as_millis();
     if ms >= SLOW_STEP_MS {
         warn!(ms, broadcast = frame.is_some(), "slow clipboard poll");
     }
+    send_local_frame(st, frame, out_tx)
+}
+
+/// Hand a new local clip frame to the writer. Returns true when the session must reconnect.
+pub(super) fn send_local_frame(st: &mut State, frame: Option<String>, out_tx: &tokio::sync::mpsc::Sender<Message>) -> bool {
     let Some(frame) = frame else { return false };
     if st.outbox.back().is_some_and(|e| st.rel.held.contains(&e.0)) {
         return false; // a chunked image: pump_reliable sends the reference after its chunks
