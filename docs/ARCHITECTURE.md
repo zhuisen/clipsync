@@ -1,6 +1,6 @@
 # Clipsync 架构
 
-> 当前状态文档（v0.10.3）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
+> 当前状态文档（v0.10.4）。描述运行时形态、同步/加密模型、平台抽象与部署拓扑。
 > 设计/研究的历史记录见 `docs/` 下其它时点性文件（`architecture_decision_3way_*` 等）。
 
 ## 总体形态
@@ -68,9 +68,10 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 - **传输**：`tokio-tungstenite`，`MaybeTlsStream`（`ws://` 或 `wss://` 皆可）。TLS 走 **rustls**（`ring` provider，`rustls-tls-native-roots` + `rustls-tls-webpki-roots` 双根）——v0.4.2 从 native-tls 换过来：native-tls 在 Windows 是 SChannel、macOS 是 Secure Transport，两套栈的大写入/缓冲行为不同，Windows 上传大文件因此失败；纯 Rust 的 rustls 两平台行为一致。`ring` 是刻意选择（`aws-lc-rs` 的 C/NASM 构建会破 cargo-xwin 交叉编译），进程启动时显式 `install_crypto_provider()`。带退避重连。
 - **消息**（节选）：上行 `hello` / `event`（带 cursor）/ stash 增删 / `ping`；下行 `Devices` / `Event` / `Ack` / `SyncBegin` / `SyncComplete` / `StashItem` / `StashSnapshot` / `StashRemoved` / `Pong` / `Error`。
 - ★ **可靠投递（v0.10，协议 2）**：relay 给每个账号保留一个**有界事件环**（256 条 / 32MiB / 24h，最新一条无论多大都保留），取代原来只存一条的 `lastClip`。游标从 `UnixMilli<<10` 起算，relay 重启后仍单调递增（修掉了「重启后游标归零、客户端游标反而更大、最新一条被静默跳过」）。客户端把游标持久化在 `watermark.json`，hello 带 `proto:2` + `last_cursor`，join 时 relay 补发环里更新的事件。会话中客户端维护 `rx_high`：游标跳号，或 `pong.head > rx_high`，就发 `fetch{after}`（5s 内最多一次）；已滚出环的范围 relay 回 `error{gap}`。★ **epoch 不匹配被拒的事件也算已消费**（推进 `rx_high`），否则轮换密钥后会无限 fetch；AEAD 解密失败同理不会卡住缺口检测。重放在独立 goroutine 里跑，relay 先开始读上行再重放。proto 0/1 客户端的时序与 v0.9.6 完全一致（只拿最新一条）。
-- **大图分片 `clip_chunk`（v0.10）**：超过 256KiB 的剪贴板图片走二进制帧 version 3（AAD 类型 0x04），引用事件 `image/png-ref` **排在自己全部分片之后**才交给写队列（v0.10.3；断线重连的补发也守这个顺序），所以 relay 收到引用时已存好全部分片。relay 把分片存在 `clipSets`（每账号 8 组 / 48MiB / 闲置 24h），**join 时绝不推送**，只在收到 `clip_fetch{id}` 时可靠补发；接收端收到引用后，分片静默 5s（链路慢时取这张图分片间隔的 3 倍，二者取大）就 `clip_fetch`；有新分片就重置补发次数，连续 2 次补发都没进展才丢弃并告警；引用到达 30s 内收到 `clip_gone` 视为发送端（v0.10.2 及更早，先发引用）还没传完，继续等。v0.10.2 前是固定 30s 静默，一片丢失就让图片晚到 30–60s（2026-11-27 用户报告）。只有名册里所有设备都是 proto ≥ 2 时才走分片，否则退回单帧（混跑期间仍互通）。
+- **大图分片 `clip_chunk`（v0.10）**：超过 256KiB 的剪贴板图片走二进制帧 version 3（AAD 类型 0x04），引用事件 `image/png-ref` **排在自己全部分片之后**才交给写队列（v0.10.3；断线重连的补发也守这个顺序），所以 relay 收到引用时已存好全部分片。入队后立即发首批，与 250ms tick 共用一份额度（`clip_budget`，v0.10.4），不会超过 relay 的二进制帧速率上限。relay 把分片存在 `clipSets`（每账号 8 组 / 48MiB / 闲置 24h），**join 时绝不推送**，只在收到 `clip_fetch{id}` 时可靠补发；接收端收到引用后，分片静默 5s（链路慢时取这张图分片间隔的 3 倍，二者取大）就 `clip_fetch`；有新分片就重置补发次数，连续 2 次补发都没进展才丢弃并告警；引用到达 30s 内收到 `clip_gone` 视为发送端（v0.10.2 及更早，先发引用）还没传完，继续等。v0.10.2 前是固定 30s 静默，一片丢失就让图片晚到 30–60s（2026-11-27 用户报告）。只有名册里所有设备都是 proto ≥ 2 时才走分片，否则退回单帧（混跑期间仍互通）。
 - **冲突解决**：HLC（混合逻辑时钟，抗时钟回拨）+ LWW 全序 `(wall, logical, origin)`。
 - **防回环**（v0.2.9 重构，取代旧 write-token+3s LRU）：
+  - ★ 图片的回环判断必须排在 `queue_clip_chunks` 之前，否则被判回环的图照样上传分片（15 天 63 组、42MB）。闸 `bounced_image_queues_no_chunks`。
   - **像素级指纹 `image_fp`**：图片按解码后 RGB 像素（忽略 α）哈希，对 PNG↔CF_DIB 重编码不变——旧的原始 PNG 字节哈希在 Windows round-trip 后必失配，是图片无限回环的根因。
   - **`current_content_fp`（5s 窗）**：一份"剪贴板当前逻辑内容"的指纹+时间戳；新观测内容若在窗内等于它即判为 bounce-back 不再广播；单值非集合故 X→Y→X 仍广播，时间窗非永久故过窗再复制同内容仍同步（spec 要求）。在 apply 时无条件登记（不管写成败），覆盖同机第二实例。
   - **`WriteOutcome` 三态**（`Written(seq)` / `Abandoned` / `Failed`）：写剪贴板返回真实成败 + 写后序列号（持锁期读，收紧 TOCTOU）；写成或被抢先（`Abandoned`）都登记 `current_content_fp`（覆盖同机第二实例），`Failed` 不登记、绝不谎报 current。
@@ -94,7 +95,7 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 ## Tauri app 层（`clipsync-tauri`）
 
 - **内嵌引擎**：`std::thread::spawn` 内跑 `sync::run()`；与 Tauri 命令通过 `Arc<Mutex<History/Stash/Flags/Devices>>` + `mpsc` 命令通道（`EngineCmd`）共享状态。
-- **命令**（v0.10 新增 `paste_item` / `search_history` / `remove_device` / `download_update`；其余如下，`invoke_handler` 全量）：`get_state` / `get_revision`（版本号门控轮询）· `copy_item` / `copy_item_plain` / `copy_secret_text` / `get_clip_image` · `toggle_pin` · `clear_history` · `add_stash`（系统文件选择框；返回 `{added, too_big}`，两者都为 0 = 用户取消；大小先按磁盘元数据判断，超限不读入内存）/ `add_stash_path` / **`add_stash_folder`** / `download_stash` / `delete_stash` · `get_config` / `set_config`（`merge_save` 浅合并）· `set_panel_mode` · **`open_settings`**（**必须 async**——非 async 的建窗命令会死锁 Windows 的 WebView2 消息泵）· `set_always_on_top` · `set_hotkey` / `suspend_hotkey` · `generate_pair_code` / `import_pair_code` / **`pair_host_start`** / **`pair_guest_join`**（SPAKE2 短码配对）· `app_version` · `check_update`（spawn_blocking 调本机 `gh`）· `open_url` · `restart_app`。
+- **命令**（v0.10 新增 `paste_item` / `search_history` / `remove_device` / `download_update`；其余如下，`invoke_handler` 全量）：`get_state` / `get_revision`（版本号门控刷新：引擎经 `sync::ui_changed()` 触发 `state-changed` 事件，2s 轮询只兜底，v0.10.4）· `copy_item` / `copy_item_plain` / `copy_secret_text` / `get_clip_image` · `toggle_pin` · `clear_history` · `add_stash`（系统文件选择框；返回 `{added, too_big}`，两者都为 0 = 用户取消；大小先按磁盘元数据判断，超限不读入内存）/ `add_stash_path` / **`add_stash_folder`** / `download_stash` / `delete_stash` · `get_config` / `set_config`（`merge_save` 浅合并）· `set_panel_mode` · **`open_settings`**（**必须 async**——非 async 的建窗命令会死锁 Windows 的 WebView2 消息泵）· `set_always_on_top` · `set_hotkey` / `suspend_hotkey` · `generate_pair_code` / `import_pair_code` / **`pair_host_start`** / **`pair_guest_join`**（SPAKE2 短码配对）· `app_version` · `check_update`（spawn_blocking 调本机 `gh`）· `open_url` · `restart_app`。
 - **托盘/窗口**：macOS `ActivationPolicy::Accessory`（无 Dock），单色 template 托盘图标三态（idle/active/未读红点，仅远端触发），popover 失焦自动收起（置顶时抑制，拖拽进收纳箱期间由 NSEvent 全局 mouse monitor 抑制）；窗口 `transparent:true`（macOS vibrancy 需要），**Windows 画不透明背景**（`html.win`，避黑边 + 去 acrylic 修缩放卡顿）。
 - **窗口装饰真值（两平台不同，改 chrome 前必看）**：
   | 窗口 | 尺寸 | macOS | Windows |
@@ -104,6 +105,8 @@ sync::run(eng: EngineConfig, cb: Arc<dyn Clipboard>,
 
   因此 **Windows 不在 app 内自绘窗口控制钮、也不重复画品牌头**（原生标题栏已提供）；macOS 两者都必须有（主窗隐藏标题、设置窗无边框，没有别处显示）。前端用 `html.win` 门控这些差异，但**判断依据是「该窗口在该平台是否真无边框」而非平台本身**。
 - **前端**：单页（`index.html` / `app.js` / `style.css`，静态无构建），**D2 霓虹描边**设计语言（深色玻璃面板 + 品牌蓝 `#0a84ff` 描边/辉光，v0.6.0 起取代早期 Frost 青色）。三个视图：**主窗口**（左导航栏：全部/置顶/按类型/按设备 + 列表 + 底部快捷键状态栏，状态胶囊显示「已同步 · N 台设备」）、**独立设置窗**（左侧 6 分区侧栏：同步/设备/存储/外观/配对/关于；两平台都是独立窗口，Windows 早期的就地覆盖层已废）、**菜单栏 popover**（仅 macOS，搜索优先 + ⚙︎ 快速设置）。设备名册每 2s 由 `get_config` 刷新（`get_state` 不含 devices），主窗口与 popover 也刷，否则计数会冻在启动值。
+  - **列表增量更新**（v0.10.4）：`app.js` `syncRows` 按条目键只增删改变化的行，200 行列表新增一条由 8–12ms 降到 1–2ms；闸 `tests/frontend_rows.py`（结果必须等于整页重建）。
+  - **120Hz**（v0.10.4，macOS）：WKWebView 默认把渲染限制在约 60fps，`lift_webview_fps_cap` 用 WebKit 私有开关解除；每一步先探测，开关不存在就保持 60fps，日志记 `webview 60 fps cap … lifted=`。
 
 ## Android app 层（`clipsync-android` + `clipsync-jni`）
 
@@ -119,6 +122,8 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 
 - 引擎要写 → `PendingWrite` 进 mailbox → Kotlin 侧 400ms 泵调 `nativeTakePendingWrite()` 取走、落到真剪贴板、再 `nativeConfirmWrite(marker)` 回执。
 - Kotlin 侧读到剪贴板 → `nativePushClipboard(text, marker, read_ok)` 投进 mailbox → 引擎下次 `snapshot()` 看到。
+
+★ **剪贴板声明了格式却不给数据（`unanswered`，v0.10.4）= 读取失败**：`last_change` 不推进，1s、3s 后各重读一次，仍没有就放弃并在面板提示。空字符串和零字节算有回答，不重读。此前这类复制被当成「没有可同步内容」静默丢掉（15 天 53 次）。
 
 ★ **macOS 侧也会返回 `read_ok: false`**（v0.9.2 起）：`generalPasteboard` 可能为 nil（pasteboard server 不响应），而 Objective-C 给 nil 发消息返回 0——旧代码于是让 `change_count()` 恒为 0 且仍报 `read_ok: true`，引擎记下 `last_change = 0` 后便宜闸永久闭合：**设备在线、零广播、零日志**。现在 nil 时 `change_count()` 返回**永不重复**的探针值（强制每 tick 真取快照），快照诚实报 `read_ok: false`，`last_change` 不被污染，server 恢复即自愈；四条写入路径同样返回 `Failed` 而不是假装写成功。
 
@@ -199,7 +204,7 @@ Android 10（API 29）起**后台应用读不到剪贴板**：`getPrimaryClip()`
 ## 数据流（一次复制同步）
 
 ```
-复制 → poll_clipboard(change_count 闸 → 新变化静置 200ms 再读，只读引擎会用的格式) → Bundle(text/png/rtf)
+复制 → poll_begin(change_count 闸，macOS 每 50ms 一次 → 新变化静置 50ms) → 读取(只读引擎会用的格式；macOS 在独立线程，最多 3 个，只认最新一次) → poll_finish → Bundle(text/png/rtf)
    → 加密(XChaCha20) + HLC 时间戳 + event_id → WS 上行 relay
    → relay 广播同 account 其它设备（含发送者，relay 不解密）
    → 对端 apply_event: LWW 比较（输家进 history 不写剪贴板）→ write_rich 写本地剪贴板

@@ -4,7 +4,7 @@ End-to-end encrypted clipboard sync for macOS, Windows, and Android.
 
 A menu-bar app sends text, images, and shared files through a VPS relay. The relay stores ciphertext only (XChaCha20-Poly1305). Pairing uses SPAKE2.
 
-**Status:** v0.10.3, in daily use. Tauri 2 and a Rust engine. The Android app uses the same engine. Installers are on [Releases](https://github.com/zhuisen/clipsync/releases).
+**Status:** v0.10.4, in daily use. Tauri 2 and a Rust engine. The Android app uses the same engine. Installers are on [Releases](https://github.com/zhuisen/clipsync/releases).
 
 ---
 
@@ -12,7 +12,7 @@ A menu-bar app sends text, images, and shared files through a VPS relay. The rel
 
 跨设备端到端加密剪贴板同步 App（macOS + Windows + Android）。菜单栏/托盘常驻、纯 VPS relay、强制 E2EE、文本 + 图片 + 共享文件。
 
-状态：**可用**（最新 **v0.10.3**）。Tauri 2 GUI + Rust 同步引擎，Android 端复用同一个引擎；macOS `.dmg` / Windows NSIS 安装器 + 免安装 zip / Android `.apk` 见 [Releases](https://github.com/zhuisen/clipsync/releases)。
+状态：**可用**（最新 **v0.10.4**）。Tauri 2 GUI + Rust 同步引擎，Android 端复用同一个引擎；macOS `.dmg` / Windows NSIS 安装器 + 免安装 zip / Android `.apk` 见 [Releases](https://github.com/zhuisen/clipsync/releases)。
 
 ## 功能
 - **剪贴板历史**：文本 + 图片；置顶（豁免保留上限 + 自动清理）、搜索、移到顶去重、重启持久化、RTF 富文本保留、键盘导航（↑↓ 选择 / Enter 复制 / Shift+Enter 纯文本 / ⌘·Ctrl+1–9 / Esc 收起）。
@@ -20,6 +20,7 @@ A menu-bar app sends text, images, and shared files through a VPS relay. The rel
 - **多设备 E2EE 同步**：XChaCha20-Poly1305 + HKDF 子密钥；HLC 末位写入冲突解决 + 3s 本地复制保护（防抢占）；relay 只见密文（content-confidential）。
 - **可靠投递**（v0.10）：relay 为每个账号保留有界事件环，客户端记住游标，发现缺口就补取；relay 重启后不再跳过最新一条。超过 256KiB 的剪贴板图片分片传输，慢链路不再反复断线重传；分片传完才发引用，丢了一片几秒内补齐（v0.10.3，此前要等 30–60 秒）。
 - **无感接收**（v0.10.1）：本机没同步出去的内容（启动时的剪贴板、密码、被过滤的、Finder 文件等）只保护 60 秒，之后远端复制自动落进剪贴板；启动时剪贴板里的内容先存进历史。断线重连后，错过的最新一条直接写进剪贴板（断线期间本机复制过、或有受保护内容时只进历史）。
+- **不卡顿、不静默丢失**（v0.10.4，macOS）：读剪贴板放在独立线程，来源应用迟迟不给内容时同步照常进行；读不到内容会自动重试两次，仍失败就在面板提示重新复制。面板按显示器刷新率渲染（120Hz 屏即 120 帧）。
 - **历史与搜索**（v0.10）：历史存 SQLite（`history.db`，0600），支持全文搜索（含中文）和图片文字识别（OCR：macOS Vision / Windows 系统 OCR）；保留天数 1 / 7 / 30 / 90 / 不限，置顶不清理。
 - **密钥进系统钥匙串**（v0.10，桌面端）：token 和 group key 存 macOS Keychain / Windows 凭据管理器，`config.json` 只留句柄。
 - **自动粘贴**（v0.10，可选）：在面板里选中条目后自动粘贴回原来的应用（macOS 需「辅助功能」权限）；只在确实写进剪贴板后才发粘贴键。
@@ -82,7 +83,7 @@ clipsync/
 ├─ clipsync-android/            Kotlin app + build.sh（cargo-ndk 编 .so → gradle）
 │  └─ app/src/main/java/…       SyncService（前台服务）· MainActivity · Sections（设置）· ClipboardIo · ClipWidget
 │                               · ConfigStore · ShareReceiverActivity · PushActivity · PushTileService · StashIo …
-├─ tests/                       E2E：e2e_local · e2e_reliable · reconnect · large_stash · macos_smoke · config_flags
+├─ tests/                       E2E：e2e_local · e2e_reliable · reconnect · large_stash · macos_smoke · config_flags；前端：frontend_rows.py
 ├─ docs/                        ARCHITECTURE.md（随版本同步的现状）+ 带日期的评审 / 研究 / 计划记录
 ├─ build_macos_app.sh           macOS .app + .dmg（会结束旧进程、覆盖安装并重启 app）
 ├─ build_windows_installer.sh   Windows 安装器    build_windows.sh  Windows 便携 zip
@@ -132,7 +133,7 @@ Android 构建需要 NDK：`export ANDROID_NDK_HOME=~/Library/Android/sdk/ndk/<�
 ★ 端点域名**刻意不与 IP 绑定**：早期用的 `clip.<ip-dashed>.sslip.io` 把 IP 编进域名，换机器就得改每一台设备的配置。现在换机器只改 DNS。
 
 ## 已知边界 / 未做
-macOS 公证 / Windows 代码签名（首启 Gatekeeper / SmartScreen 提示；macOS 本地稳定自签已做）· relay 自身不终止 TLS（`wss` 由反代提供，见上节）· OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对（当前短码文本）· 移除设备会换密钥，但 relay 仍凭全局 token 接受被移除的设备连接（只能看密文）· 普通文件粘贴 / 虚拟文件（文件走收纳箱，不走系统剪贴板文件格式）· 引擎无宿主 API（无 stop/reconfigure，状态靠轮询）· 历史库 `history.db` 是明文（权限 0600，未做静态加密）· relay 是单一内存 WS hub，不落盘（tusd / 对象存储没做）。
+macOS 公证 / Windows 代码签名（首启 Gatekeeper / SmartScreen 提示；macOS 本地稳定自签已做）· relay 自身不终止 TLS（`wss` 由反代提供，见上节）· OpenMLS 硬化（当前预共享 GroupKey）· 扫码 QR 配对（当前短码文本）· 移除设备会换密钥，但 relay 仍凭全局 token 接受被移除的设备连接（只能看密文）· 普通文件粘贴 / 虚拟文件（文件走收纳箱，不走系统剪贴板文件格式）· 引擎无宿主 API（无 stop/reconfigure，状态变化靠 `sync::ui_changed()` 通知）· 历史库 `history.db` 是明文（权限 0600，未做静态加密）· relay 是单一内存 WS hub，不落盘（tusd / 对象存储没做）。
 
 **Android 特有边界**：手机→桌面**没有自动发送**（见上，是设计取舍不是缺陷）· 收纳箱只做小件（超过本地内存预算的条目只显示元信息，提示去桌面端下载；**绝不调小引擎的 `MAX_STASH_BYTES`**，那会静默拒收桌面大件）· APK 未走 Play 商店签名分发 · 无全局热键（平台无此概念）。
 
@@ -143,6 +144,6 @@ macOS 公证 / Windows 代码签名（首启 Gatekeeper / SmartScreen 提示；m
 - 架构：`docs/ARCHITECTURE.md`
 - 构建和排障：`docs/RUNBOOK.md`
 - 版本记录：`DELIVERY.md`
-- 测试：`cargo test --workspace`，relay 用 `go -C clipsync-relay test ./...`
+- 测试：`cargo test --workspace`，relay 用 `go -C clipsync-relay test ./...`，前端列表用 `python3 tests/frontend_rows.py`（要 playwright + Chrome）
 - **仓库外依赖（只在这台 Mac 上）** · launchd 服务 `com.clipsync.app`（菜单栏 agent）；配置 `~/.config/clipsync/`；自签证书「Clipsync Self-Signed」在钥匙串；relay 在 VPS 上（systemd）。
 - **文档核对** · 改了文档或挪了文件后跑 `~/bin/doc-handoff-check .`，结果必须是 OK。
