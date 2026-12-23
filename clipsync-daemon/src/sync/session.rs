@@ -79,6 +79,10 @@ pub(super) struct State {
     pub(super) read_gen: u64,
     pub(super) read_for: Option<i64>,
     pub(super) reads_in_flight: usize,
+    /// A change whose read was not answered and is due again (see poll_finish).
+    pub(super) reread: Option<Reread>,
+    /// The last image we broadcast: (fingerprint, when). Only for the repeat diagnostic.
+    pub(super) last_image_sent: Option<(String, u64)>,
     /// Canonical fingerprint (pixel-level for images, canonical text hash for text) of the
     /// content we last put on / observed on the live clipboard, plus the timestamp we did so.
     /// The loop guard: a freshly-observed clip whose fingerprint equals this WITHIN
@@ -371,6 +375,8 @@ pub async fn run(
         read_gen: 0,
         read_for: None,
         reads_in_flight: 0,
+        reread: None,
+        last_image_sent: None,
         last_local_copy_at: 0,
         syncing: false,
         current_content_fp: None,
@@ -848,7 +854,9 @@ pub(super) fn poll_and_send(
 pub(super) fn send_local_frame(st: &mut State, frame: Option<String>, out_tx: &tokio::sync::mpsc::Sender<Message>) -> bool {
     let Some(frame) = frame else { return false };
     if st.outbox.back().is_some_and(|e| st.rel.held.contains(&e.0)) {
-        return false; // a chunked image: pump_reliable sends the reference after its chunks
+        // A chunked image: the reference goes out after its chunks. Start them now, on what is
+        // left of this tick's budget, instead of waiting up to 250 ms for the next tick.
+        return pump_clip_out(st, out_tx);
     }
     // try_send, NEVER .await (watchdog starvation rule). A Full queue is NOT automatically a
     // dead link — a big stash upload is LEGIT backpressure — so the frame stays unsent in the

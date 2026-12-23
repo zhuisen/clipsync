@@ -49,6 +49,7 @@ function setSearch(v, rerender) {
   }, 150);
 }
 let cfg = {};
+let unreadSeen = 0;   // newest unread_copy_at already shown
 let lastState = { history: [], stash: [], device: "" };
 let pinned = false;
 let toolbarTab = null;   // which tab's toolbar is currently mounted
@@ -155,8 +156,43 @@ async function refresh() {
   ensureToolbar();
   renderList(st);
   renderNotes();   // large-window 2-pane browser (no-op when its DOM is hidden)
+  // A copy the source app never delivered was not synced: say so, or it is lost silently.
+  if (st.unread_copy_at > unreadSeen) {
+    unreadSeen = st.unread_copy_at;
+    if (Date.now() - unreadSeen < 600000) toast("有一次复制没有读到内容（来源应用没有响应），没有同步。请再复制一次");
+  }
   return true;
 }
+
+// Bring `box` to `rows` ([key, html] in order) touching only what differs: an unchanged row keeps
+// its element (and its click handlers, hover, armed confirm). One new clip in a 200-row list used
+// to rebuild every row, longer than a 120 Hz frame. `bind(root)` wires the newly built rows.
+// Any other writer of box.innerHTML must go through setPlain, or the row map goes stale.
+function syncRows(box, rows, bind) {
+  const old = box._rows || new Map(), next = new Map(), fresh = [];
+  if (!box._rows) box.textContent = "";
+  for (const [k0, html] of rows) {
+    let k = k0; while (next.has(k)) k += "'";   // legacy rows without a fingerprint can share a key
+    const el = old.get(k);
+    if (el && el._html === html) next.set(k, el);
+    else { next.set(k, null); fresh.push([k, html]); }
+  }
+  if (fresh.length) {
+    const t = document.createElement("template");
+    t.innerHTML = fresh.map((f) => f[1]).join("");
+    const els = Array.from(t.content.children);
+    bind(t.content);
+    fresh.forEach(([k, html], i) => { els[i]._html = html; next.set(k, els[i]); });
+  }
+  for (const [k, el] of old) if (next.get(k) !== el) el.remove();
+  let cur = box.firstElementChild;
+  for (const el of next.values()) {
+    if (el === cur) cur = cur.nextElementSibling;
+    else box.insertBefore(el, cur);
+  }
+  box._rows = next;
+}
+function setPlain(box, html) { box._rows = null; box.innerHTML = html; }
 
 function renderList(st) {
   const list = document.getElementById("list");
@@ -169,9 +205,9 @@ function renderList(st) {
     items.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)); // pinned first (stable sort keeps recency within each group)
     if (items.length === 0) {
       const unconfigured = !cfg.has_token || !cfg.has_group_key;
-      list.innerHTML = unconfigured
+      setPlain(list, unconfigured
         ? emptyHtml("欢迎使用 Clipsync", "先链接你的第一台设备，剪贴板历史就开始跨设备同步了")
-        : emptyHtml("还没有内容", "复制文字或图片，就会同步到这里。");
+        : emptyHtml("还没有内容", "复制文字或图片，就会同步到这里。"));
       if (unconfigured) {
         // 首启引导：未配置时旧文案「复制就会同步」是假的（引擎没起）——CTA 直达配对版块
         const cta = document.createElement("div");
@@ -188,30 +224,31 @@ function renderList(st) {
       if (appEl) appEl.classList.add("aurora");
       return;
     }
-    list.innerHTML = items.map((i) => {
+    syncRows(list, items.map((i) => {
       const badge = i.kind === "img"
         ? `<div class="badge img">${i.image ? `<img src="${esc(i.image)}"/>` : ""}</div>`
         : `<div class="badge ${i.kind}">${i.kind.toUpperCase()}</div>`;
       const who = i.device || (i.from_self ? "本机" : "远端");
-      return `<div class="card${i.pinned ? " pinned" : ""}" data-copy="${i.key}" title="${esc((i.title || "").slice(0, 500))}">${badge}<div class="card-main"><div class="card-title">${esc(i.title)}</div><div class="card-meta">${esc(who)} · ${rel(i.ts)}</div></div><div class="card-pin${i.pinned ? " on" : ""}" data-pin="${i.key}" title="${i.pinned ? "取消置顶" : "置顶"}">📌</div></div>`;
-    }).join("");
-    list.querySelectorAll("[data-copy]").forEach((el) => el.onclick = async () => {
+      return [i.key, `<div class="card${i.pinned ? " pinned" : ""}" data-copy="${i.key}" title="${esc((i.title || "").slice(0, 500))}">${badge}<div class="card-main"><div class="card-title">${esc(i.title)}</div><div class="card-meta">${esc(who)} · ${rel(i.ts)}</div></div><div class="card-pin${i.pinned ? " on" : ""}" data-pin="${i.key}" title="${i.pinned ? "取消置顶" : "置顶"}">📌</div></div>`];
+    }), (root) => {
+    root.querySelectorAll("[data-copy]").forEach((el) => el.onclick = async () => {
       // popover is a quick-paste surface: copy + close (the disappearing window is the
       // confirmation, so no toast). Window mode keeps the panel open + toasts.
       if (document.body.classList.contains("popover")) copyByKey(el.dataset.copy, true);
       else { try { await invoke("copy_item", { key: el.dataset.copy }); toast("已复制到剪贴板"); } catch (e) { toast("复制失败：" + e); } }
     });
-    list.querySelectorAll("[data-pin]").forEach((el) => el.onclick = async (e) => {
+    root.querySelectorAll("[data-pin]").forEach((el) => el.onclick = async (e) => {
       e.stopPropagation(); // don't trigger the card's copy handler
       try { await invoke("toggle_pin", { key: el.dataset.pin }); lastRev = ""; refresh(); }
       catch (err) { toast("置顶失败：" + err); }
+    });
     });
     highlightSel();
     list.scrollTop = st0;
   } else {
     const items = st.stash.slice().reverse();
-    if (items.length === 0) { list.innerHTML = emptyHtml("收纳箱是空的", "添加文件/文件夹/图片，所有设备都能看到并下载。"); return; }
-    list.innerHTML = items.map((s) => {
+    if (items.length === 0) { setPlain(list, emptyHtml("收纳箱是空的", "添加文件/文件夹/图片，所有设备都能看到并下载。")); return; }
+    syncRows(list, items.map((s) => {
       const isImg = s.mime.startsWith("image/");
       const isFolder = s.mime === "application/x-clipsync-folder+zip";
       const badge = isImg ? `<div class="badge img">${s.image ? `<img src="${esc(s.image)}"/>` : ""}</div>`
@@ -221,14 +258,15 @@ function renderList(st) {
       const dl = isFolder
         ? `<div class="card-btn primary" data-dl="${esc(s.id)}" data-folder="1">解压下载</div>`
         : `<div class="card-btn primary" data-dl="${esc(s.id)}">下载</div>`;
-      return `<div class="card">${badge}<div class="card-main"><div class="card-title">${esc(s.name)}</div><div class="card-meta">${human(s.size)} · ${esc(s.device || "设备")} · ${rel(s.ts)}${st}</div></div><div class="card-act">${dl}<div class="card-btn" data-del="${esc(s.id)}">删除</div></div></div>`;
-    }).join("");
-    list.querySelectorAll("[data-dl]").forEach((el) => el.onclick = () => runDownload(el, el.dataset.dl, !!el.dataset.folder, true));
-    list.querySelectorAll("[data-del]").forEach((el) => el.onclick = async () => {
+      return ["s:" + s.id, `<div class="card">${badge}<div class="card-main"><div class="card-title">${esc(s.name)}</div><div class="card-meta">${human(s.size)} · ${esc(s.device || "设备")} · ${rel(s.ts)}${st}</div></div><div class="card-act">${dl}<div class="card-btn" data-del="${esc(s.id)}">删除</div></div></div>`];
+    }), (root) => {
+    root.querySelectorAll("[data-dl]").forEach((el) => el.onclick = () => runDownload(el, el.dataset.dl, !!el.dataset.folder, true));
+    root.querySelectorAll("[data-del]").forEach((el) => el.onclick = async () => {
       armConfirm(el, "确认删除？", async () => {
         try { await invoke("delete_stash", { id: el.dataset.del }); lastRev = ""; refresh(); }
         catch (e) { toast("删除未成功：" + e); }
       });
+    });
     });
     list.scrollTop = st0;
   }
@@ -1054,7 +1092,7 @@ function renderNotes() {
   const rows = nvRows();
   if (!rows.length) {
     const unconfigured = !cfg.has_token || !cfg.has_group_key;
-    el.innerHTML = unconfigured ? `<div class="nv-empty">欢迎使用 Clipsync — 先链接你的第一台设备，剪贴板就开始同步了</div>` : `<div class="nv-empty">${nvFilter === "stash" ? "收纳箱是空的。点右上角「＋ 添加文件」，或把文件拖进来。" : "没有内容"}</div>`;
+    setPlain(el, unconfigured ? `<div class="nv-empty">欢迎使用 Clipsync — 先链接你的第一台设备，剪贴板就开始同步了</div>` : `<div class="nv-empty">${nvFilter === "stash" ? "收纳箱是空的。点右上角「＋ 添加文件」，或把文件拖进来。" : "没有内容"}</div>`);
     if (unconfigured) {
       const cta = document.createElement("div");
       cta.className = "mini";
@@ -1070,30 +1108,32 @@ function renderNotes() {
     return;
   }
   const showPin = (nvFilter === "all" || nvFilter === "pinned");
-  let html = "";
+  const out = [], head = (g) => out.push(["g:" + g, `<div class="nv-ghead">${g}</div>`]);
+  const push = (rs) => rs.forEach((r) => out.push([(r.type === "stash" ? "s:" + r.id : r.key), nvRowHtml(r)]));
   if (showPin) {
     const pinned = rows.filter((r) => r.pinned);
-    if (pinned.length) html += `<div class="nv-ghead">置顶</div>` + pinned.map(nvRowHtml).join("");
+    if (pinned.length) { head("置顶"); push(pinned); }
   }
   const rest = showPin ? rows.filter((r) => !r.pinned) : rows;
   const groups = {};
   rest.forEach((r) => { const g = nvTimeBucket(r.ts); (groups[g] = groups[g] || []).push(r); });
   for (const g of ["今天", "过去 7 天", "更早"]) {
-    if (groups[g]) html += `<div class="nv-ghead">${g}</div>` + groups[g].map(nvRowHtml).join("");
+    if (groups[g]) { head(g); push(groups[g]); }
   }
-  el.innerHTML = html;
-  el.querySelectorAll("[data-copy]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { await invoke("copy_item", { key: b.dataset.copy }); toast("已复制到剪贴板"); } catch (err) { toast("复制失败：" + err); } });
-  el.querySelectorAll("[data-pin]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { await invoke("toggle_pin", { key: b.dataset.pin }); lastRev = ""; refresh(); } catch (err) { toast("置顶失败：" + err); } });
-  el.querySelectorAll("[data-dl]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); runDownload(b, b.dataset.dl, !!b.dataset.folder, true); });
-  el.querySelectorAll("[data-del]").forEach((b) => b.onclick = async (e) => {
+  syncRows(el, out, (root) => {
+  root.querySelectorAll("[data-copy]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { await invoke("copy_item", { key: b.dataset.copy }); toast("已复制到剪贴板"); } catch (err) { toast("复制失败：" + err); } });
+  root.querySelectorAll("[data-pin]").forEach((b) => b.onclick = async (e) => { e.stopPropagation(); try { await invoke("toggle_pin", { key: b.dataset.pin }); lastRev = ""; refresh(); } catch (err) { toast("置顶失败：" + err); } });
+  root.querySelectorAll("[data-dl]").forEach((b) => b.onclick = (e) => { e.stopPropagation(); runDownload(b, b.dataset.dl, !!b.dataset.folder, true); });
+  root.querySelectorAll("[data-del]").forEach((b) => b.onclick = async (e) => {
     e.stopPropagation();
     armConfirm(b, "确认删除？", async () => {
       try { await invoke("delete_stash", { id: b.dataset.del }); lastRev = ""; refresh(); }
       catch (err) { toast("删除未成功：" + err); }
     });
   });
-  el.querySelectorAll("[data-crow]").forEach((row) => row.onclick = async () => { try { await invoke("copy_item", { key: row.dataset.crow }); toast("已复制到剪贴板"); } catch (err) { toast("复制失败：" + err); } });
-  el.querySelectorAll("[data-srow]").forEach((row) => row.onclick = () => runDownload(row, row.dataset.srow, false, false));
+  root.querySelectorAll("[data-crow]").forEach((row) => row.onclick = async () => { try { await invoke("copy_item", { key: row.dataset.crow }); toast("已复制到剪贴板"); } catch (err) { toast("复制失败：" + err); } });
+  root.querySelectorAll("[data-srow]").forEach((row) => row.onclick = () => runDownload(row, row.dataset.srow, false, false));
+  });
   el.scrollTop = st0;
 }
 
@@ -1118,13 +1158,14 @@ function renderNotes() {
   if (si) si.oninput = (e) => { selIndex = -1; setSearch(e.target.value, () => renderList(lastState)); };
 })();
 
-// revision-gated polling: cheap get_revision each tick; only re-render on change.
+// revision-gated refresh: the backend's "state-changed" event triggers it, a slow poll backs it up.
 // lastRev commits ONLY after a successful refresh (a transient get_state failure then
 // retries next tick instead of stalling forever); single-flight so the interval and the
 // visibilitychange burst can't interleave/out-order refreshes.
-let tickRunning = false;
+let tickRunning = false, tickAgain = false;
 async function tick() {
-  if (document.hidden || tickRunning) return; // 窗口不可见时暂停轮询（省电）；visible 时立即补一次
+  if (tickRunning) { tickAgain = true; return; } // a change during a refresh is not lost
+  if (document.hidden) return; // 窗口不可见时暂停轮询（省电）；visible 时立即补一次
   tickRunning = true;
   try {
     let rev;
@@ -1134,10 +1175,12 @@ async function tick() {
       if (ok) lastRev = rev;
     }
   } finally { tickRunning = false; }
+  if (tickAgain) { tickAgain = false; tick(); }
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
-  lastRev = ""; tick();
+  if (lastRev && !IS_SETTINGS) { renderList(lastState); renderNotes(); } // ages ("3分钟前") moved on; the data only if the revision did
+  tick();
   // popover opens focused on search (design: 弹窗打开即聚焦搜索框)
   if (!IS_SETTINGS && document.body.classList.contains("popover") && !document.body.classList.contains("qs-open")) {
     const si = document.getElementById("searchInput"); if (si) setTimeout(() => si.focus(), 30);
@@ -1178,14 +1221,15 @@ if (IS_SETTINGS) {
 if (!IS_SETTINGS) {
   ensureToolbar();
   refresh();
-  setInterval(tick, 300); // revision check is cheap (no image encoding) — poll often so stash/clip sync feels live
+  if (T && T.event && T.event.listen) T.event.listen("state-changed", tick);
+  setInterval(tick, 2000); // backstop only: changes arrive through state-changed
 }
 
 // Keep the device roster live EVERYWHERE (not only when the settings sheet is open): the main
 // window's bottom status pill shows "已同步 · N 台设备" from cfg.devices, so it must refresh in
 // the main/popover views too — otherwise the count is frozen at the boot value (empty if the
 // engine hadn't yet learned its peers at boot) and reads as "0 devices". renderConn is called
-// every 300ms by refresh() and picks up the freshened cfg.devices; renderDevices (the settings
+// by refresh() and picks up the freshened cfg.devices; renderDevices (the settings
 // list) is only re-rendered when that sheet is actually visible.
 setInterval(async () => {
   try {

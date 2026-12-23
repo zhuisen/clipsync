@@ -42,6 +42,10 @@ pub struct ClipSnapshot {
     /// The app the copy came from, when the platform can tell: macOS bundle id of the frontmost
     /// app at the moment we saw the change; Windows executable name of the clipboard owner.
     pub source_app: Option<String>,
+    /// The board offers text or an image, but asking for it returned nothing: the source app never
+    /// delivered (pasteboard provider timeout, 10 s on macOS). This is a failed read, not empty
+    /// content — the engine retries it (see poll_finish).
+    pub unanswered: bool,
 }
 
 /// Result of a clipboard write attempt. Three states, deliberately distinct: the engine

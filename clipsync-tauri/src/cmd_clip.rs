@@ -55,6 +55,8 @@ pub(crate) struct StateDto {
     /// couldn't be persisted). Surfaced in the UI so "engine off" is never mistaken for a
     /// network outage. None in the normal case.
     pub(crate) engine_error: Option<String>,
+    /// When a local copy was given up because its source app never delivered it (ms; 0 = never).
+    pub(crate) unread_copy_at: u64,
 }
 
 pub(crate) fn data_url(mime: &str, bytes: &[u8]) -> String {
@@ -199,6 +201,7 @@ pub(crate) async fn get_state(state: State<'_, AppState>) -> Result<StateDto, St
             0
         },
         engine_error: state.engine_error.clone(),
+        unread_copy_at: state.flags.unread_copy_at.load(Ordering::Relaxed),
     })
 }
 
@@ -221,8 +224,8 @@ pub(crate) fn get_revision(state: State<AppState>) -> String {
     let h = state
         .history
         .lock()
-        .map(|v| (v.len(), v.last().map(|x| x.ts_ms).unwrap_or(0)))
-        .unwrap_or((0, 0));
+        .map(|v| (v.len(), v.last().map(|x| x.ts_ms).unwrap_or(0), v.iter().filter(|x| x.pinned).count()))
+        .unwrap_or((0, 0, 0));
     // include a count of not-yet-synced stash items so an in-place status flip
     // (uploading -> synced/failed) bumps the revision and the UI re-renders.
     let s = state
@@ -233,7 +236,23 @@ pub(crate) fn get_revision(state: State<AppState>) -> String {
             (v.len(), v.last().map(|x| x.ts_ms).unwrap_or(0), pending)
         })
         .unwrap_or((0, 0, 0));
-    format!("{}-{}-{}-{}-{}-{}", h.0, h.1, s.0, s.1, s.2, state.flags.conn_status.load(Ordering::SeqCst))
+    // Rows show device names: a roster change must re-render them too (opening the panel no longer
+    // forces a refresh).
+    let names = {
+        use std::hash::{Hash, Hasher};
+        let mut x = std::collections::hash_map::DefaultHasher::new();
+        if let Ok(v) = state.devices.lock() {
+            v.iter().for_each(|d| (&d.device_id, &d.label).hash(&mut x));
+        }
+        x.finish()
+    };
+    format!(
+        "{}-{}-{}-{}-{}-{}-{}-{:x}-{}",
+        h.0, h.1, h.2, s.0, s.1, s.2,
+        state.flags.conn_status.load(Ordering::SeqCst),
+        names,
+        state.flags.unread_copy_at.load(Ordering::Relaxed)
+    )
 }
 
 /// Write a history item to the clipboard. `plain` strips RTF. None = no such item / no content.

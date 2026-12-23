@@ -147,6 +147,8 @@ pub struct EngineFlags {
     /// An event of a newer epoch arrived: another device replaced the group key (a device
     /// removal), so this one must pair again. Cleared when the engine starts.
     pub needs_repair: std::sync::atomic::AtomicBool,
+    /// When a local copy was given up because the source app never delivered it (ms; 0 = never).
+    pub unread_copy_at: std::sync::atomic::AtomicU64,
     /// What never syncs (ignored apps / patterns / credentials / Universal Clipboard items).
     pub filters: std::sync::RwLock<crate::filters::Filters>,
 }
@@ -162,9 +164,17 @@ impl EngineFlags {
             conn_status: AtomicU32::new(0),
             roster_fresh: AtomicBool::new(false),
             needs_repair: AtomicBool::new(false),
+            unread_copy_at: std::sync::atomic::AtomicU64::new(0),
             filters: std::sync::RwLock::new(crate::filters::Filters::default()),
         }
     }
+}
+
+/// Signalled whenever something the panel lists has changed (history, stash, connection state), so
+/// the UI refreshes at once instead of polling for it. Changes that pile up count as one.
+pub fn ui_changed() -> &'static tokio::sync::Notify {
+    static N: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    &N
 }
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -203,5 +213,6 @@ fn set_conn(flags: &Option<Flags>, v: Conn) {
             f.roster_fresh.store(false, std::sync::atomic::Ordering::SeqCst);
         }
         f.conn_status.store(v as u32, std::sync::atomic::Ordering::SeqCst);
+        ui_changed().notify_one();
     }
 }

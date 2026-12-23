@@ -52,6 +52,8 @@ go -C "$ROOT/clipsync-relay" build -o clipsync-relay . || abort "relay 编译失
 cargo build -q -p clipsync-daemon || abort "daemon 编译失败"
 if [ ! -x "$LEGACY_DIR/target/debug/clipsync-daemon" ]; then
   rm -rf "$LEGACY_DIR"
+  # /tmp is emptied now and then; git keeps the record of the lost worktree and refuses to add it again.
+  git -C "$ROOT" worktree prune
   git -C "$ROOT" worktree add --detach "$LEGACY_DIR" "$LEGACY_TAG" >/dev/null 2>&1 || abort "无法检出 $LEGACY_TAG"
   (cd "$LEGACY_DIR" && cargo build -q -p clipsync-daemon) || abort "$LEGACY_TAG daemon 编译失败"
 fi

@@ -148,6 +148,7 @@ impl Clipboard for AndroidClipboard {
     fn snapshot(&self) -> ClipSnapshot {
         let st = self.lock();
         ClipSnapshot {
+            unanswered: false,
             read_ok: st.read_ok,
             change_count: self.change.load(Ordering::SeqCst),
             text: st.observed.clone(),

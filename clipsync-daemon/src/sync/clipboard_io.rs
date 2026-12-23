@@ -95,6 +95,15 @@ pub(super) fn poll_begin(st: &mut State, clip: &dyn Clipboard, flags: &Option<Fl
     if st.read_for == Some(os_change) {
         return None; // an off-thread read of this very change is in flight
     }
+    match &st.reread {
+        Some(r) if r.change == os_change => {
+            if std::time::Instant::now() < r.at {
+                return None; // not answered last time; asked again a little later
+            }
+        }
+        Some(_) => st.reread = None, // the user copied something else
+        None => {}
+    }
     // Let a new change settle before reading it: the copying app (or a tool rewriting the
     // clipboard right after it) may still be filling the board, and a read in that moment makes
     // it render data early, then gets discarded and repeated. Unread content stays safe from
@@ -121,6 +130,20 @@ pub(super) fn poll_begin(st: &mut State, clip: &dyn Clipboard, flags: &Option<Fl
     st.pending_change = None; // read (or failed): the next attempt settles again
     Some(PollSample { change: os_change, paused, forward_uc, allow_image })
 }
+
+/// A change the source app offered but did not deliver, waiting to be read again.
+pub(super) struct Reread {
+    pub(super) change: i64,
+    /// Reads of this change that brought nothing.
+    pub(super) failed: usize,
+    pub(super) at: std::time::Instant,
+}
+
+/// Waits before reading an unanswered change again. After the last one it is given up.
+/// ★ Measured 2026-12-08..23: 53 reads waited the 10 s provider timeout, got nil for a format the
+/// board offered, and were consumed as "nothing syncable" — a copy lost without a trace.
+pub(super) const REREAD_DELAYS: [std::time::Duration; 2] =
+    [std::time::Duration::from_secs(1), std::time::Duration::from_secs(3)];
 
 /// Concurrent off-thread reads. A read the source app never answers holds its thread for the
 /// pasteboard's provider timeout (10 s, seen 63 s); a new copy must not queue behind it.
@@ -206,6 +229,23 @@ pub(super) fn poll_finish(
     if snap.change_count == st.last_change {
         return None;
     }
+    let failed = st.reread.take().filter(|r| r.change == snap.change_count).map_or(0, |r| r.failed);
+    if snap.unanswered {
+        // Same rule as a failed read: last_change stays, so the change is read again and a remote
+        // write cannot land on it (CAS). Bounded, or a dead source app would be asked forever.
+        if let Some(wait) = REREAD_DELAYS.get(failed) {
+            warn!(attempt = failed + 1, "clipboard content offered but not delivered; reading again");
+            st.reread = Some(Reread { change: snap.change_count, failed: failed + 1, at: std::time::Instant::now() + *wait });
+            return None;
+        }
+        warn!(attempts = failed + 1, "clipboard content never delivered; this copy is not synced");
+        if let Some(f) = flags {
+            f.unread_copy_at.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+        }
+        ui_changed().notify_one();
+    } else if failed > 0 {
+        info!(attempts = failed + 1, "clipboard content delivered on a later read");
+    }
     st.last_change = snap.change_count;
     // We can see the clipboard now: whatever protection follows is earned by real content and
     // must not expire on the startup-unknown timer (concealed / UC / filtered copies included).
@@ -258,6 +298,11 @@ pub(super) fn poll_finish(
         // wrote comes back re-encoded (CF_DIB -> PNG) with different bytes, so a byte
         // hash never matches and the clip is re-broadcast forever. See image_fp.
         let h = fp_hint.or_else(|| image_fp(&png)).unwrap_or_else(|| bundle_hash_bytes(&png));
+        // ★ Before the chunks are queued: a bounce-back must not upload an image no event will
+        // reference (measured 2026-12-08..23: 63 of 533 chunk sets, 42 MB).
+        if own_write(st, snap.our_marker, &h) {
+            return None;
+        }
         // Large image + a protocol-2 room: stream it as clip chunks and send a reference, so no
         // single frame can outlast the relay's ping period on a slow link (P4).
         let bundle = match want_clip_chunks(st, png.len()).then(|| queue_clip_chunks(st, &png)).flatten() {
@@ -314,11 +359,8 @@ pub(super) fn poll_finish(
         return None;
     };
 
-    if st.is_own_write(snap.our_marker, &fp) {
-        st.clipboard_local_unsynced = false; // our own write = synced remote content, not unsynced local
-        st.set_current(&fp); // the clipboard shows a clip we already handled
-        debug!("loop-guard: own write / bounce-back, not broadcasting");
-        return None;
+    if !bundle.is_image() && own_write(st, snap.our_marker, &fp) {
+        return None; // images were checked above
     }
 
     // We are about to broadcast. If we touched this clipboard moments ago, this is an echo the
@@ -364,7 +406,27 @@ pub(super) fn poll_finish(
     st.set_current(&fp); // the clipboard now holds this; a bounce-back must not re-broadcast
     push_history(history, hist, current_cap(flags), current_retention_days(flags));
     info!("broadcast local clip (seq={})", st.seq);
+    if bundle.is_image() {
+        // Diagnostic: 135 of 470 images went out again within 60 s, mostly 5-14 s later, just past
+        // the bounce-back window. The fields say who put the same picture back. Decides nothing.
+        let now = now_ms();
+        if let Some((_, at)) = st.last_image_sent.as_ref().filter(|(f, at)| *f == fp && now.saturating_sub(*at) < 60_000) {
+            info!(gap_ms = now - at, change = snap.change_count, marker = snap.our_marker.is_some(), source_app = ?snap.source_app, "same image broadcast again");
+        }
+        st.last_image_sent = Some((fp, now));
+    }
     Some(frame)
+}
+
+/// Loop guard: the clipboard shows content we wrote or just handled. True = do not broadcast.
+fn own_write(st: &mut State, marker: Option<[u8; 16]>, fp: &str) -> bool {
+    if !st.is_own_write(marker, fp) {
+        return false;
+    }
+    st.clipboard_local_unsynced = false; // our own write = synced remote content, not unsynced local
+    st.set_current(fp); // the clipboard shows a clip we already handled
+    debug!("loop-guard: own write / bounce-back, not broadcasting");
+    true
 }
 /// Whether apply_event actually AEAD-authenticated the event. Cursor/dedup bookkeeping may
 /// advance ONLY on Authenticated — the early-skip paths (paused / self-origin / duplicate)

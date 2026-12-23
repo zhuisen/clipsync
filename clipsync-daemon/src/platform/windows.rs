@@ -303,6 +303,7 @@ impl Clipboard for WindowsClipboard {
                 // Couldn't open the clipboard (lock contention) — a TRANSIENT read failure, not
                 // "read ok but empty". read_ok=false tells poll to retry rather than swallow it.
                 return ClipSnapshot {
+                    unanswered: false,
                     read_ok: false,
                     change_count: cc,
                     text: None,
@@ -376,6 +377,7 @@ impl Clipboard for WindowsClipboard {
 
             let _ = CloseClipboard();
             ClipSnapshot {
+                unanswered: false,
                 read_ok: true,
                 change_count: cc,
                 text,

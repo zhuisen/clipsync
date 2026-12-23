@@ -89,6 +89,7 @@ pub(super) fn push_history(hist: &Option<History>, mut item: HistoryItem, cap: u
             }
         }
     }
+    ui_changed().notify_one();
 }
 
 pub(super) fn current_cap(flags: &Option<Flags>) -> usize {

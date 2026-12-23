@@ -22,6 +22,8 @@ struct Inner {
     read_remote_log: Vec<bool>,
     source_app: Option<String>,
     read_fail: bool, // simulate a transient snapshot read failure (Windows OpenClipboard loss)
+    /// The next N scoped reads find the content offered but never delivered.
+    unanswered: u32,
     rtf_log: Vec<Option<String>>, // every rtf the engine tried to push via write_rich
     /// Read off the session thread, like the macOS backend (env CLIPSYNC_MOCK_OFF_THREAD=1).
     off_thread: bool,
@@ -117,6 +119,11 @@ impl MockClipboard {
         self.inner.lock().unwrap().read_fail = fail;
     }
 
+    /// Simulate a source app that offers its content but does not deliver it for the next `n` reads.
+    pub fn set_unanswered(&self, n: u32) {
+        self.inner.lock().unwrap().unanswered = n;
+    }
+
     /// Every RTF payload the engine attempted to push to the OS clipboard, in call order
     /// (engine tests assert the MAX_RTF_BYTES filter guards this path, not just history).
     pub fn rtf_log(&self) -> Vec<Option<String>> {
@@ -149,14 +156,15 @@ impl Clipboard for MockClipboard {
         ClipSnapshot {
             read_ok: !g.read_fail,
             change_count: g.change,
-            text: if withheld { None } else { g.text.clone() },
-            image: if withheld { None } else { g.image.clone() },
+            text: if withheld || g.unanswered > 0 { None } else { g.text.clone() },
+            image: if withheld || g.unanswered > 0 { None } else { g.image.clone() },
             rtf: None,
             concealed: g.concealed,
             transient: g.transient,
             our_marker: g.marker,
             remote: g.remote,
             source_app: g.source_app.clone(),
+            unanswered: g.unanswered > 0,
         }
     }
 
@@ -169,6 +177,10 @@ impl Clipboard for MockClipboard {
             g.read_delay
         };
         let snap = self.snapshot();
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.unanswered = g.unanswered.saturating_sub(1);
+        }
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }

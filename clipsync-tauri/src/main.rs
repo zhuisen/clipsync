@@ -423,6 +423,8 @@ pub(crate) fn main() {
                 last_drop_setup.clone(),
             );
             let win = app.get_webview_window("main").expect("main window");
+            lift_fps_cap(&win);
+            push_state_changes(app.handle().clone());
 
             #[cfg(target_os = "macos")]
             {

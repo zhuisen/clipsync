@@ -218,7 +218,9 @@ pub(crate) async fn open_settings(app: tauri::AppHandle) {
     {
         b = b.decorations(false).transparent(true);
     }
-    let _ = b.build();
+    if let Ok(w) = b.build() {
+        lift_fps_cap(&w);
+    }
 }
 
 /// Register a new global hotkey from the config UI and persist it. The PREVIOUS binding

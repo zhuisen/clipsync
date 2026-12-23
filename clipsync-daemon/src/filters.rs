@@ -99,6 +99,7 @@ mod tests {
 
     fn snap(text: &str) -> ClipSnapshot {
         ClipSnapshot {
+            unanswered: false,
             read_ok: true,
             change_count: 1,
             text: Some(text.into()),

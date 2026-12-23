@@ -143,6 +143,11 @@ unsafe fn item_with(items: Id, ty: &str) -> Id {
 
 /// `dataForType:` on a board or a pasteboard item (same selector). None when absent or empty.
 unsafe fn data_for(pb: Id, ty: &str) -> Option<Vec<u8>> {
+    data_or_nil(pb, ty).filter(|b| !b.is_empty())
+}
+
+/// Like `data_for`, but tells an empty answer (Some, zero bytes) from no answer at all (None).
+unsafe fn data_or_nil(pb: Id, ty: &str) -> Option<Vec<u8>> {
     if pb.is_null() {
         return None;
     }
@@ -151,12 +156,11 @@ unsafe fn data_for(pb: Id, ty: &str) -> Option<Vec<u8>> {
         return None;
     }
     let len: usize = msg_send![data, length];
-    if len == 0 {
-        return None;
-    }
-    let ptr: *const c_void = msg_send![data, bytes];
     let mut buf = vec![0u8; len];
-    std::ptr::copy_nonoverlapping(ptr as *const u8, buf.as_mut_ptr(), len);
+    if len > 0 {
+        let ptr: *const c_void = msg_send![data, bytes];
+        std::ptr::copy_nonoverlapping(ptr as *const u8, buf.as_mut_ptr(), len);
+    }
     Some(buf)
 }
 
@@ -267,6 +271,7 @@ impl MacosClipboard {
                 concealed,
                 transient,
                 our_marker: None,
+                unanswered: false,
             };
         }
 
@@ -289,11 +294,19 @@ impl MacosClipboard {
         let t_img = std::time::Instant::now();
         let mut tiff_bytes = 0usize;
         let mut ms_encode = 0u128;
+        let mut image_nil = false;
         let image = if !scope.image {
             None
         } else {
-            data_for(item_with(items, PNG_TYPE), PNG_TYPE).or_else(|| {
-                data_for(item_with(items, TIFF_TYPE), TIFF_TYPE).and_then(|t| {
+            // One request per format: asking again could wait out the provider timeout twice.
+            let mut offered = |ty: &str| {
+                let it = item_with(items, ty);
+                let d = data_or_nil(it, ty);
+                image_nil |= !it.is_null() && d.is_none();
+                d.filter(|b| !b.is_empty())
+            };
+            offered(PNG_TYPE).or_else(|| {
+                offered(TIFF_TYPE).and_then(|t| {
                     tiff_bytes = t.len();
                     let t_enc = std::time::Instant::now();
                     let png = tiff_to_png(&t);
@@ -303,6 +316,11 @@ impl MacosClipboard {
             })
         };
         let ms_image = t_img.elapsed().as_millis();
+        // Offered, but nil when asked for: the source app never delivered. An empty string or a
+        // zero-length image is an answer.
+        let unanswered = text.is_none()
+            && image.is_none()
+            && (image_nil || (!text_item.is_null() && sval.is_null()));
         let t_rtf = std::time::Instant::now();
 
         // rtf (rich text — preserves formatting). An image clip never carries it (the engine
@@ -341,6 +359,7 @@ impl MacosClipboard {
                 rtf_bytes = rtf.as_ref().map_or(0, |r| r.len()),
                 source = source_app.as_deref().unwrap_or("-"),
                 discarded = cc_end != cc,
+                unanswered,
                 "slow clipboard read"
             );
         }
@@ -362,8 +381,54 @@ impl MacosClipboard {
             concealed,
             transient,
             our_marker,
+            unanswered,
         }
     }
+}
+
+/// Let a WKWebView render at the display's own rate. WebKit caps page rendering near 60 fps by
+/// default (`PreferPageRenderingUpdatesNear60FPSEnabled`); on a 120 Hz display that halves the
+/// frame rate of scrolling and animation (measured 2026-12-23: 60 -> 120 fps).
+///
+/// ★ Private WebKit SPI, so every step is probed and a missing piece leaves the 60 fps default.
+/// Returns whether the cap was lifted. Main thread only.
+///
+/// # Safety
+/// `webview` must be null or a live WKWebView.
+pub unsafe fn lift_webview_fps_cap(webview: *mut c_void) -> bool {
+    let wv = webview as Id;
+    if wv.is_null() {
+        return false;
+    }
+    let conf: Id = msg_send![wv, configuration];
+    if conf.is_null() {
+        return false;
+    }
+    let prefs: Id = msg_send![conf, preferences];
+    let cls = class!(WKPreferences);
+    let has_list: bool = msg_send![cls, respondsToSelector: sel!(_features)];
+    if prefs.is_null() || !has_list {
+        return false;
+    }
+    let has_set: bool = msg_send![prefs, respondsToSelector: sel!(_setEnabled:forFeature:)];
+    let features: Id = msg_send![cls, _features];
+    if !has_set || features.is_null() {
+        return false;
+    }
+    let n: usize = msg_send![features, count];
+    for i in 0..n {
+        let f: Id = msg_send![features, objectAtIndex: i];
+        let has_key: bool = msg_send![f, respondsToSelector: sel!(key)];
+        if !has_key {
+            return false;
+        }
+        let key: Id = msg_send![f, key];
+        if nsstring_to_string(key).as_deref() == Some("PreferPageRenderingUpdatesNear60FPSEnabled") {
+            let _: () = msg_send![prefs, _setEnabled: false forFeature: f];
+            return true;
+        }
+    }
+    false
 }
 
 /// The snapshot for "could not read": the engine retries instead of consuming the change.
@@ -379,6 +444,7 @@ fn unreadable() -> ClipSnapshot {
         our_marker: None,
         remote: false,
         source_app: None,
+        unanswered: false,
     }
 }
 
@@ -651,7 +717,7 @@ mod tests {
         let scan = body.find("REMOTE_CLIPBOARD_TYPE => remote = true").expect("type scan moved");
         let recheck = body.find("if cc_now != cc").expect("changeCount re-check missing");
         let guard = body.find("if concealed || transient || (remote && !read_remote)").expect("early return missing");
-        let reads = ["pasteboardItems", "stringForType:", "dataForType:", "data_for(", "frontmost_bundle_id("];
+        let reads = ["pasteboardItems", "stringForType:", "dataForType:", "data_for(", "data_or_nil(", "frontmost_bundle_id("];
         let first_read = reads.iter().filter_map(|n| body.find(n)).min().expect("no data read found");
         let last_read = reads.iter().filter_map(|n| body.rfind(n)).max().unwrap();
         let end_check = body.find("if cc_end != cc").expect("post-read changeCount re-check missing");
@@ -662,7 +728,7 @@ mod tests {
         assert!(last_read < end_check && end_check < result, "order: reads, post-read re-check, result");
         assert!(body[end_check..result].contains("return unreadable()"), "the post-read re-check must return");
         // every data read goes through a pasteboard item, never the board itself
-        assert!(!body.contains("msg_send![pb, stringForType") && !body.contains("data_for(pb,"), "a read on the board");
+        assert!(!body.contains("msg_send![pb, stringForType") && !body.contains("data_for(pb,") && !body.contains("data_or_nil(pb,"), "a read on the board");
         let snap = &prod[prod.find("fn snapshot(&self)").expect("snapshot moved")..];
         let snap = &snap[..snap.find("fn read_off_thread").expect("read_off_thread moved")];
         assert!(!snap.contains("ForType:") && !snap.contains("data_for("), "snapshot() must read only via read_board");
@@ -800,6 +866,35 @@ mod tests {
                 let s = { let c = MacosClipboard::new(); c.read_board(board.0, c.scope()) };
                 assert!(s.read_ok && !s.remote);
                 assert_eq!(s.text.as_deref(), Some("plain"));
+            }
+            let _: () = msg_send![pool, drain];
+        }
+    }
+
+    /// ★ Offered but never delivered is reported as unanswered; an empty answer, and a board with
+    /// nothing we sync, are not (retrying those would only delay the engine).
+    #[test]
+    fn offered_but_undelivered_content_is_unanswered() {
+        unsafe {
+            let pool: Id = msg_send![class!(NSAutoreleasePool), new];
+            {
+                let read = |b: &PrivateBoard| { let c = MacosClipboard::new(); c.read_board(b.0, c.scope()) };
+                let declare = |b: &PrivateBoard, ty: &str| {
+                    let _: isize = msg_send![b.0, clearContents];
+                    let arr: Id = msg_send![class!(NSMutableArray), array];
+                    let _: () = msg_send![arr, addObject: nsstring(ty)];
+                    let _: isize = msg_send![b.0, addTypes: arr owner: std::ptr::null_mut::<Object>()];
+                };
+                let board = PrivateBoard::new(&[], "x");
+                for ty in [UTF8_TYPE, PNG_TYPE, TIFF_TYPE] {
+                    declare(&board, ty); // promised, never set
+                    let s = read(&board);
+                    assert!(s.read_ok && s.unanswered, "{ty}: a promise nobody kept");
+                }
+                declare(&board, "com.example.unsupported");
+                assert!(!read(&board).unanswered, "nothing we sync was offered");
+                assert!(!read(&PrivateBoard::new(&[], "")).unanswered, "an empty string is an answer");
+                assert!(!read(&PrivateBoard::new(&[], "text")).unanswered);
             }
             let _: () = msg_send![pool, drain];
         }

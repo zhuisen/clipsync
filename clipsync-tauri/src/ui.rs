@@ -37,6 +37,38 @@ pub(crate) fn apply_panel_mode(win: &tauri::WebviewWindow, popover: bool, saved:
     let _ = win.set_size(LogicalSize::new(w, h));
 }
 
+/// Render this window at the display's own rate (macOS; WebView2 already does). Logged, because a
+/// WebKit update can drop the private switch and the only symptom would be 60 fps again.
+pub(crate) fn lift_fps_cap(win: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        let label = win.label().to_string();
+        let _ = win.with_webview(move |wv| {
+            let ok = unsafe { clipsync_daemon::platform::macos::lift_webview_fps_cap(wv.inner()) };
+            tracing::info!(window = %label, lifted = ok, "webview 60 fps cap");
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = win;
+}
+
+/// Tell the panel to refresh as soon as something it lists changes. Hidden = no event: the panel
+/// checks the revision when it is shown.
+pub(crate) fn push_state_changes(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            clipsync_daemon::sync::ui_changed().notified().await;
+            if let Some(w) = app.get_webview_window("main") {
+                if w.is_visible().unwrap_or(false) {
+                    let _ = w.emit("state-changed", ());
+                }
+            }
+            // One event per burst (a stash upload flips many rows); a change meanwhile is kept.
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    });
+}
+
 /// Show + focus the panel and tell the front-end to reset to the main clipboard view.
 /// Used for every user-initiated REOPEN (hotkey, tray) so the transient config overlay
 /// never persists as the landing view. NOT used by set_panel_mode's show (the config

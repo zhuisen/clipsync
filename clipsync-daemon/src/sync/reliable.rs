@@ -107,6 +107,9 @@ pub(super) struct Reliable {
     /// The last_cursor value the watermark file holds.
     pub(super) saved_cursor: u64,
     pub(super) clip_out: VecDeque<ClipOut>,
+    /// Chunk frames that may still go out before the next tick. ★ One budget for the tick and for
+    /// the kick right after a copy, so the kick cannot exceed the relay's binary-frame rate cut.
+    pub(super) clip_budget: u32,
     /// Outbox event ids whose image chunks are still queued in clip_out: not sent until released.
     pub(super) held: HashSet<String>,
     pub(super) clip_out_bytes: usize,
@@ -527,7 +530,13 @@ pub(super) fn pump_reliable(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<M
             WriterSend::Full | WriterSend::Refused => break,
         }
     }
-    let mut budget = CLIP_CHUNKS_PER_TICK;
+    st.rel.clip_budget = CLIP_CHUNKS_PER_TICK;
+    pump_clip_out(st, out_tx)
+}
+
+/// Hand queued clip chunks (and the references they release) to the writer, within the tick's
+/// budget. Returns true if the writer is gone.
+pub(super) fn pump_clip_out(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<Message>) -> bool {
     while out_tx.capacity() > WRITER_QUEUE_RESERVE {
         let f = match st.rel.clip_out.pop_front() {
             None => break,
@@ -537,7 +546,7 @@ pub(super) fn pump_reliable(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<M
                 }
                 continue;
             }
-            Some(ClipOut::Chunk(f)) if budget > 0 => f,
+            Some(ClipOut::Chunk(f)) if st.rel.clip_budget > 0 => f,
             Some(chunk) => {
                 st.rel.clip_out.push_front(chunk);
                 break;
@@ -547,7 +556,7 @@ pub(super) fn pump_reliable(st: &mut State, out_tx: &tokio::sync::mpsc::Sender<M
         match writer_try_send(out_tx, Message::Binary(f.clone()), &mut st.writer_stalled_since) {
             WriterSend::Ok => {
                 st.rel.clip_out_bytes -= n;
-                budget -= 1;
+                st.rel.clip_budget -= 1;
             }
             WriterSend::Closed => {
                 st.rel.clip_out.push_front(ClipOut::Chunk(f));

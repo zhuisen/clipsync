@@ -81,11 +81,12 @@ pub(super) fn put_stash(stash: &Option<Stash>, entry: StashEntry) {
                 // Already present — typically our own optimistic item echoed back by
                 // the relay. Mark it confirmed so the UI flips "上传中" -> "已同步".
                 e.status = StashStatus::Synced;
-                return;
+            } else {
+                v.push(entry);
             }
-            v.push(entry);
         }
     }
+    ui_changed().notify_one();
 }
 
 /// Drop every trace of a chunk set that has been deleted — the partial reassembly, the repair
@@ -115,6 +116,7 @@ pub(super) fn set_stash_status(stash: &Option<Stash>, id: &str, status: StashSta
             }
         }
     }
+    ui_changed().notify_one();
 }
 
 /// Mark an item Failed ONLY if it is still Uploading, in a single lock so a concurrent
@@ -129,6 +131,7 @@ pub(super) fn fail_if_uploading(stash: &Option<Stash>, id: &str) {
             }
         }
     }
+    ui_changed().notify_one();
 }
 
 pub(super) fn remove_stash(stash: &Option<Stash>, id: &str) {
@@ -137,6 +140,7 @@ pub(super) fn remove_stash(stash: &Option<Stash>, id: &str) {
             v.retain(|e| e.id != id);
         }
     }
+    ui_changed().notify_one();
 }
 
 /// Build one encrypted stash chunk as a v2 BINARY WS frame (raw bytes, no base64 -> ~1x wire vs

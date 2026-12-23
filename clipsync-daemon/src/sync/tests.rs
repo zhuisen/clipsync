@@ -166,6 +166,8 @@ fn test_state(gk: [u8; 32], id: [u8; 16]) -> State {
         read_gen: 0,
         read_for: None,
         reads_in_flight: 0,
+        reread: None,
+        last_image_sent: None,
         current_content_fp: None,
         incoming_chunks: HashMap::new(),
         completed_chunk_ids: HashMap::new(),
@@ -2158,7 +2160,7 @@ fn image_reference_is_sent_after_its_chunks() {
     let frame = poll_clipboard(&mut st, &clip, &history, &None);
     assert!(!send_local_frame(&mut st, frame, &tx));
     assert_eq!(st.outbox.len(), 1, "the event is in the outbox (acked delivery)");
-    assert!(sent_in_order(&mut rx).is_empty(), "nothing may leave before the chunks");
+    assert!(sent_in_order(&mut rx).is_empty(), "nothing may leave before the chunks (no tick budget yet)");
     for e in st.outbox.iter_mut() {
         e.2 = false; // a reconnect makes every unacked event eligible again
     }
@@ -2706,4 +2708,84 @@ fn remote_clip_during_a_read_never_overwrites_the_unread_copy() {
     assert_eq!(mock.current().as_deref(), Some("my fresh copy"), "remote clip overwrote an unread local copy");
     assert!(history.as_ref().unwrap().lock().unwrap().iter().any(|h| h.text.as_deref() == Some("remote clip")), "kept in history");
     assert!(finish_read(&mut st, recv_done(&mut rx), &history, &None).is_some(), "the local copy is still broadcast");
+}
+
+/// ★ Content offered but not delivered is a failed read: the change stays unread (so a remote write
+/// cannot land on it), is read again after a wait, and is broadcast once the app answers.
+#[test]
+fn undelivered_copy_is_read_again_not_lost() {
+    let clip = crate::platform::mock::MockClipboard::new();
+    let history: Option<History> = Some(Arc::new(Mutex::new(Vec::new())));
+    let mut st = test_state([51u8; 32], [1u8; 16]);
+    clip.user_copy("late", false, false);
+    clip.set_unanswered(1);
+    assert!(poll_clipboard(&mut st, &clip, &history, &None).is_none());
+    assert_ne!(st.last_change, clip.change_count(), "an undelivered change must stay unread");
+    assert!(poll_begin(&mut st, &clip, &None).is_none(), "not hammered: the next read waits");
+    st.reread.as_mut().expect("a reread is due").at = std::time::Instant::now();
+    assert!(poll_clipboard(&mut st, &clip, &history, &None).is_some(), "delivered late, still synced");
+    assert_eq!(st.last_change, clip.change_count());
+    assert!(st.reread.is_none());
+}
+
+/// A source app that never answers is given up after the last wait, and the UI is told.
+#[test]
+fn undelivered_copy_is_given_up_and_reported() {
+    let clip = crate::platform::mock::MockClipboard::new();
+    let flags: Option<Flags> = Some(Arc::new(EngineFlags::new(false, true, 200, 0)));
+    let mut st = test_state([52u8; 32], [1u8; 16]);
+    clip.user_copy("never", false, false);
+    clip.set_unanswered(99);
+    for _ in 0..REREAD_DELAYS.len() {
+        assert!(poll_clipboard(&mut st, &clip, &None, &flags).is_none());
+        assert_eq!(flags.as_ref().unwrap().unread_copy_at.load(std::sync::atomic::Ordering::Relaxed), 0);
+        st.reread.as_mut().expect("another try").at = std::time::Instant::now();
+    }
+    assert!(poll_clipboard(&mut st, &clip, &None, &flags).is_none());
+    assert!(st.reread.is_none(), "bounded");
+    assert_eq!(st.last_change, clip.change_count(), "consumed after the last try");
+    assert!(flags.as_ref().unwrap().unread_copy_at.load(std::sync::atomic::Ordering::Relaxed) > 0, "the UI must be told");
+}
+
+/// A new copy is not held back by the wait of an older, undelivered one.
+#[test]
+fn new_copy_skips_the_reread_wait() {
+    let clip = crate::platform::mock::MockClipboard::new();
+    let mut st = test_state([53u8; 32], [1u8; 16]);
+    clip.user_copy("stuck", false, false);
+    clip.set_unanswered(1);
+    assert!(poll_clipboard(&mut st, &clip, &None, &None).is_none());
+    clip.user_copy("fresh", false, false);
+    assert!(poll_clipboard(&mut st, &clip, &None, &None).is_some());
+}
+
+/// ★ A bounce-back of a big image uploads nothing: no chunk set without an event.
+#[test]
+fn bounced_image_queues_no_chunks() {
+    let (mut st, clip, history) = reliable_recv([54u8; 32], 1);
+    st.rel.peers_reliable = true;
+    let png = noisy_png(600, 400);
+    clip.user_copy_image(png.clone());
+    assert!(poll_clipboard(&mut st, &clip, &history, &None).is_some());
+    let queued = st.rel.clip_out.len();
+    assert!(queued >= 3, "fixture must chunk");
+    clip.user_copy_image(png); // the same picture put back within the window
+    assert!(poll_clipboard(&mut st, &clip, &history, &None).is_none());
+    assert_eq!(st.rel.clip_out.len(), queued, "a suppressed image was queued for upload");
+}
+
+/// The first chunks leave right after the copy, and never more than one tick's budget.
+#[test]
+fn image_chunks_start_at_once_within_the_tick_budget() {
+    let (mut st, clip, history) = reliable_recv([55u8; 32], 1);
+    st.rel.peers_reliable = true;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(64);
+    assert!(!pump_reliable(&mut st, &tx)); // a tick, with nothing to send yet
+    for i in 0..3 {
+        clip.user_copy_image(noisy_png(600 + i, 400));
+        let frame = poll_clipboard(&mut st, &clip, &history, &None);
+        assert!(!send_local_frame(&mut st, frame, &tx));
+    }
+    let chunks = sent_in_order(&mut rx).iter().filter(|m| m.is_err()).count();
+    assert_eq!(chunks, CLIP_CHUNKS_PER_TICK as usize, "three copies between ticks share one budget");
 }
